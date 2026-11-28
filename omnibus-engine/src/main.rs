@@ -843,6 +843,7 @@ async fn run(db_url: String, db_connections: u32) -> anyhow::Result<()> {
         .route("/api/diagnostics/ghosts", post(handle_ghost_check))
         .route("/api/diagnostics/storage", post(handle_storage_scan))
         .route("/api/diagnostics/orphans", post(handle_orphan_scan))
+        .route("/api/diagnostics/orphans/inspect", post(handle_orphan_inspect))
         .route("/api/diagnostics/integrity", post(handle_integrity_scan))
         .route("/api/metadata/sync", post(handle_metadata_sync))
         .route("/api/metadata/embed", post(handle_metadata_embed))
@@ -2319,6 +2320,21 @@ async fn handle_orphan_scan(State(state): State<Arc<AppState>>) -> Json<OrphanRe
             Json(OrphanResponse { success: false, orphaned_files: vec![] })
         }
     }
+}
+
+#[derive(Deserialize)]
+struct OrphanInspectRequest {
+    paths: Vec<String>,
+}
+
+async fn handle_orphan_inspect(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OrphanInspectRequest>,
+) -> Result<Json<Vec<diagnostics::OrphanDetails>>, StatusCode> {
+    diagnostics::inspect_orphans(&state.db, req.paths).await.map(Json).map_err(|e| {
+        log::error!("Orphan inspection failed: {e:?}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 async fn handle_integrity_scan(State(state): State<Arc<AppState>>) -> StatusCode {

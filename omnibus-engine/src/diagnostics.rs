@@ -316,6 +316,135 @@ pub async fn run_orphan_scan(db: Db) -> Result<Vec<String>> {
     Ok(compute_orphans(all_physical_files, &db_files))
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrphanOwner {
+    id: String,
+    name: String,
+    folder_path: String,
+    #[serde(skip)]
+    lane: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrphanDetails {
+    path: String,
+    owner: Option<OrphanOwner>,
+    has_other_copy: bool,
+}
+
+async fn volume_owner(db: &Db, source: &str, volume: &str) -> Result<Vec<OrphanOwner>> {
+    let rows = sqlx::query(
+        r#"SELECT id, name, "folderPath" FROM "Series"
+           WHERE ("metadataSource" = $1 AND "metadataId" = $2)
+              OR ($1 = 'COMICVINE' AND CAST("cvId" AS TEXT) = $2)
+              OR ($1 = 'METRON' AND CAST("metronId" AS TEXT) = $2)"#,
+    )
+    .bind(source).bind(volume).fetch_all(&db.pool).await?;
+    if !rows.is_empty() {
+        return Ok(rows.into_iter().map(|row| OrphanOwner {
+            id: row.get("id"), name: row.get("name"), folder_path: row.get("folderPath"), lane: None,
+        }).collect());
+    }
+
+    // A volume that is also a standalone series keeps its own folder (#239).
+    let rows = sqlx::query(
+        r#"SELECT s.id, s.name, s."folderPath", a.id AS lane
+           FROM "AttachedVolume" a JOIN "Series" s ON s.id = a."seriesId"
+           WHERE a."metadataSource" = $1 AND a."volumeId" = $2"#,
+    )
+    .bind(source).bind(volume).fetch_all(&db.pool).await?;
+    Ok(rows.into_iter().map(|row| OrphanOwner {
+        id: row.get("id"), name: row.get("name"), folder_path: row.get("folderPath"),
+        lane: Some(row.get("lane")),
+    }).collect())
+}
+
+fn orphan_candidate(path: &Path, roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "cbz" | "cbr" | "zip") {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    // The candidate must be an ordinary file reached through its registered library path.
+    // Disallow symlink components below the configured root, even when they point into a library.
+    roots.iter().any(|root| {
+        path.strip_prefix(root).ok().zip(root.canonicalize().ok())
+            .is_some_and(|(relative, canonical_root)| canonical_root.join(relative) == real)
+    }).then_some(real).filter(|file| file.is_file())
+}
+
+pub(crate) async fn inspect_orphans(db: &Db, paths: Vec<String>) -> Result<Vec<OrphanDetails>> {
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots: Vec<PathBuf> = sqlx::query_scalar::<_, String>(r#"SELECT path FROM "Library""#)
+        .fetch_all(&db.pool).await?.into_iter().map(PathBuf::from).collect();
+    let rows = sqlx::query(
+        r#"SELECT "seriesId", number, "filePath", "attachedVolumeId", CAST("isAnnual" AS INTEGER) AS annual
+           FROM "Issue" WHERE "filePath" IS NOT NULL"#,
+    ).fetch_all(&db.pool).await?;
+    let mut indexed = HashSet::new();
+    let mut by_series: HashMap<String, Vec<_>> = HashMap::new();
+    for row in rows {
+        let file: String = row.get("filePath");
+        indexed.insert(file.replace('\\', "/").to_lowercase());
+        by_series.entry(row.get("seriesId")).or_default().push((
+            row.get::<String, _>("number"),
+            row.get::<Option<String>, _>("attachedVolumeId"),
+            row.get::<i64, _>("annual") != 0,
+            PathBuf::from(file),
+        ));
+    }
+    let mut owners: HashMap<(_, _), Vec<OrphanOwner>> = HashMap::new();
+    let mut details = Vec::new();
+    for path in paths {
+        if indexed.contains(&path.replace('\\', "/").to_lowercase()) {
+            continue;
+        }
+        let candidate = PathBuf::from(&path);
+        let roots = roots.clone();
+        let Some((real, (volumes, number, annual))) = tokio::task::spawn_blocking(move || {
+            let real = orphan_candidate(&candidate, &roots)?;
+            let evidence = crate::scanner::orphan_evidence(&candidate);
+            Some((real, evidence))
+        }).await? else { continue };
+        if indexed.contains(&real.to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        let mut matches = Vec::new();
+        for (source, volume) in volumes {
+            let key = (source, volume);
+            if let Some(cached) = owners.get(&key) {
+                matches.extend_from_slice(cached);
+            } else {
+                let found = volume_owner(db, key.0, &key.1).await?;
+                matches.extend_from_slice(&found);
+                owners.insert(key, found);
+            }
+        }
+        let owner = matches.first().filter(|first| matches.iter().all(|m| m == *first)).cloned();
+        let has_other_copy = owner.as_ref().and_then(|owner| by_series.get(&owner.id)
+            .map(|issues| (owner.lane.clone(), issues))).is_some_and(|(lane, issues)| {
+            issues.iter().any(|(n, issue_lane, issue_annual, file)| {
+                *issue_lane == lane && (lane.is_some() || *issue_annual == annual)
+                    && crate::metadata::is_same_issue(n, &number)
+                    && file.canonicalize().is_ok_and(|copy| copy != real && copy.is_file())
+            })
+        });
+        details.push(OrphanDetails { path, owner, has_other_copy });
+    }
+    Ok(details)
+}
+
 pub async fn run_integrity_scan(db: Db) -> Result<(i32, i32, String)> {
     // Only test existing .cbz archives (case-insensitive), matching Node's existsSync + endsWith('.cbz').
     // LOWER(...) LIKE replaces Postgres-only ILIKE (identical semantics for this ASCII pattern).
@@ -405,6 +534,76 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         let orphans = compute_orphans(physical, &db_lower);
         assert_eq!(orphans, vec!["C:/Lib/Extra/C.cbz".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn orphan_owner_requires_provider_volume_evidence_and_a_copy_must_exist() {
+        use std::fs;
+        use std::io::Write;
+
+        fn write_comic(path: &Path, xml: &str) {
+            let mut comic = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            comic.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            comic.write_all(xml.as_bytes()).unwrap();
+            comic.finish().unwrap();
+        }
+
+        let root = std::env::temp_dir().join(format!("omnibus_orphans_{}", uuid::Uuid::new_v4()));
+        let lib = root.join("library");
+        let alternate = lib.join("alternate");
+        let sidecar = lib.join("sidecar");
+        let series = lib.join("Nova");
+        for dir in [&alternate, &sidecar, &series] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let db_file = root.join("orphan.db");
+        fs::File::create(&db_file).unwrap();
+        let db = Db::connect(&format!("file:{}", db_file.display()), 2).await.unwrap();
+        for ddl in [
+            r#"CREATE TABLE "Library" (path TEXT)"#,
+            r#"CREATE TABLE "Series" (id TEXT, name TEXT, "folderPath" TEXT, "metadataSource" TEXT,
+                "metadataId" TEXT, "cvId" INTEGER, "metronId" INTEGER)"#,
+            r#"CREATE TABLE "Issue" ("seriesId" TEXT, number TEXT, "filePath" TEXT,
+                "attachedVolumeId" TEXT, "isAnnual" BOOLEAN)"#,
+            r#"CREATE TABLE "AttachedVolume" (id TEXT, "seriesId" TEXT, "metadataSource" TEXT, "volumeId" TEXT)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"INSERT INTO "Library" VALUES ($1)"#).bind(lib.to_str())
+            .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" VALUES ('nova', 'Nova', $1, 'COMICVINE', '8421', NULL, NULL)"#)
+            .bind(series.to_str()).execute(&db.pool).await.unwrap();
+        let copy = series.join("Nova 1.cbz");
+        fs::write(&copy, b"fixture").unwrap();
+        sqlx::query(r#"INSERT INTO "Issue" VALUES ('nova', '1', $1, NULL, false)"#)
+            .bind(copy.to_str()).execute(&db.pool).await.unwrap();
+        let ghost = series.join("Nova 2.cbz");
+        sqlx::query(r#"INSERT INTO "Issue" VALUES ('nova', '2', $1, NULL, false)"#)
+            .bind(ghost.to_str()).execute(&db.pool).await.unwrap();
+
+        let tagged = alternate.join("Nova #001.cbz");
+        write_comic(&tagged, "<ComicInfo><ComicVineVolumeId>8421</ComicVineVolumeId><Number>001</Number></ComicInfo>");
+        let wrong_provider = alternate.join("Nova #003.cbz");
+        write_comic(&wrong_provider, "<ComicInfo><MetronId>8421</MetronId><Number>3</Number></ComicInfo>");
+        let title_only = alternate.join("Nova #004.cbz");
+        write_comic(&title_only, "<ComicInfo><Series>Nova</Series><Year>2024</Year><Number>4</Number></ComicInfo>");
+        let from_sidecar = sidecar.join("Nova #002.cbz");
+        fs::write(sidecar.join("series.json"), r#"{"metadata":{"comicid":"8421"}}"#).unwrap();
+        write_comic(&from_sidecar, "<ComicInfo><Number>2</Number></ComicInfo>");
+        let outside = root.join("Nova #005.cbz");
+        write_comic(&outside, "<ComicInfo><ComicVineVolumeId>8421</ComicVineVolumeId></ComicInfo>");
+
+        let paths = [tagged, wrong_provider, title_only, from_sidecar, outside, copy];
+        let details = inspect_orphans(&db, paths.iter().map(|p| p.to_str().unwrap().to_string()).collect()).await.unwrap();
+        assert_eq!(details.len(), 4, "outside and indexed files are excluded");
+        assert_eq!(details[0].owner.as_ref().map(|owner| owner.id.as_str()), Some("nova"));
+        assert!(details[0].has_other_copy);
+        assert!(details[1].owner.is_none());
+        assert!(details[2].owner.is_none());
+        assert_eq!(details[3].owner.as_ref().map(|owner| owner.id.as_str()), Some("nova"));
+        assert!(!details[3].has_other_copy, "a missing issue file is not another copy");
+        db.pool.close().await;
+        fs::remove_dir_all(root).unwrap();
     }
 
     // #282: while rayon's shared pool was busy, a walk came back empty: the Deep Storage Scan wrote

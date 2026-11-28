@@ -6,12 +6,13 @@ import path from 'path';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { Logger } from '@/lib/logger'; 
-import { getErrorMessage } from '@/lib/utils/error';
+import { errorCode, getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
-import { UNMATCHED_DIR } from '@/lib/utils/paths';
+import { inspectOrphans, libraryPath, moveOrphan, unconfirmedOnlyCopies } from '@/lib/diagnostics-orphans';
+import { LibraryScanner } from '@/lib/library-scanner';
 import { findDuplicateGroups } from '@/lib/duplicate-detector';
-import type { CorruptedFile, DiagnosticsScanReply, GhostRow, OrphanFile } from '@/types/api/diagnostics';
+import type { CorruptedFile, DiagnosticsScanReply, GhostRow } from '@/types/api/diagnostics';
 
 export const dynamic = 'force-dynamic';
 
@@ -73,6 +74,7 @@ export async function POST(request: Request) {
             if (!rustResponse.ok) throw new Error(`Rust engine orphan endpoint returned status: ${rustResponse.status}`);
             
             const data = await rustResponse.json();
+            if (!data.success) throw new Error("Rust engine orphan scan failed");
             const physicalOrphans: string[] = data.orphaned_files || [];
 
             // Apply global ignore configurations matching original logic rules
@@ -91,7 +93,7 @@ export async function POST(request: Request) {
             });
 
             Logger.log(`Manual Orphan Scan complete via Rust. Found ${filteredOrphans.length} orphaned files.`, filteredOrphans.length > 0 ? "warn" : "success");
-            return NextResponse.json({ orphans: filteredOrphans.map((p): OrphanFile => ({ path: p, name: path.basename(p) })) } satisfies DiagnosticsScanReply);
+            return NextResponse.json({ orphans: await inspectOrphans(filteredOrphans) } satisfies DiagnosticsScanReply);
         }
 
         // --- RUST OFFLOADED SCAN: ARCHIVE INTEGRITY ---
@@ -177,38 +179,64 @@ export async function POST(request: Request) {
             return NextResponse.json({ success: true });
         }
 
-        if (action === 'delete-orphans') {
-            const { paths } = payload;
-            const libraries = await prisma.library.findMany();
-            const unmatchedDir = UNMATCHED_DIR;
-            
-            const authorizedRoots = [
-                ...libraries.map(l => path.resolve(l.path).toLowerCase()),
-                path.resolve(unmatchedDir).toLowerCase()
-            ].map(root => root.endsWith(path.sep) ? root : root + path.sep);
-
-            const deletedPaths = [];
-
-            for (const p of paths) {
-                const resolvedTarget = path.resolve(p).toLowerCase();
-                const isAuthorizedChild = authorizedRoots.some(root => 
-                    resolvedTarget.startsWith(root) && resolvedTarget.length > root.length
-                );
-
-                if (isAuthorizedChild) {
-                    if (fs.existsSync(p)) {
-                        await fs.remove(p);
-                        deletedPaths.push(p);
-                    }
-                } else {
-                    Logger.log(`[Diagnostics API] Blocked unauthorized path deletion: ${p}`, 'warn');
-                }
+        if (action === 'move-orphan' || action === 'delete-orphans') {
+            const requested: unknown = action === 'move-orphan' ? [payload?.path] : payload?.paths;
+            if (!Array.isArray(requested) || !requested.length ||
+                !requested.every((file): file is string => typeof file === 'string' && file.length > 0)) {
+                return NextResponse.json({ error: "Select an orphaned file." }, { status: 400 });
+            }
+            const paths = [...new Set(requested)];
+            const orphans = await inspectOrphans(paths);
+            if (orphans.length !== paths.length) {
+                return NextResponse.json({ error: "A selected file is unavailable or is no longer an orphan. Run the scan again." }, { status: 409 });
             }
 
-            await AuditLogger.log('DELETE_ORPHANED_FILES', { filesDeleted: deletedPaths }, userId);
-            Logger.log(`Deleted physical orphaned files from disk.`, "success");
-            // #284: the page drops only these from its list - a blocked path or a file already gone stays.
-            return NextResponse.json({ success: true, deleted: deletedPaths });
+            const libraries = await prisma.library.findMany({ select: { path: true } });
+            const roots = libraries.map(library => library.path);
+
+            if (action === 'move-orphan') {
+                const [orphan] = orphans;
+                if (!orphan.owner || orphan.owner.id !== payload.seriesId) {
+                    return NextResponse.json({ error: "The series match changed. Run the scan again." }, { status: 409 });
+                }
+                try {
+                    if (await moveOrphan(orphan, roots) === 'unsafe') {
+                        return NextResponse.json({ error: "The source or destination is unavailable inside the library." }, { status: 409 });
+                    }
+                } catch (error) {
+                    if (errorCode(error) !== 'EEXIST') throw error;
+                    return NextResponse.json({ error: "A file with that name already exists in the series folder. The orphan was left in place." }, { status: 409 });
+                }
+
+                const scanAccepted = await LibraryScanner.scan(orphan.owner.folderPath);
+                await AuditLogger.log('MOVE_ORPHANED_FILE', { path: orphan.path, seriesId: orphan.owner.id }, userId).catch(() => {});
+                return NextResponse.json({ success: true, scanAccepted });
+            }
+
+            const confirmed: unknown = payload.confirmedOnlyCopies;
+            const approved = Array.isArray(confirmed) ? confirmed.filter((file): file is string => typeof file === 'string') : [];
+            const onlyCopies = unconfirmedOnlyCopies(orphans, approved);
+            if (onlyCopies.length) {
+                return NextResponse.json({ onlyCopies }, { status: 409 });
+            }
+
+            const targets = await Promise.all(paths.map(file => libraryPath(file, roots, 'file')));
+            if (targets.some(target => target === null)) {
+                return NextResponse.json({ error: "A selected file is unavailable inside the library. Run the scan again." }, { status: 409 });
+            }
+
+            const deletedPaths: string[] = [];
+            try {
+                for (const [index, target] of targets.entries()) {
+                    if (target === null) break;
+                    await fs.unlink(target);
+                    deletedPaths.push(paths[index]);
+                }
+            } catch (error) {
+                Logger.log(`[Diagnostics] Orphan deletion stopped: ${getErrorMessage(error)}`, 'error');
+            }
+            await AuditLogger.log('DELETE_ORPHANED_FILES', { filesDeleted: deletedPaths }, userId).catch(() => {});
+            return NextResponse.json({ deleted: deletedPaths, success: deletedPaths.length === paths.length });
         }
 
         if (action === 'ignore-orphans') {

@@ -5,6 +5,8 @@
 // entire destination first, which wipes any files already there (the "Standardize names ate my comics"
 // bug). Nothing here ever removes a folder that still contains files.
 import fs from 'fs-extra';
+import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage, errorCode } from '@/lib/utils/error';
@@ -43,10 +45,15 @@ export async function cleanupEmptyDirs(startDir: string, libraryRoot: string): P
  * On EXDEV: copy to a temp name BESIDE the destination, then rename into place (same-filesystem →
  * atomic), then delete the source. A crash mid-copy can therefore never leave a partial file at the
  * real filename — only a stale `.omnitmp` that never matches the comic-extension filters.
- * Never overwrites: callers guard collisions first, and the fallback's final rename refuses an
- * existing target.
+ * Callers using the default rename must guard collisions first. Use noClobber when a
+ * concurrent writer must never be able to replace an existing destination.
  */
-export async function moveFileSafe(src: string, dest: string): Promise<void> {
+export async function moveFileSafe(src: string, dest: string, { noClobber = false } = {}): Promise<void> {
+    if (noClobber) {
+        await publishFileExclusive(src, dest);
+        await fs.unlink(src);
+        return;
+    }
     try {
         await fs.rename(src, dest);
     } catch (e) {
@@ -61,6 +68,30 @@ export async function moveFileSafe(src: string, dest: string): Promise<void> {
             await fs.remove(tmp).catch(() => {});
             throw fallbackErr;
         }
+    }
+}
+
+async function publishFileExclusive(src: string, dest: string): Promise<void> {
+    try {
+        await fs.link(src, dest);
+        return;
+    } catch (error) {
+        if (!['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EMLINK'].includes(errorCode(error) ?? '')) throw error;
+    }
+
+    // Stage on the destination filesystem. Linking publishes the completed file atomically.
+    const staged = path.join(path.dirname(dest), `.${randomUUID()}.omnitmp`);
+    await fs.copyFile(src, staged, constants.COPYFILE_EXCL);
+    try {
+        try {
+            await fs.link(staged, dest);
+        } catch (error) {
+            // Some mounts (for example SMB) do not support hard links.
+            if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EMLINK'].includes(errorCode(error) ?? '')) throw error;
+            await fs.copyFile(staged, dest, constants.COPYFILE_EXCL);
+        }
+    } finally {
+        await fs.unlink(staged).catch(() => {});
     }
 }
 

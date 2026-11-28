@@ -4,6 +4,7 @@ import fs from 'fs-extra';
 import { prisma } from '@/lib/db';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
+import { isPathWithinRoots } from '@/lib/utils/paths';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 
 export const LibraryScanner = {
@@ -31,8 +32,7 @@ export const LibraryScanner = {
                 } catch {
                     targetPath = path.dirname(specificPath);
                 }
-                const norm = (p: string) => path.normalize(p).toLowerCase();
-                const targetLib = libraries.find(l => norm(targetPath).startsWith(norm(l.path)));
+                const targetLib = libraries.find(l => isPathWithinRoots(targetPath, [l.path]));
                 if (!targetLib) {
                     Logger.log(`[Scan] Targeted path is not within any registered library: ${targetPath}`, "warn");
                     return false;

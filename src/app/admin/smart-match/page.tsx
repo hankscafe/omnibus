@@ -50,8 +50,8 @@ const ACCEPT_ALL_THRESHOLDS = ['0.80', '0.90', '1.00'];
 function suggestionScore(series: UnmatchedItem, suggestion: MatchSuggestion) {
     const { query, year } = seriesQueryFromName(series.name, series.year);
     const { score } = scoreSearchResult(query, year, suggestion);
-    // Round down so a displayed score never meets a cutoff that the raw score misses.
-    return Math.floor(score * 100) / 100;
+    // Correct floating-point error at hundredth boundaries before rounding down.
+    return Math.floor((score + Number.EPSILON) * 100) / 100;
 }
 
 function readScanCache(provider: string): Record<string, SuggestionState> {
@@ -1214,7 +1214,7 @@ export default function SmartMatchPage() {
                     <label className="flex h-12 w-full sm:w-auto items-center justify-between gap-2 rounded-md border border-border bg-background px-3 text-sm font-medium" title="Accept All skips suggestions scored below this">
                         <span className="whitespace-nowrap">Min. score</span>
                         <select
-                            aria-label="Minimum score for Accept All"
+                            aria-label="Min. score for Accept All"
                             value={acceptAllThreshold}
                             onChange={event => updateAcceptAllThreshold(event.target.value)}
                             disabled={acceptAllProgress !== null}

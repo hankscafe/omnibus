@@ -1,6 +1,6 @@
 {
   "name": "omnibus",
-  "version": "1.4.11-beta.061",
+  "version": "1.4.11-beta.062",
   "private": true,
   "scripts": {
     "dev": "next dev",

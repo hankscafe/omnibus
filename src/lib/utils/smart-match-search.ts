@@ -257,7 +257,7 @@ export function yearTerm(candidateYear: number | null | undefined, wantedYear: n
  *  as its filename minus extension ("X-Men 001 (2024)"), so the issue number and year must come
  *  off or they pollute the provider query; a folder arrives as "Batman Omnibus Vol. 2". The year is
  *  returned separately so the ranker can use it — it never goes into the query itself. */
-export function seriesQueryFromName(name: string): { query: string; year: number | null } {
+export function seriesQueryFromName(name: string, knownYear?: number | null): { query: string; year: number | null } {
     let s = name.trim();
     const yearMatch = s.match(/[(\[]?\b(19\d{2}|20\d{2})\b[)\]]?/);
     const year = yearMatch ? parseInt(yearMatch[1], 10) : null;
@@ -268,7 +268,7 @@ export function seriesQueryFromName(name: string): { query: string; year: number
     s = s.replace(/\s+(?:#\s*)?(?:v\d+|\d{1,4}(?:\.\d+)?)\s*$/i, ' ');
     s = s.replace(/\s+/g, ' ').trim();
     // Never search for nothing: a name that was ALL edition words falls back to itself.
-    return { query: s.length >= 2 ? s : name.trim(), year };
+    return { query: s.length >= 2 ? s : name.trim(), year: knownYear != null && knownYear > 0 ? knownYear : year };
 }
 
 export interface RankedCandidate<T> {
@@ -278,6 +278,17 @@ export interface RankedCandidate<T> {
     score: number;
 }
 
+export function scoreSearchResult<T extends { name?: string; year?: string | number | null }>(
+    seriesName: string,
+    year: number | null | undefined,
+    result: T,
+): RankedCandidate<T> {
+    const sim = nameSimilarity(seriesName, result.name || '');
+    const candidateYear = result.year != null && result.year !== '' ? parseInt(String(result.year), 10) : NaN;
+    const yt = yearTerm(Number.isFinite(candidateYear) ? candidateYear : null, year);
+    return { result, sim, yearTerm: yt, score: sim + yt };
+}
+
 /** Every candidate scored and sorted, best first. Exported so the reasoning is inspectable. */
 export function rankSearchResults<T extends { name?: string; year?: string | number | null }>(
     seriesName: string,
@@ -285,12 +296,7 @@ export function rankSearchResults<T extends { name?: string; year?: string | num
     results: T[],
 ): RankedCandidate<T>[] {
     return results
-        .map(result => {
-            const sim = nameSimilarity(seriesName, result.name || '');
-            const candYear = result.year != null && result.year !== '' ? parseInt(String(result.year), 10) : null;
-            const yt = yearTerm(Number.isFinite(candYear as number) ? candYear : null, year);
-            return { result, sim, yearTerm: yt, score: sim + yt };
-        })
+        .map(result => scoreSearchResult(seriesName, year, result))
         .sort((a, b) => b.score - a.score || b.sim - a.sim);
 }
 

@@ -1183,7 +1183,7 @@ export default function SmartMatchPage() {
                     </div>
                 </div>
                 
-                <div className="flex flex-col sm:flex-row flex-wrap gap-3 w-full lg:w-auto shrink-0 items-stretch sm:items-center">
+                <div className="flex flex-col sm:flex-row flex-wrap gap-3 w-full lg:w-auto lg:max-w-[65%] lg:justify-end items-stretch sm:items-center">
                     <Button 
                         variant={isSelectionMode ? "secondary" : "outline"} 
                         onClick={() => { setIsSelectionMode(!isSelectionMode); setSelectedItems(new Set()); }} 
@@ -1211,9 +1211,10 @@ export default function SmartMatchPage() {
                         {isScanning ? <><Loader2 className="w-5 h-5 mr-2 animate-spin shrink-0" /> <span className="whitespace-nowrap">Scanning...</span></> : <><FolderSearch className="w-5 h-5 mr-2 shrink-0" /> <span className="whitespace-nowrap">Start Auto-Scan</span></>}
                     </Button>
 
-                    <label className="flex h-12 w-full sm:w-auto items-center justify-between gap-2 rounded-md border border-border bg-background px-3 text-sm font-medium">
-                        Minimum score for Accept All
+                    <label className="flex h-12 w-full sm:w-auto items-center justify-between gap-2 rounded-md border border-border bg-background px-3 text-sm font-medium" title="Accept All skips suggestions scored below this">
+                        <span className="whitespace-nowrap">Min. score</span>
                         <select
+                            aria-label="Minimum score for Accept All"
                             value={acceptAllThreshold}
                             onChange={event => updateAcceptAllThreshold(event.target.value)}
                             disabled={acceptAllProgress !== null}

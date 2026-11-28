@@ -190,7 +190,8 @@ pub(crate) async fn cross_series_candidates(db: &Db, series_id: &str, source: &s
 pub(crate) async fn run_rows(db: &Db, series_id: &str, columns: &str) -> anyhow::Result<Vec<sqlx::any::AnyRow>> {
     let sql = format!(
         r#"SELECT {columns} FROM "Issue" WHERE "seriesId" = $1 AND "isAnnual" = false
-           AND ("attachedVolumeId" IS NULL OR "attachedVolumeId" NOT IN (SELECT id FROM "AttachedVolume" WHERE "seriesId" = $1))"#
+           AND ("attachedVolumeId" IS NULL OR "attachedVolumeId" NOT IN (SELECT id FROM "AttachedVolume" WHERE "seriesId" = $1))
+           ORDER BY id"#
     );
     Ok(sqlx::query(&sql).bind(series_id).fetch_all(&db.pool).await?)
 }
@@ -1138,6 +1139,8 @@ async fn fetch_comicvine(
     // guards the same-page dup case, where the fresh row isn't in the snapshot yet.
     let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut inserted_nums: Vec<String> = Vec::new();
+    // #275: every issue id the volume lists, across the pages, for the unlink after the walk.
+    let mut listed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     while offset < total_results && loop_count < 20 {
         log::debug!("[Metadata Fetcher Debug] Fetching issues for volume {} (Offset: {}, Limit: 100)", metadata_id, offset);
@@ -1221,6 +1224,7 @@ async fn fetch_comicvine(
         let page_cv_ids: Vec<String> = cv_issues.iter()
             .filter_map(|i| i["id"].as_i64().map(|n| n.to_string()))
             .collect();
+        listed_ids.extend(page_cv_ids.iter().cloned());
         let mut by_cv: std::collections::HashMap<String, sqlx::any::AnyRow> = std::collections::HashMap::new();
         let rows = cross_series_candidates(
             db, series_id, "COMICVINE",
@@ -1414,6 +1418,14 @@ async fn fetch_comicvine(
         offset += 100;
         loop_count += 1;
         tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    // #275: with the whole volume listed, a file-backed row an earlier match left holding another
+    // volume's issue goes back to unmatched. A failed unlink never fails the sync.
+    if listing_is_complete(listed_ids.len(), total_results as i64, offset >= total_results) {
+        if let Err(e) = unlink_unlisted_run_rows(db, series_id, series_name, "COMICVINE", &listed_ids).await {
+            log::warn!("[Metadata] Couldn't unlink {}'s rows left from an earlier match: {:?}", series_name, e);
+        }
     }
 
     // "Ended" after the admin-configured inactivity window (only if not already flagged by end_year).
@@ -1857,6 +1869,17 @@ async fn fetch_metron(
         }
     }
 
+    // #275: a full walk (not a modified_gt top-up) lists the whole series; with it, a file-backed row
+    // an earlier match left holding another series' issue goes back to unmatched. A 304 on the series
+    // detail carries no issue_count, so the walk's own count stands in. Never fails the sync.
+    let listed_meta_ids: std::collections::HashSet<String> = all_meta_ids.iter().cloned().collect();
+    let reported_total = if metron_total > 0 { metron_total } else { listed_meta_ids.len() as i64 };
+    if listing_is_complete(listed_meta_ids.len(), reported_total, !incremental) {
+        if let Err(e) = unlink_unlisted_run_rows(db, series_id, series_name, "METRON", &listed_meta_ids).await {
+            log::warn!("[Metadata] Couldn't unlink {}'s rows left from an earlier match: {:?}", series_name, e);
+        }
+    }
+
     // Recency-ended re-bases on the latest release date we hold LOCALLY (not just this run's results),
     // so an incremental (modified_gt) fetch that returned nothing new can't falsely keep a long-stale
     // series "Ongoing". Falls back to a DB MAX only when this run surfaced no dated issue.
@@ -2253,9 +2276,11 @@ pub(crate) fn resolve_pair_target(
         return PairTarget::Update { row_id: rid.clone(), heal_id: false, cross_series: false };
     }
     // 2. Number match — the heal path. heal_id when the stored id differs (or is absent/unmatched).
-    if let Some((rid, _, mid)) = in_series.iter().find(|(rid, num, _)| {
-        is_same_issue(num, provider_num) && !claimed.contains(rid)
-    }) {
+    //    #275 (Ark-M): when rows share the number, an unlinked one (no id, or a scan's `unmatched_*`)
+    //    goes first. A row holding another real id is a leftover of an earlier match; taking it
+    //    gave the leftover's file this issue and left the run's own file unmatched.
+    let by_number = || in_series.iter().filter(|(rid, num, _)| is_same_issue(num, provider_num) && !claimed.contains(rid));
+    if let Some((rid, _, mid)) = by_number().find(|(_, _, mid)| !holds_provider_id(mid.as_deref())).or_else(|| by_number().next()) {
         let heal = mid.as_deref() != Some(provider_id);
         return PairTarget::Update { row_id: rid.clone(), heal_id: heal, cross_series: false };
     }
@@ -2270,6 +2295,77 @@ pub(crate) fn resolve_pair_target(
         }
     }
     PairTarget::Insert
+}
+
+/// A row's stored metadataId is a real provider issue id: not missing, not a scan's `unmatched_*`.
+pub(crate) fn holds_provider_id(mid: Option<&str>) -> bool {
+    mid.map(str::trim).is_some_and(|m| !m.is_empty() && !m.starts_with("unmatched_"))
+}
+
+/// #275: a provider listing is the whole volume only when the walk reached its end and holds at
+/// least the issue count the provider reported. Anything less (the 20-page cap, a short page, an
+/// empty answer) is no evidence that a row's id isn't in the volume.
+pub(crate) fn listing_is_complete(listed: usize, reported_total: i64, walked_to_end: bool) -> bool {
+    walked_to_end && reported_total > 0 && listed as i64 >= reported_total
+}
+
+/// #275 (Ark-M, CaptainEpix): after a COMPLETE listing of the series' own volume, a run row that
+/// still holds a provider id the volume doesn't list is a leftover of an earlier match. Matched to
+/// "Absolute Batman: Ark-M" first and fixed to "Absolute Batman (2024)", the Ark-M file kept Ark-M's
+/// issue and title as a second #1 for good: the number-anchored pairing never reaches a row whose
+/// number another row already took, and nothing else unlinks it. Its file stays; the row becomes an
+/// unmatched placeholder again, as a scan leaves it (a fresh `unmatched_` id, the series' own source,
+/// the provider's text, cover and credits cleared, its release date kept). Left alone: a locked row,
+/// a row with no file (a WANTED placeholder), annuals and this series' attached lanes (run_rows
+/// leaves those out). A row unlinked by mistake heals by number on the next sync, now that an
+/// unlinked row is the first a number goes to. Twin: unlinkUnlistedRunRows (metadata-fetcher.ts).
+pub(crate) async fn unlink_unlisted_run_rows(
+    db: &Db,
+    series_id: &str,
+    series_name: &str,
+    source: &str,
+    listed: &std::collections::HashSet<String>,
+) -> anyhow::Result<u64> {
+    let rows = run_rows(
+        db,
+        series_id,
+        r#"id, number, "metadataId", "metadataSource", "filePath", "coverUrl",
+           CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover""#,
+    )
+    .await?;
+    let mut unlinked = 0u64;
+    for r in &rows {
+        let mid: Option<String> = r.try_get("metadataId").unwrap_or(None);
+        let row_source: Option<String> = r.try_get("metadataSource").unwrap_or(None);
+        let has_file = r.try_get::<Option<String>, _>("filePath").unwrap_or(None).is_some_and(|p| !p.trim().is_empty());
+        let locked = r.try_get::<i64, _>("hasCustomMetadata").map(|v| v != 0).unwrap_or(false);
+        let Some(old_id) = mid.filter(|m| holds_provider_id(Some(m))) else { continue };
+        if !has_file || locked || (row_source.as_deref() == Some(source) && listed.contains(old_id.trim())) {
+            continue;
+        }
+        let custom_cover = r.try_get::<i64, _>("hasCustomCover").map(|v| v != 0).unwrap_or(false);
+        let cover: Option<String> = if custom_cover { r.try_get("coverUrl").unwrap_or(None) } else { None };
+        let row_id: String = r.get("id");
+        let number: String = r.try_get("number").unwrap_or_default();
+        sqlx::query(
+            r#"UPDATE "Issue" SET "metadataId"=$1, "metadataSource"=$2, "matchState"='UNMATCHED', name=NULL, description=NULL,
+                   "coverUrl"=$3, genres=NULL, writers=NULL, artists=NULL, "coverArtists"=NULL, colorists=NULL, letterers=NULL,
+                   characters=NULL, teams=NULL, locations=NULL, "storyArcs"=NULL, inker=NULL, editor=NULL, translator=NULL
+               WHERE id=$4"#,
+        )
+        .bind(format!("unmatched_{}", uuid::Uuid::new_v4()))
+        .bind(source)
+        .bind(cover)
+        .bind(&row_id)
+        .execute(&db.pool)
+        .await?;
+        unlinked += 1;
+        log::warn!(
+            "[Metadata] Unlinked issue #{} of {}: it still held {} issue {}, which this volume doesn't list (left from an earlier match). Its file stays, as an unmatched issue (#275).",
+            number, series_name, row_source.as_deref().unwrap_or("?"), old_id
+        );
+    }
+    Ok(unlinked)
 }
 
 /// ComicVine signals its velocity/burst block with HTTP 420 (not 429) -- a separate throttle from
@@ -3022,6 +3118,169 @@ mod tests {
         );
     }
 
+    // #275 (Ark-M, CaptainEpix): a folder first matched to "Absolute Batman: Ark-M", then fixed to
+    // "Absolute Batman (2024)". Two rows are #1: the Ark-M file, still holding Ark-M's issue, and the
+    // run's own 001, still a scan placeholder. The run's #1 goes to the placeholder, in either order.
+    #[test]
+    fn pairing_gives_a_shared_number_to_the_unlinked_row_first() {
+        let none: std::collections::HashSet<String> = Default::default();
+        for rows in [
+            snap(&[("arkm", "1", Some("1151955")), ("run1", "001", Some("unmatched_ab12"))]),
+            snap(&[("run1", "001", Some("unmatched_ab12")), ("arkm", "1", Some("1151955"))]),
+        ] {
+            assert_eq!(
+                resolve_pair_target("900001", "1", &rows, None, &none),
+                PairTarget::Update { row_id: "run1".into(), heal_id: true, cross_series: false },
+                "{rows:?}"
+            );
+        }
+        // A row with no id at all counts as unlinked too.
+        let rows = snap(&[("arkm", "1", Some("1151955")), ("bare", "1", None)]);
+        assert_eq!(
+            resolve_pair_target("900001", "1", &rows, None, &none),
+            PairTarget::Update { row_id: "bare".into(), heal_id: true, cross_series: false }
+        );
+        // With the placeholder already claimed, the leftover is still the number's row (one write per
+        // row; the unlink after the listing decides about it).
+        let mut claimed = std::collections::HashSet::new();
+        claimed.insert("run1".to_string());
+        let rows = snap(&[("arkm", "1", Some("1151955")), ("run1", "1", Some("unmatched_ab12"))]);
+        assert_eq!(
+            resolve_pair_target("900002", "1", &rows, None, &claimed),
+            PairTarget::Update { row_id: "arkm".into(), heal_id: true, cross_series: false }
+        );
+        // The row already holding THIS id still wins outright (step 1).
+        let rows = snap(&[("bare", "1", None), ("run1", "1", Some("900001"))]);
+        assert_eq!(
+            resolve_pair_target("900001", "1", &rows, None, &none),
+            PairTarget::Update { row_id: "run1".into(), heal_id: false, cross_series: false }
+        );
+    }
+
+    #[test]
+    fn holds_provider_id_is_a_real_id_only() {
+        assert!(holds_provider_id(Some("1151955")));
+        assert!(!holds_provider_id(Some("unmatched_ab12")));
+        assert!(!holds_provider_id(Some("  ")));
+        assert!(!holds_provider_id(None));
+    }
+
+    // #275: rows are unlinked only after a listing that walked the whole volume and holds what the
+    // provider says it has. A capped walk (20 pages), a short page or an empty answer unlinks nothing.
+    #[test]
+    fn only_a_complete_listing_can_unlink() {
+        assert!(listing_is_complete(25, 25, true));
+        assert!(listing_is_complete(26, 25, true), "more than the count (a new issue) is still complete");
+        assert!(!listing_is_complete(25, 25, false), "stopped before the end (the page cap)");
+        assert!(!listing_is_complete(24, 25, true), "a page came back short");
+        assert!(!listing_is_complete(0, 0, true), "nothing listed is never a reason to unlink");
+        assert!(!listing_is_complete(3, 0, true), "no count to check against");
+    }
+
+    #[tokio::test]
+    async fn a_complete_listing_unlinks_the_old_volumes_file_backed_rows() {
+        let base = std::env::temp_dir().join(format!("omnibus_md275u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("md.db");
+        std::fs::File::create(&db_file).unwrap();
+        let db = Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        sqlx::query(
+            r#"CREATE TABLE "Issue" ("id" TEXT NOT NULL PRIMARY KEY, "seriesId" TEXT NOT NULL, "number" TEXT NOT NULL,
+                "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, "metadataId" TEXT,
+                "metadataSource" TEXT NOT NULL DEFAULT 'COMICVINE', "matchState" TEXT DEFAULT 'UNMATCHED', "status" TEXT NOT NULL DEFAULT 'WANTED',
+                "filePath" TEXT, "hasCustomMetadata" BOOLEAN NOT NULL DEFAULT false, "hasCustomCover" BOOLEAN NOT NULL DEFAULT false,
+                "name" TEXT, "description" TEXT, "releaseDate" TEXT, "coverUrl" TEXT, "genres" TEXT, "writers" TEXT, "artists" TEXT,
+                "coverArtists" TEXT, "colorists" TEXT, "letterers" TEXT, "characters" TEXT, "teams" TEXT, "locations" TEXT,
+                "storyArcs" TEXT, "inker" TEXT, "editor" TEXT, "translator" TEXT)"#,
+        )
+        .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "AttachedVolume" ("id" TEXT NOT NULL PRIMARY KEY, "seriesId" TEXT NOT NULL)"#)
+            .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId") VALUES ('att_sp', 'ab')"#)
+            .execute(&db.pool).await.unwrap();
+        let dir = "/lib/DC Comics/Absolute Batman (2024)";
+        // (id, series, number, metadataId, source, file, locked, custom cover, annual, lane)
+        type Seed = (&'static str, &'static str, &'static str, &'static str, &'static str, Option<&'static str>, bool, bool, bool, Option<&'static str>);
+        let rows: [Seed; 10] = [
+            ("arkm", "ab", "1", "1151955", "COMICVINE", Some("Absolute Batman - Ark M 001 (2026).cbz"), false, false, false, None),
+            ("run1", "ab", "1", "900001", "COMICVINE", Some("Absolute Batman 001 (2024).cbz"), false, false, false, None),
+            ("metron", "ab", "3", "900003", "METRON", Some("Absolute Batman 003 (2024).cbz"), false, false, false, None),
+            ("covered", "ab", "0", "800000", "COMICVINE", Some("Absolute Batman 000 (2024).cbz"), false, true, false, None),
+            ("locked", "ab", "2", "800002", "COMICVINE", Some("Absolute Batman 002 (2024).cbz"), true, false, false, None),
+            ("skel30", "ab", "30", "800030", "COMICVINE", None, false, false, false, None),
+            ("placeholder", "ab", "4", "unmatched_zz", "COMICVINE", Some("Absolute Batman 004 (2024).cbz"), false, false, false, None),
+            ("annual", "ab", "1", "700001", "COMICVINE", Some("Absolute Batman Annual 001.cbz"), false, false, true, None),
+            ("lane", "ab", "1", "1151955", "COMICVINE", Some("Absolute Batman Ark-M #001 (2026).cbz"), false, false, false, Some("att_sp")),
+            ("elsewhere", "other", "1", "1151955", "COMICVINE", Some("Ark-M 001.cbz"), false, false, false, None),
+        ];
+        for (id, series, number, mid, source, file, locked, covered, annual, lane) in rows {
+            sqlx::query(&format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", number, "metadataId", "metadataSource", "matchState", status, "filePath",
+                       "hasCustomMetadata", "hasCustomCover", "isAnnual", "attachedVolumeId",
+                       name, description, "releaseDate", "coverUrl", genres, writers, artists, characters, "storyArcs")
+                   VALUES ($1, $2, $3, $4, $5, 'MATCHED', $6, $7, {}, {}, {}, $8,
+                       'Old Title', 'Old text.', '2026-01-07', $9, '["Super-Hero"]', '["Old Writer"]', '["Old Artist"]', '["Old Hero"]', '["Old Arc"]')"#,
+                if locked { "true" } else { "false" }, if covered { "true" } else { "false" }, if annual { "true" } else { "false" },
+            ))
+            .bind(id).bind(series).bind(number).bind(mid).bind(source)
+            .bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" })
+            .bind(file.map(|f| format!("{dir}/{f}")))
+            .bind(lane)
+            .bind(if covered { "/api/uploads/issue-covers/covered.jpg" } else { "https://cv.example/old.jpg" })
+            .execute(&db.pool).await.unwrap();
+        }
+
+        let listed: std::collections::HashSet<String> = ["900001", "900003"].iter().map(|s| s.to_string()).collect();
+        let unlinked = unlink_unlisted_run_rows(&db, "ab", "Absolute Batman", "COMICVINE", &listed).await.unwrap();
+        assert_eq!(unlinked, 3, "the Ark-M file, the row with its own cover, and the other provider's row");
+
+        let row = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query(r#"SELECT "metadataId", "metadataSource", "matchState", status, "filePath", name, description, "releaseDate",
+                                      "coverUrl", genres, writers, artists, characters, "storyArcs" FROM "Issue" WHERE id = $1"#)
+                    .bind(id).fetch_one(&db.pool).await.unwrap()
+            }
+        };
+        let col = |r: &sqlx::any::AnyRow, c: &str| r.try_get::<Option<String>, _>(c).unwrap();
+
+        // The Ark-M file is an unmatched #1 again: its file and date stay, Ark-M's fields are gone.
+        let arkm = row("arkm").await;
+        assert!(col(&arkm, "metadataId").unwrap().starts_with("unmatched_"), "{:?}", col(&arkm, "metadataId"));
+        assert_eq!(col(&arkm, "matchState").as_deref(), Some("UNMATCHED"));
+        assert_eq!(col(&arkm, "metadataSource").as_deref(), Some("COMICVINE"));
+        assert_eq!(col(&arkm, "status").as_deref(), Some("DOWNLOADED"));
+        assert_eq!(col(&arkm, "filePath"), Some(format!("{dir}/Absolute Batman - Ark M 001 (2026).cbz")));
+        assert_eq!(col(&arkm, "releaseDate").as_deref(), Some("2026-01-07"));
+        for c in ["name", "description", "coverUrl", "genres", "writers", "artists", "characters", "storyArcs"] {
+            assert_eq!(col(&arkm, c), None, "{c} cleared");
+        }
+        // Each unlinked row gets its own placeholder id.
+        let metron = row("metron").await;
+        assert!(col(&metron, "metadataId").unwrap().starts_with("unmatched_"));
+        assert_ne!(col(&metron, "metadataId"), col(&arkm, "metadataId"));
+        assert_eq!(col(&metron, "metadataSource").as_deref(), Some("COMICVINE"), "the series' own source, like a scan's placeholder");
+        // A custom cover survives, as it survives every sync.
+        let covered = row("covered").await;
+        assert!(col(&covered, "metadataId").unwrap().starts_with("unmatched_"));
+        assert_eq!(col(&covered, "coverUrl").as_deref(), Some("/api/uploads/issue-covers/covered.jpg"));
+
+        // Untouched: the listed row, a locked row, a row with no file, a placeholder, an annual, the
+        // Special's lane book, and another series' row.
+        for (id, mid) in [("run1", "900001"), ("locked", "800002"), ("skel30", "800030"), ("placeholder", "unmatched_zz"),
+                          ("annual", "700001"), ("lane", "1151955"), ("elsewhere", "1151955")] {
+            let r = row(id).await;
+            assert_eq!(col(&r, "metadataId").as_deref(), Some(mid), "{id}");
+            assert_eq!(col(&r, "name").as_deref(), Some("Old Title"), "{id}");
+            assert_eq!(col(&r, "matchState").as_deref(), Some("MATCHED"), "{id}");
+        }
+
+        // A second pass has nothing left to do.
+        assert_eq!(unlink_unlisted_run_rows(&db, "ab", "Absolute Batman", "COMICVINE", &listed).await.unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // ==== Issue #179: per-issue credits/appearances from the ComicVine ISSUE LIST response. ====
 
     #[test]
@@ -3715,6 +3974,15 @@ mod tests {
         // So the resolver, given the parent's #1 from the provider, creates it rather than taking a lane's row.
         let snapshot: Vec<(String, String, Option<String>)> = vec![("run_2".into(), "2".into(), None)];
         assert!(matches!(resolve_pair_target("9100001", "1", &snapshot, None, &std::collections::HashSet::new()), PairTarget::Insert));
+
+        // #275: the rows come in a fixed order (by id), not the database's, so two rows tied for a
+        // number pair the same way on SQLite and Postgres and on every run. Inserted out of order here.
+        for id in ["zz_last", "aa_first"] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", number, "isAnnual", "attachedVolumeId") VALUES ($1, 'ordered', NULL, '1', false, NULL)"#)
+                .bind(id).execute(&db.pool).await.unwrap();
+        }
+        let ordered: Vec<String> = run_rows(&db, "ordered", "id").await.unwrap().iter().map(|r| r.get::<String, _>("id")).collect();
+        assert_eq!(ordered, vec!["aa_first".to_string(), "zz_last".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

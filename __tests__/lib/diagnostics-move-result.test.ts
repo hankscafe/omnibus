@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeMoveOrphanReply } from '@/lib/diagnostics-move-result';
+import { ORPHAN_DESTINATION_NOTE, describeMoveOrphanReply } from '@/lib/diagnostics-move-result';
 
 describe('describeMoveOrphanReply', () => {
     it('keeps the row and explains the retained original', () => {
@@ -15,6 +15,7 @@ describe('describeMoveOrphanReply', () => {
     it('reports a failed scan for a retained original', () => {
         const outcome = describeMoveOrphanReply({ originalRetained: true, scanAccepted: false });
         expect(outcome.toast.description).toContain('Run a library scan to index the copy');
+        expect(ORPHAN_DESTINATION_NOTE).toContain('run a library scan');
     });
 
     it('drops the row after a clean move', () => {

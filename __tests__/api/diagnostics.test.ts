@@ -6,7 +6,12 @@ import fs from 'fs-extra';
 import { POST } from '@/app/api/admin/diagnostics/route';
 
 const mocks = vi.hoisted(() => ({ libraryFindMany: vi.fn(), scan: vi.fn().mockResolvedValue(true) }));
-vi.mock('@/lib/db', () => ({ prisma: { library: { findMany: mocks.libraryFindMany } } }));
+vi.mock('@/lib/db', () => ({
+    prisma: {
+        library: { findMany: mocks.libraryFindMany },
+        systemSetting: { findUnique: vi.fn().mockResolvedValue(null) },
+    },
+}));
 vi.mock('@/lib/library-scanner', () => ({ LibraryScanner: { scan: mocks.scan } }));
 vi.mock('next-auth/next', () => ({
     getServerSession: vi.fn().mockResolvedValue({ user: { id: 'admin_1', role: 'ADMIN' } }),
@@ -24,6 +29,13 @@ describe('Diagnostics orphan actions', () => {
         method: 'POST',
         body: JSON.stringify({ action, payload }),
     }));
+
+    const scanOrphans = async () => {
+        inspect.mockImplementationOnce(async () => Response.json({ success: true, orphaned_files: [source] }));
+        const res = await request('scan-orphans', {});
+        expect(res.status).toBe(200);
+        return (await res.json()).orphans;
+    };
 
     const orphan = (file: string, hasOtherCopy = false) => ({
         path: file, owner: { id: 'nova', name: 'Nova', folderPath }, hasOtherCopy,
@@ -58,6 +70,7 @@ describe('Diagnostics orphan actions', () => {
     });
 
     it('requests a targeted scan when the published file exists but unlinking the original fails', async () => {
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: false }]);
         const unlink = vi.spyOn(fs, 'unlink').mockRejectedValue(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
         try {
             const res = await request('move-orphan', { path: source, seriesId: 'nova' });
@@ -70,6 +83,26 @@ describe('Diagnostics orphan actions', () => {
         } finally {
             unlink.mockRestore();
         }
+
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: true, hasOtherCopy: false }]);
+        await rm(destination);
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: false }]);
+    });
+
+    it('checks the current destination after deleting an orphan and finding a replacement at its path', async () => {
+        await writeFile(destination, 'unrelated file with the same name');
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: true, hasOtherCopy: false }]);
+
+        const res = await request('delete-orphans', { paths: [source], confirmedOnlyCopies: [source] });
+        expect(res.status).toBe(200);
+        await rm(destination);
+        await writeFile(source, 'replacement');
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: false }]);
+    });
+
+    it('does not treat an orphan already in the series folder as its own destination clash', async () => {
+        folderPath = path.dirname(source);
+        expect(await scanOrphans()).toMatchObject([{ destinationExists: false }]);
     });
 
     it('leaves both files untouched on a name clash', async () => {
@@ -119,7 +152,7 @@ describe('Diagnostics orphan actions', () => {
         const blocked = await request('delete-orphans', { paths, confirmedOnlyCopies: [duplicate] });
         expect(blocked.status).toBe(409);
         expect(await blocked.json()).toEqual({
-            onlyCopies: [{ ...orphan(source), name: path.basename(source) }],
+            onlyCopies: [{ ...orphan(source), name: path.basename(source), destinationExists: false }],
         });
         await expect(readFile(source, 'utf8')).resolves.toBe('orphan');
         await expect(readFile(duplicate, 'utf8')).resolves.toBe('duplicate');

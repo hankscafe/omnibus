@@ -8,7 +8,7 @@ export interface MoveOrphanOutcome {
     toast: { title: string; description: string; variant: 'default' | 'destructive' };
 }
 
-export const COPIED_ORPHAN_NOTE = "Copied into the series. The original is still here; remove it with Delete once the scan has indexed the copy.";
+export const ORPHAN_DESTINATION_NOTE = "A file with this name is already in the series folder. Verify that it is a copy of this file. If the copy still needs indexing, run a library scan. Once indexed, use Delete to remove the original.";
 
 export function describeMoveOrphanReply(data: MoveOrphanReply): MoveOrphanOutcome {
     const scan = data.scanAccepted

@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, ShieldAlert, Ghost, FileQuestion, FileWarning, Trash2, CheckCircle2, Search, ArrowLeft, EyeOff, Files, Star, AlertTriangle, RefreshCw } from "lucide-react"
 import Link from "next/link"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
+import { COPIED_ORPHAN_NOTE, describeMoveOrphanReply } from "@/lib/diagnostics-move-result"
 import type { CorruptedFile, DiagnosticsScanReply, DuplicateGroup, GhostRow, OrphanFile } from "@/types/api/diagnostics"
 
 // Stable key per duplicate group. seriesId + attached lane + issue number identifies the group (#203:
@@ -39,6 +40,8 @@ export default function DiagnosticsPage() {
     
     const [ghosts, setGhosts] = useState<GhostRow[] | null>(null);
     const [orphans, setOrphans] = useState<OrphanFile[] | null>(null);
+    // Orphans already copied into their series whose original could not be removed.
+    const [copiedOrphans, setCopiedOrphans] = useState<Set<string>>(new Set());
     const [corrupted, setCorrupted] = useState<CorruptedFile[] | null>(null);
 
     // Multi-select state for orphans
@@ -192,12 +195,10 @@ export default function DiagnosticsPage() {
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || "The file could not be moved.");
-            if (!data.originalRetained) removeOrphans([orphan.path]);
-            toast({
-                title: data.originalRetained ? "File moved, original could not be removed" : "File moved",
-                description: data.scanAccepted ? "The series folder was queued for scanning." : "The scan request failed. Run a library scan to index the moved file.",
-                variant: data.originalRetained || !data.scanAccepted ? "destructive" : "default",
-            });
+            const outcome = describeMoveOrphanReply(data);
+            if (outcome.keepRow) setCopiedOrphans(prev => new Set(prev).add(orphan.path));
+            else removeOrphans([orphan.path]);
+            toast(outcome.toast);
         } catch (error) {
             toast({ title: "Move failed", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
         } finally { setIsResolving(false); }
@@ -399,7 +400,10 @@ export default function DiagnosticsPage() {
                                             <div className="text-xs text-muted-foreground font-mono truncate mt-1">{o.path}</div>
                                             {o.owner && <div className="mt-1 text-muted-foreground">Series: {o.owner.name}</div>}
                                         </div>
-                                        {o.owner && (
+                                        {o.owner && copiedOrphans.has(o.path) && (
+                                            <div className="ml-auto max-w-xs shrink-0 text-xs text-muted-foreground">{COPIED_ORPHAN_NOTE}</div>
+                                        )}
+                                        {o.owner && !copiedOrphans.has(o.path) && (
                                             <Button size="sm" variant="outline" className="ml-auto shrink-0"
                                                 disabled={isResolving || isScanning} onClick={() => moveIntoSeries(o)}>
                                                 Move into series

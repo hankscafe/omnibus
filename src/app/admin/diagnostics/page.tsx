@@ -43,6 +43,8 @@ export default function DiagnosticsPage() {
 
     // Multi-select state for orphans
     const [selectedOrphans, setSelectedOrphans] = useState<Set<string>>(new Set());
+    // #284: Delete asks first - a file no issue points to can still be the only copy of an issue.
+    const [confirmOrphanDelete, setConfirmOrphanDelete] = useState(false);
 
     const [duplicates, setDuplicates] = useState<DuplicateGroup[] | null>(null);
     // Per-group keeper selection: groupKey -> the file id to KEEP (or DELETE_ALL to remove every copy).
@@ -172,16 +174,27 @@ export default function DiagnosticsPage() {
         } finally { setIsResolving(false); }
     };
 
+    // Runs only from the confirmation dialog (#284).
     const deleteOrphans = async () => {
         if (selectedOrphans.size === 0) return;
         setIsResolving(true);
         try {
             const paths = Array.from(selectedOrphans);
-            await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths } }) });
-            toast({ title: "Orphans Deleted", description: "Physical files removed from disk." });
-            setOrphans(prev => prev ? prev.filter(o => !selectedOrphans.has(o.path)) : null);
-            setSelectedOrphans(new Set());
-        } finally { setIsResolving(false); }
+            const res = await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths } }) });
+            const data: { deleted?: string[]; error?: string } = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                toast({ title: "Nothing Deleted", description: data.error || "The server couldn't delete the files.", variant: "destructive" });
+                return;
+            }
+            // Only what the server really deleted leaves the list (a blocked path or a file already gone stays).
+            const gone = new Set(data.deleted ?? paths);
+            toast({ title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
+            setOrphans(prev => prev ? prev.filter(o => !gone.has(o.path)) : null);
+            setSelectedOrphans(prev => new Set([...prev].filter(p => !gone.has(p))));
+        } finally {
+            setIsResolving(false);
+            setConfirmOrphanDelete(false);
+        }
     };
 
     const ignoreOrphans = async () => {
@@ -296,7 +309,7 @@ export default function DiagnosticsPage() {
                     <div className="flex justify-between items-center bg-primary/10 border border-primary/20 p-4 rounded-xl">
                         <div>
                             <h3 className="font-bold text-primary">Orphaned Files</h3>
-                            <p className="text-sm text-primary/80">Physical comic files taking up space on your hard drive that are NOT linked in Omnibus.</p>
+                            <p className="text-sm text-primary/80">Comic files on disk that no issue in Omnibus points to. A file a scan skipped can be the only copy of an issue, so check before deleting, or use Ignore to keep it off this list.</p>
                         </div>
                         <Button onClick={() => runScan('scan-orphans')} disabled={isScanning} className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold">
                             {isScanning ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Search className="w-4 h-4 mr-2" />} Scan Disks
@@ -313,7 +326,7 @@ export default function DiagnosticsPage() {
                     {orphans && orphans.length > 0 && (
                         <Card className="border-primary/20 bg-background overflow-hidden">
                             <div className="flex flex-col sm:flex-row justify-between sm:items-center p-4 border-b border-border bg-muted/50 gap-4">
-                                <span className="font-bold text-primary">Found {orphans.length} Wasted Files</span>
+                                <span className="font-bold text-primary">Found {orphans.length} file{orphans.length === 1 ? '' : 's'} no issue in Omnibus points to</span>
                                 <div className="flex flex-wrap items-center gap-2">
                                     <Button size="sm" variant="outline" className="border-border hover:bg-muted text-foreground" onClick={() => {
                                         if (selectedOrphans.size === orphans.length) setSelectedOrphans(new Set());
@@ -325,7 +338,7 @@ export default function DiagnosticsPage() {
                                         {isResolving ? <Loader2 className="w-4 h-4 animate-spin mr-2"/> : <EyeOff className="w-4 h-4 mr-2"/>} 
                                         Ignore ({selectedOrphans.size})
                                     </Button>
-                                    <Button size="sm" variant="destructive" onClick={deleteOrphans} disabled={selectedOrphans.size === 0 || isResolving}>
+                                    <Button size="sm" variant="destructive" onClick={() => setConfirmOrphanDelete(true)} disabled={selectedOrphans.size === 0 || isResolving}>
                                         {isResolving ? <Loader2 className="w-4 h-4 animate-spin mr-2"/> : <Trash2 className="w-4 h-4 mr-2"/>} 
                                         Delete ({selectedOrphans.size})
                                     </Button>
@@ -536,6 +549,20 @@ export default function DiagnosticsPage() {
                 title="Delete duplicate files?"
                 description={`${pendingDelete?.label ?? ''} This permanently removes the file(s) from disk and cannot be undone.`}
                 confirmText="Delete"
+                variant="destructive"
+                isLoading={isResolving}
+            />
+
+            {/* #284: an orphan isn't necessarily a spare copy - say so before anything is deleted. */}
+            <ConfirmationDialog
+                isOpen={confirmOrphanDelete}
+                onClose={() => setConfirmOrphanDelete(false)}
+                onConfirm={deleteOrphans}
+                title={`Delete ${selectedOrphans.size} file${selectedOrphans.size === 1 ? '' : 's'} from disk?`}
+                description={selectedOrphans.size === 1
+                    ? "This permanently deletes the file and can't be undone. No issue in Omnibus points to it, but that doesn't make it a spare copy: a file a scan skipped can be the only copy of an issue you own. To keep a file off this list without deleting it, use Ignore."
+                    : "This permanently deletes these files and can't be undone. No issue in Omnibus points to them, but that doesn't make them spare copies: a file a scan skipped can be the only copy of an issue you own. To keep a file off this list without deleting it, use Ignore."}
+                confirmText={`Delete ${selectedOrphans.size} file${selectedOrphans.size === 1 ? '' : 's'}`}
                 variant="destructive"
                 isLoading={isResolving}
             />

@@ -207,7 +207,8 @@ export async function POST(request: Request) {
 
             await AuditLogger.log('DELETE_ORPHANED_FILES', { filesDeleted: deletedPaths }, userId);
             Logger.log(`Deleted physical orphaned files from disk.`, "success");
-            return NextResponse.json({ success: true });
+            // #284: the page drops only these from its list - a blocked path or a file already gone stays.
+            return NextResponse.json({ success: true, deleted: deletedPaths });
         }
 
         if (action === 'ignore-orphans') {

@@ -60,7 +60,28 @@ describe('API Route: System Diagnostics', () => {
         });
 
         await POST(req);
-        
+
         expect(mocks.fsRemove).toHaveBeenCalledWith('/data/comics/orphaned_file.cbz');
+    });
+
+    // #284: the page drops only what was really deleted - a blocked path or a file already gone isn't.
+    it('answers with exactly the files it deleted', async () => {
+        mocks.libraryFindMany.mockResolvedValue([{ path: '/data/comics' }]);
+        mocks.fsRemove.mockReset();
+        mocks.fsExistsSync.mockImplementation((p: string) => p !== '/data/comics/already_gone.cbz');
+
+        const req = new Request('http://localhost/api/admin/diagnostics', {
+            method: 'POST',
+            body: JSON.stringify({
+                action: 'delete-orphans',
+                payload: { paths: ['/data/comics/a.cbz', '/data/comics/../../../etc/passwd', '/data/comics/already_gone.cbz'] }
+            })
+        });
+
+        const data = await (await POST(req)).json();
+
+        expect(data.success).toBe(true);
+        expect(data.deleted).toEqual(['/data/comics/a.cbz']);
+        expect(mocks.fsRemove).toHaveBeenCalledTimes(1);
     });
 });

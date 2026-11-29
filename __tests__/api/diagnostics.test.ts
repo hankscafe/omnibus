@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import fs from 'fs-extra';
 import { POST } from '@/app/api/admin/diagnostics/route';
 
 const mocks = vi.hoisted(() => ({ libraryFindMany: vi.fn(), scan: vi.fn().mockResolvedValue(true) }));
@@ -50,10 +51,25 @@ describe('Diagnostics orphan actions', () => {
     it('moves the orphan into its matched series and requests a targeted scan', async () => {
         const res = await request('move-orphan', { path: source, seriesId: 'nova' });
 
-        expect(await res.json()).toEqual({ success: true, scanAccepted: true });
+        expect(await res.json()).toEqual({ success: true, scanAccepted: true, originalRetained: false });
         await expect(readFile(destination, 'utf8')).resolves.toBe('orphan');
         await expect(readFile(source)).rejects.toMatchObject({ code: 'ENOENT' });
         expect(mocks.scan).toHaveBeenCalledWith(folderPath);
+    });
+
+    it('requests a targeted scan when the published file exists but unlinking the original fails', async () => {
+        const unlink = vi.spyOn(fs, 'unlink').mockRejectedValue(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
+        try {
+            const res = await request('move-orphan', { path: source, seriesId: 'nova' });
+
+            expect(res.status).toBe(200);
+            expect(await res.json()).toEqual({ success: true, scanAccepted: true, originalRetained: true });
+            await expect(readFile(destination, 'utf8')).resolves.toBe('orphan');
+            await expect(readFile(source, 'utf8')).resolves.toBe('orphan');
+            expect(mocks.scan).toHaveBeenCalledWith(folderPath);
+        } finally {
+            unlink.mockRestore();
+        }
     });
 
     it('leaves both files untouched on a name clash', async () => {

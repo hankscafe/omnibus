@@ -34,13 +34,13 @@ export async function libraryPath(candidate: string, roots: string[], kind: 'fil
     return null;
 }
 
-export async function moveOrphan(orphan: OrphanFile, roots: string[]): Promise<'moved' | 'unsafe'> {
+export async function moveOrphan(orphan: OrphanFile, roots: string[]): Promise<'moved' | 'original-retained' | 'unsafe'> {
     if (!orphan.owner) return 'unsafe';
     const source = await libraryPath(orphan.path, roots, 'file');
     const folder = await libraryPath(orphan.owner.folderPath, roots, 'directory');
     if (!source || !folder) return 'unsafe';
-    await moveFileSafe(source, path.join(folder, path.basename(source)), { noClobber: true });
-    return 'moved';
+    const originalRetained = await moveFileSafe(source, path.join(folder, path.basename(source)), { noClobber: true });
+    return originalRetained ? 'original-retained' : 'moved';
 }
 
 export function unconfirmedOnlyCopies(orphans: OrphanFile[], confirmedPaths: string[]): OrphanFile[] {

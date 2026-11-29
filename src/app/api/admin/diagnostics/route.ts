@@ -199,18 +199,21 @@ export async function POST(request: Request) {
                 if (!orphan.owner || orphan.owner.id !== payload.seriesId) {
                     return NextResponse.json({ error: "The series match changed. Run the scan again." }, { status: 409 });
                 }
+                let originalRetained: boolean;
                 try {
-                    if (await moveOrphan(orphan, roots) === 'unsafe') {
+                    const result = await moveOrphan(orphan, roots);
+                    if (result === 'unsafe') {
                         return NextResponse.json({ error: "The source or destination is unavailable inside the library." }, { status: 409 });
                     }
+                    originalRetained = result === 'original-retained';
                 } catch (error) {
                     if (errorCode(error) !== 'EEXIST') throw error;
                     return NextResponse.json({ error: "A file with that name already exists in the series folder. The orphan was left in place." }, { status: 409 });
                 }
 
                 const scanAccepted = await LibraryScanner.scan(orphan.owner.folderPath);
-                await AuditLogger.log('MOVE_ORPHANED_FILE', { path: orphan.path, seriesId: orphan.owner.id }, userId).catch(() => {});
-                return NextResponse.json({ success: true, scanAccepted });
+                await AuditLogger.log('MOVE_ORPHANED_FILE', { path: orphan.path, seriesId: orphan.owner.id, originalRetained }, userId).catch(() => {});
+                return NextResponse.json({ success: true, scanAccepted, originalRetained });
             }
 
             const confirmed: unknown = payload.confirmedOnlyCopies;

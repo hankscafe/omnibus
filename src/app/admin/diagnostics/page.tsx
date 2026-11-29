@@ -192,10 +192,12 @@ export default function DiagnosticsPage() {
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || "The file could not be moved.");
-            removeOrphans([orphan.path]);
-            toast(data.scanAccepted
-                ? { title: "File moved", description: "The series folder was queued for scanning." }
-                : { title: "File moved, scan request failed", description: "Run a library scan to index the moved file.", variant: "destructive" });
+            if (!data.originalRetained) removeOrphans([orphan.path]);
+            toast({
+                title: data.originalRetained ? "File moved, original could not be removed" : "File moved",
+                description: data.scanAccepted ? "The series folder was queued for scanning." : "The scan request failed. Run a library scan to index the moved file.",
+                variant: data.originalRetained || !data.scanAccepted ? "destructive" : "default",
+            });
         } catch (error) {
             toast({ title: "Move failed", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
         } finally { setIsResolving(false); }

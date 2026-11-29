@@ -389,7 +389,7 @@ pub(crate) async fn inspect_orphans(db: &Db, paths: Vec<String>) -> Result<Vec<O
     let roots: Vec<PathBuf> = sqlx::query_scalar::<_, String>(r#"SELECT path FROM "Library""#)
         .fetch_all(&db.pool).await?.into_iter().map(PathBuf::from).collect();
     let rows = sqlx::query(
-        r#"SELECT "seriesId", number, "filePath", "attachedVolumeId", CAST("isAnnual" AS INTEGER) AS annual
+        r#"SELECT "seriesId", number, "filePath", "attachedVolumeId", CAST(CASE WHEN "isAnnual" THEN 1 ELSE 0 END AS BIGINT) AS annual
            FROM "Issue" WHERE "filePath" IS NOT NULL"#,
     ).fetch_all(&db.pool).await?;
     let mut indexed = HashSet::new();

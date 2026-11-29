@@ -42,17 +42,25 @@ export async function cleanupEmptyDirs(startDir: string, libraryRoot: string): P
  * the libraries are separate bind mounts or physical drives (GitHub discussion #169 / issue #170:
  * Smart Matcher failed with "EXDEV: cross-device link not permitted").
  *
- * On EXDEV: copy to a temp name BESIDE the destination, then rename into place (same-filesystem →
- * atomic), then delete the source. A crash mid-copy can therefore never leave a partial file at the
- * real filename — only a stale `.omnitmp` that never matches the comic-extension filters.
- * Callers using the default rename must guard collisions first. Use noClobber when a
- * concurrent writer must never be able to replace an existing destination.
+ * The default EXDEV fallback stages a copy beside the destination before renaming it into place.
+ * Callers using the default rename must guard collisions first.
+ *
+ * noClobber publishes via hard link where supported. On mounts without hard links, an
+ * exclusive copy prevents replacement but can expose partial contents until it completes.
+ * The source is kept until publication succeeds. Returns true if source cleanup failed.
  */
-export async function moveFileSafe(src: string, dest: string, { noClobber = false } = {}): Promise<void> {
+export async function moveFileSafe(src: string, dest: string, { noClobber = false } = {}): Promise<boolean> {
     if (noClobber) {
         await publishFileExclusive(src, dest);
-        await fs.unlink(src);
-        return;
+        try {
+            await fs.unlink(src);
+        } catch (error) {
+            if (errorCode(error) !== 'ENOENT') {
+                Logger.log(`[safe-fs] Published ${dest} but could not remove ${src}: ${getErrorMessage(error)}`, 'warn');
+                return true;
+            }
+        }
+        return false;
     }
     try {
         await fs.rename(src, dest);
@@ -69,6 +77,7 @@ export async function moveFileSafe(src: string, dest: string, { noClobber = fals
             throw fallbackErr;
         }
     }
+    return false;
 }
 
 async function publishFileExclusive(src: string, dest: string): Promise<void> {

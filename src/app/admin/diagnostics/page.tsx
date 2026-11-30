@@ -214,16 +214,20 @@ export default function DiagnosticsPage() {
         try {
             const paths = Array.from(selectedOrphans);
             const res = await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths, confirmedOnlyCopies: onlyCopies.map(orphan => orphan.path) } }) });
-            const data: { deleted?: string[]; error?: string } = await res.json().catch(() => ({}));
+            const data: { deleted?: string[]; error?: string; onlyCopies?: OrphanFile[]; success?: boolean } = await res.json().catch(() => ({}));
             if (!res.ok) {
-                toast({ title: "Nothing Deleted", description: data.error || "The server couldn't delete the files.", variant: "destructive" });
+                const description = data.onlyCopies?.length
+                    ? "Some selected files may now be the only copy. Scan disks again before deleting."
+                    : data.error || "The server couldn't delete the files.";
+                toast({ title: "Nothing Deleted", description, variant: "destructive" });
                 return;
             }
             // Only what the server really deleted leaves the list (a blocked path or a file already gone stays).
             const gone = new Set(data.deleted ?? []);
-            toast({ title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
-            setOrphans(prev => prev ? prev.filter(o => !gone.has(o.path)) : null);
-            setSelectedOrphans(prev => new Set([...prev].filter(p => !gone.has(p))));
+            toast(data.success === false
+                ? { title: "Deletion incomplete", description: `${gone.size} of ${paths.length} files removed from disk.`, variant: "destructive" }
+                : { title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
+            removeOrphans([...gone]);
         } catch (error) {
             toast({ title: "Nothing Deleted", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
         } finally {
@@ -403,10 +407,13 @@ export default function DiagnosticsPage() {
                                             <div className="text-xs text-muted-foreground font-mono truncate mt-1">{o.path}</div>
                                             {o.owner && <div className="mt-1 text-muted-foreground">Series: {o.owner.name}</div>}
                                         </div>
-                                        {o.owner && o.destinationExists && (
+                                        {o.hasOtherCopy && (
+                                            <div className="ml-auto max-w-xs shrink-0 text-xs text-muted-foreground">The series already has this issue.</div>
+                                        )}
+                                        {!o.hasOtherCopy && o.owner && o.destinationExists && (
                                             <div className="ml-auto max-w-xs shrink-0 text-xs text-muted-foreground">{ORPHAN_DESTINATION_NOTE}</div>
                                         )}
-                                        {o.owner && !o.destinationExists && (
+                                        {o.owner && !o.hasOtherCopy && !o.destinationExists && (
                                             <Button size="sm" variant="outline" className="ml-auto shrink-0"
                                                 disabled={isResolving || isScanning} onClick={() => moveIntoSeries(o)}>
                                                 Move into series
@@ -612,14 +619,17 @@ export default function DiagnosticsPage() {
                 isLoading={isResolving}
             >
                 {onlyCopies.length > 0 && (
-                    <ul className="max-h-48 space-y-2 overflow-y-auto text-sm">
-                        {onlyCopies.map(orphan => (
-                            <li key={orphan.path} className="break-all">
-                                <div className="font-medium">{orphan.name}</div>
-                                <div className="text-xs text-muted-foreground">{orphan.path}</div>
-                            </li>
-                        ))}
-                    </ul>
+                    <div className="space-y-2 text-sm">
+                        <p>No other copy was verified for these files.</p>
+                        <ul className="max-h-48 space-y-2 overflow-y-auto">
+                            {onlyCopies.map(orphan => (
+                                <li key={orphan.path} className="break-all">
+                                    <div className="font-medium">{orphan.name}</div>
+                                    <div className="text-xs text-muted-foreground">{orphan.path}</div>
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
                 )}
             </ConfirmationDialog>
         </div>

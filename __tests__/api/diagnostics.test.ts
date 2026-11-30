@@ -69,6 +69,25 @@ describe('Diagnostics orphan actions', () => {
         expect(mocks.scan).toHaveBeenCalledWith(folderPath);
     });
 
+    it('refuses to move an orphan when the series already has another copy', async () => {
+        inspect.mockImplementation(async () => Response.json([orphan(source, true)]));
+        const res = await request('move-orphan', { path: source, seriesId: 'nova' });
+        expect(res.status).toBe(409);
+        await expect(readFile(source, 'utf8')).resolves.toBe('orphan');
+        await expect(readFile(destination)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('returns the plain orphan list when inspection fails and blocks mutations', async () => {
+        inspect.mockImplementation(async () => new Response(null, { status: 503 }));
+        expect(await scanOrphans()).toEqual([{
+            path: source, name: path.basename(source), owner: null, hasOtherCopy: false, destinationExists: false,
+        }]);
+        expect((await request('delete-orphans', { paths: [source], confirmedOnlyCopies: [source] })).status).toBe(500);
+        expect((await request('move-orphan', { path: source, seriesId: 'nova' })).status).toBe(500);
+        await expect(readFile(source, 'utf8')).resolves.toBe('orphan');
+        await expect(readFile(destination)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     it('requests a targeted scan when the published file exists but unlinking the original fails', async () => {
         expect(await scanOrphans()).toMatchObject([{ destinationExists: false }]);
         const unlink = vi.spyOn(fs, 'unlink').mockRejectedValue(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));

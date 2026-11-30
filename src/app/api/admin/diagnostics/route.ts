@@ -93,7 +93,13 @@ export async function POST(request: Request) {
             });
 
             Logger.log(`Manual Orphan Scan complete via Rust. Found ${filteredOrphans.length} orphaned files.`, filteredOrphans.length > 0 ? "warn" : "success");
-            return NextResponse.json({ orphans: await inspectOrphans(filteredOrphans) } satisfies DiagnosticsScanReply);
+            const orphans = await inspectOrphans(filteredOrphans).catch(error => {
+                Logger.log(`Orphan inspection unavailable: ${getErrorMessage(error)}`, 'warn');
+                return filteredOrphans.map(file => ({
+                    path: file, name: path.basename(file), owner: null, hasOtherCopy: false, destinationExists: false,
+                }));
+            });
+            return NextResponse.json({ orphans } satisfies DiagnosticsScanReply);
         }
 
         // --- RUST OFFLOADED SCAN: ARCHIVE INTEGRITY ---
@@ -198,6 +204,9 @@ export async function POST(request: Request) {
                 const [orphan] = orphans;
                 if (!orphan.owner || orphan.owner.id !== payload.seriesId) {
                     return NextResponse.json({ error: "The series match changed. Run the scan again." }, { status: 409 });
+                }
+                if (orphan.hasOtherCopy) {
+                    return NextResponse.json({ error: "The series already has this issue. Run the scan again." }, { status: 409 });
                 }
                 let originalRetained: boolean;
                 try {

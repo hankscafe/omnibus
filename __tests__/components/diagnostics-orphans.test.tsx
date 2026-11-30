@@ -8,7 +8,7 @@
 // actually deleted.
 import '@testing-library/jest-dom';
 import React from 'react';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import DiagnosticsPage from '@/app/admin/diagnostics/page';
 
@@ -31,6 +31,7 @@ const ORPHANS = [
     { path: '/comics/Valiant/Ninjak/Ninjak 001.cbz', name: 'Ninjak 001.cbz' },
     { path: '/comics/Valiant/Ninjak/Ninjak 002.cbz', name: 'Ninjak 002.cbz' },
 ];
+let scanResults: typeof ORPHANS;
 
 // The delete answer: by default the server deleted everything it was sent.
 let deleteReply: (paths: string[]) => { ok: boolean; body: any } = (paths) => ({ ok: true, body: { success: true, deleted: paths } });
@@ -48,11 +49,12 @@ async function scanOrphans() {
 beforeEach(() => {
     toastMock.mockReset();
     fetchMock.mockReset();
+    scanResults = ORPHANS;
     deleteReply = (paths) => ({ ok: true, body: { success: true, deleted: paths } });
     fetchMock.mockImplementation(async (url: string, init?: any) => {
         const body = JSON.parse(init?.body || '{}');
         if (url === '/api/admin/diagnostics' && body.action === 'scan-orphans') {
-            return { ok: true, json: async () => ({ orphans: ORPHANS }) };
+            return { ok: true, json: async () => ({ orphans: scanResults }) };
         }
         if (url === '/api/admin/diagnostics' && body.action === 'delete-orphans') {
             const r = deleteReply(body.payload.paths);
@@ -63,6 +65,33 @@ beforeEach(() => {
 });
 
 describe('Diagnostics: deleting orphaned files asks first (#284)', () => {
+    it('lists only unverified copies in the single confirmation and offers Delete for a duplicate', async () => {
+        const owner = { id: 'ninjak', name: 'Ninjak', folderPath: '/comics/Valiant/Ninjak' };
+        scanResults = ORPHANS.map((orphan, index) => ({ ...orphan, owner, hasOtherCopy: index === 1 }));
+        await scanOrphans();
+        expect(screen.getAllByRole('button', { name: 'Move into series' })).toHaveLength(1);
+        expect(screen.getByText('The series already has this issue.')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: /Select All/i }));
+        fireEvent.click(screen.getByRole('button', { name: /^Delete \(2\)$/ }));
+        const dialog = within(await screen.findByRole('dialog'));
+        expect(dialog.getByText(ORPHANS[0].path)).toBeInTheDocument();
+        expect(dialog.queryByText(ORPHANS[1].path)).not.toBeInTheDocument();
+        fireEvent.click(dialog.getByRole('button', { name: 'Delete 2 files' }));
+        await waitFor(() => expect(deleteCalls()).toHaveLength(1));
+        expect(JSON.parse(deleteCalls()[0][1].body).payload.confirmedOnlyCopies).toEqual([ORPHANS[0].path]);
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    });
+
+    it('renders the plain scan list without Move and warns for every selected file', async () => {
+        await scanOrphans();
+        expect(screen.queryByRole('button', { name: 'Move into series' })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /Select All/i }));
+        fireEvent.click(screen.getByRole('button', { name: /^Delete \(2\)$/ }));
+        const dialog = within(await screen.findByRole('dialog'));
+        for (const orphan of ORPHANS) expect(dialog.getByText(orphan.path)).toBeInTheDocument();
+    });
+
     it('says what the files are instead of calling them wasted', async () => {
         await scanOrphans();
         expect(screen.queryByText(/Wasted Files/i)).not.toBeInTheDocument();

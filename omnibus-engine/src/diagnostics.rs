@@ -380,6 +380,15 @@ fn orphan_candidate(path: &Path, roots: &[std::path::PathBuf]) -> Option<std::pa
 }
 
 pub(crate) async fn inspect_orphans(db: &Db, paths: Vec<String>) -> Result<Vec<OrphanDetails>> {
+    inspect_orphans_with(db, paths, crate::scanner::orphan_evidence).await
+}
+
+async fn inspect_orphans_with(
+    db: &Db,
+    paths: Vec<String>,
+    read_evidence: impl Fn(&Path) -> (Vec<(&'static str, String)>, String, bool) + Copy + Send + 'static,
+) -> Result<Vec<OrphanDetails>> {
+    use futures_util::{stream, StreamExt};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -404,19 +413,34 @@ pub(crate) async fn inspect_orphans(db: &Db, paths: Vec<String>) -> Result<Vec<O
             PathBuf::from(file),
         ));
     }
+    let roots = std::sync::Arc::new(roots);
+    // Overlap archive reads without flooding network storage with concurrent opens.
+    const ARCHIVE_READ_CONCURRENCY: usize = 4;
+    let candidates = stream::iter(paths.into_iter()
+        .filter(|path| !indexed.contains(&path.replace('\\', "/").to_lowercase())))
+        .map(|path| {
+            let roots = roots.clone();
+            tokio::task::spawn_blocking(move || {
+                let candidate = PathBuf::from(&path);
+                let real = orphan_candidate(&candidate, &roots)?;
+                let evidence = read_evidence(&candidate);
+                Some((path, real, evidence))
+            })
+        })
+        .buffered(ARCHIVE_READ_CONCURRENCY);
+    futures_util::pin_mut!(candidates);
+
     let mut owners: HashMap<(_, _), Vec<OrphanOwner>> = HashMap::new();
     let mut details = Vec::new();
-    for path in paths {
-        if indexed.contains(&path.replace('\\', "/").to_lowercase()) {
-            continue;
-        }
-        let candidate = PathBuf::from(&path);
-        let roots = roots.clone();
-        let Some((real, (volumes, number, annual))) = tokio::task::spawn_blocking(move || {
-            let real = orphan_candidate(&candidate, &roots)?;
-            let evidence = crate::scanner::orphan_evidence(&candidate);
-            Some((real, evidence))
-        }).await? else { continue };
+    while let Some(result) = candidates.next().await {
+        let (path, real, (volumes, number, annual)) = match result {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => continue,
+            Err(error) => {
+                log::warn!("[Orphan Inspection] Archive read task failed: {error}");
+                continue;
+            }
+        };
         if indexed.contains(&real.to_string_lossy().to_lowercase()) {
             continue;
         }
@@ -538,6 +562,15 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_owner_requires_provider_volume_evidence_and_a_copy_must_exist() {
+        check_orphan_inspection(false).await;
+    }
+
+    #[tokio::test]
+    async fn orphan_inspection_preserves_order_after_an_archive_task_panics() {
+        check_orphan_inspection(true).await;
+    }
+
+    async fn check_orphan_inspection(include_panicking_archive: bool) {
         use std::fs;
         use std::io::Write;
 
@@ -593,9 +626,24 @@ mod tests {
         let outside = root.join("Nova #005.cbz");
         write_comic(&outside, "<ComicInfo><ComicVineVolumeId>8421</ComicVineVolumeId></ComicInfo>");
 
-        let paths = [tagged, wrong_provider, title_only, from_sidecar, outside, copy];
-        let details = inspect_orphans(&db, paths.iter().map(|p| p.to_str().unwrap().to_string()).collect()).await.unwrap();
-        assert_eq!(details.len(), 4, "outside and indexed files are excluded");
+        let expected = [&tagged, &wrong_provider, &title_only, &from_sidecar]
+            .map(|path| path.to_str().unwrap().to_string());
+        let mut paths = vec![tagged, wrong_provider, title_only, from_sidecar, outside, copy];
+        if include_panicking_archive {
+            let bad = alternate.join("bad.cbz");
+            fs::write(&bad, b"invalid archive").unwrap();
+            paths.insert(1, bad);
+        }
+        let paths = paths.into_iter().map(|p| p.to_str().unwrap().to_string()).collect();
+        let details = if include_panicking_archive {
+            inspect_orphans_with(&db, paths, |path| {
+                assert_ne!(path.file_name().unwrap(), "bad.cbz", "simulated archive reader panic");
+                crate::scanner::orphan_evidence(path)
+            }).await
+        } else {
+            inspect_orphans(&db, paths).await
+        }.unwrap();
+        assert_eq!(details.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(), expected);
         assert_eq!(details[0].owner.as_ref().map(|owner| owner.id.as_str()), Some("nova"));
         assert!(details[0].has_other_copy);
         assert!(details[1].owner.is_none());

@@ -16,7 +16,7 @@ export async function inspectOrphans(paths: string[]): Promise<OrphanFile[]> {
     const details: Omit<OrphanFile, 'name' | 'destinationExists'>[] = await response.json();
     return Promise.all(details.map(async orphan => {
         const name = path.basename(orphan.path);
-        const destination = orphan.owner && path.resolve(orphan.owner.folderPath, name);
+        const destination = !orphan.hasOtherCopy && orphan.owner && path.resolve(orphan.owner.folderPath, name);
         const destinationExists = !!destination && destination !== path.resolve(orphan.path)
             && await fs.lstat(destination).then(() => true, () => false);
         return { ...orphan, name, destinationExists };

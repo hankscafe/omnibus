@@ -235,6 +235,68 @@ pub(crate) fn temp_sibling(target: &Path, tag: &str) -> PathBuf {
     target.with_file_name(format!(".{}.{}-{}.tmp", short, tag, &token[..12]))
 }
 
+/// What an in-place rewrite saw of the file it opened (#301): its size and modified time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
+        Self { len: meta.len(), modified: meta.modified().ok() }
+    }
+}
+
+#[cfg(test)]
+type ReplaceHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: runs as replace_if_unchanged starts, so a test can move or change the original
+    /// the way Standardize or another writer can while a big archive is being rewritten (#301).
+    static BEFORE_REPLACE: std::cell::RefCell<Option<ReplaceHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The last step of every in-place archive rewrite (#301): renames `tmp` over `path` only while
+/// `path` still holds the file the rewrite read. Standardize can move that file while a big
+/// archive is being rewritten, and renaming over its old name then creates a second copy there
+/// instead of replacing anything. So when the file is gone or changed (another size or modified
+/// time; inode numbers aren't dependable on SMB and FUSE mounts), the temp file is removed and
+/// Ok(false) comes back: nothing changed, and the caller says so. A failed rename removes the temp
+/// file too.
+pub(crate) fn replace_if_unchanged(tmp: &Path, path: &Path, opened: FileStamp) -> std::io::Result<bool> {
+    #[cfg(test)]
+    BEFORE_REPLACE.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(path);
+        }
+    });
+    let unchanged = fs::metadata(path).is_ok_and(|now| now.is_file() && FileStamp::of(&now) == opened);
+    if !unchanged {
+        let _ = fs::remove_file(tmp);
+        return Ok(false);
+    }
+    fs::rename(tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(tmp);
+    })?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// Runs `f` with `change` applied to the original right before its rewrite is renamed into
+    /// place, the moment Standardize's move lands in #301.
+    pub(crate) fn changing_mid_rewrite<R>(change: impl Fn(&Path) + 'static, f: impl FnOnce() -> R) -> R {
+        super::BEFORE_REPLACE.with(|hook| *hook.borrow_mut() = Some(Box::new(change)));
+        let out = f();
+        super::BEFORE_REPLACE.with(|hook| *hook.borrow_mut() = None);
+        out
+    }
+}
+
 /// Never clobber an existing .cbz when converting to one (the rule page removal and cover insertion
 /// already follow): the original stays as it is — CBR/CB7 read natively — and the caller reports
 /// why. A .cbz source is a repack of itself, not a conversion, so it is never refused.
@@ -1139,6 +1201,7 @@ pub fn remove_pages_from_cbz(path: &Path, entry_names: &[String]) -> Result<usiz
     }
 
     let file = File::open(path).with_context(|| format!("Failed to open archive: {:?}", path))?;
+    let opened = FileStamp::of(&file.metadata().context("Failed to read the archive's size and date")?);
     let mut archive = zip::ZipArchive::new(file).context("Failed to read archive")?;
 
     // Verify every requested name against the archive's CURRENT page list — a mismatch means the
@@ -1209,12 +1272,11 @@ pub fn remove_pages_from_cbz(path: &Path, entry_names: &[String]) -> Result<usiz
         return Err(e);
     }
 
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        anyhow::anyhow!("Failed to swap the rewritten archive into place: {}", e)
-    })?;
-
-    Ok(expected_remaining)
+    match replace_if_unchanged(&tmp_path, path, opened) {
+        Ok(true) => Ok(expected_remaining),
+        Ok(false) => anyhow::bail!("The file was moved or changed while its pages were being removed, so nothing was changed. Open it again and retry."),
+        Err(e) => anyhow::bail!("Failed to swap the rewritten archive into place: {}", e),
+    }
 }
 
 /// Entry name for an embedded cover (issue #189 follow-up): must sort strictly BEFORE the
@@ -1254,6 +1316,7 @@ pub fn insert_cover_into_cbz(path: &Path, image: &[u8], ext: &str) -> Result<(St
     }
 
     let file = File::open(path).with_context(|| format!("Failed to open archive: {:?}", path))?;
+    let opened = FileStamp::of(&file.metadata().context("Failed to read the archive's size and date")?);
     let mut archive = zip::ZipArchive::new(file).context("Failed to read archive")?;
     let images = sorted_image_entries(&mut archive);
     let entry_name = cover_entry_name(images.first().map(|s| s.as_str()), ext);
@@ -1314,12 +1377,11 @@ pub fn insert_cover_into_cbz(path: &Path, image: &[u8], ext: &str) -> Result<(St
         return Err(e);
     }
 
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        anyhow::anyhow!("Failed to swap the rewritten archive into place: {}", e)
-    })?;
-
-    Ok((entry_name, expected_count))
+    match replace_if_unchanged(&tmp_path, path, opened) {
+        Ok(true) => Ok((entry_name, expected_count)),
+        Ok(false) => anyhow::bail!("The file was moved or changed while the cover was being added, so nothing was changed. Try again."),
+        Err(e) => anyhow::bail!("Failed to swap the rewritten archive into place: {}", e),
+    }
 }
 
 /// Cover insertion for ANY natively readable archive. CBZ (including zip-in-disguise) rewrites
@@ -2272,6 +2334,101 @@ mod tests {
         let t = temp_sibling(Path::new(&long), "pages");
         let n = t.file_name().unwrap().to_string_lossy().len();
         assert!(n <= 255, "{} bytes", n);
+    }
+
+    // #301: a rewrite is renamed into place only while the file at the path is still the one it read.
+    #[test]
+    fn replace_if_unchanged_swaps_in_the_rewrite_only_over_the_file_it_read() {
+        use std::time::{Duration, SystemTime};
+        let dir = scratch_dir();
+        let path = dir.join("Batman 001.cbz");
+        let stamp = |p: &Path| FileStamp::of(&fs::metadata(p).unwrap());
+        let rewrite = || {
+            let tmp = temp_sibling(&path, "embed");
+            fs::write(&tmp, b"rewrite").unwrap();
+            tmp
+        };
+        let set_modified = |p: &Path, t: SystemTime| File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+
+        // Unchanged: the rewrite replaces it.
+        fs::write(&path, b"original").unwrap();
+        let opened = stamp(&path);
+        let tmp = rewrite();
+        assert!(replace_if_unchanged(&tmp, &path, opened).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"rewrite");
+        assert!(!tmp.exists());
+
+        // The same size with another modified time (someone else's rewrite): left as it is.
+        fs::write(&path, b"original").unwrap();
+        let opened = stamp(&path);
+        fs::write(&path, b"ORIGINAL").unwrap();
+        set_modified(&path, SystemTime::now() + Duration::from_secs(3600));
+        let tmp = rewrite();
+        assert!(!replace_if_unchanged(&tmp, &path, opened).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"ORIGINAL");
+        assert!(!tmp.exists(), "the temp file is removed");
+
+        // Another size with the same modified time: left as it is.
+        fs::write(&path, b"original").unwrap();
+        let read = fs::metadata(&path).unwrap();
+        fs::write(&path, b"a longer replacement").unwrap();
+        set_modified(&path, read.modified().unwrap());
+        let tmp = rewrite();
+        assert!(!replace_if_unchanged(&tmp, &path, FileStamp::of(&read)).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"a longer replacement");
+        assert!(!tmp.exists());
+
+        // Gone (Standardize moved it): nothing is created at the old name.
+        let opened = stamp(&path);
+        fs::remove_file(&path).unwrap();
+        let tmp = rewrite();
+        assert!(!replace_if_unchanged(&tmp, &path, opened).unwrap());
+        assert!(!path.exists(), "no copy at the old name");
+        assert!(!tmp.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    // #301: Standardize moved the archive while its pages were being removed.
+    #[test]
+    fn page_removal_never_leaves_a_copy_at_the_name_the_file_moved_from() {
+        let dir = scratch_dir();
+        let cbz = make_pages_cbz(&dir);
+        let before = fs::read(&cbz).unwrap();
+        let renamed = dir.join("Renamed #001.cbz");
+        let to = renamed.clone();
+
+        let err = test_support::changing_mid_rewrite(move |p| fs::rename(p, &to).unwrap(),
+            || remove_pages_from_cbz(&cbz, &["page1.jpg".to_string()])).unwrap_err();
+
+        assert!(err.to_string().contains("moved or changed"), "{err}");
+        assert_eq!(names_in(&dir), vec!["Renamed #001.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(fs::read(&renamed).unwrap(), before, "the moved original is untouched");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // #301: the same, while a cover was being added.
+    #[test]
+    fn cover_insert_never_leaves_a_copy_at_the_name_the_file_moved_from() {
+        let dir = scratch_dir();
+        let cbz = make_pages_cbz(&dir);
+        let before = fs::read(&cbz).unwrap();
+        let renamed = dir.join("Renamed #001.cbz");
+        let to = renamed.clone();
+
+        let err = test_support::changing_mid_rewrite(move |p| fs::rename(p, &to).unwrap(),
+            || insert_cover_into_cbz(&cbz, b"uploaded cover bytes", "jpg")).unwrap_err();
+
+        assert!(err.to_string().contains("moved or changed"), "{err}");
+        assert_eq!(names_in(&dir), vec!["Renamed #001.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(fs::read(&renamed).unwrap(), before, "the moved original is untouched");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

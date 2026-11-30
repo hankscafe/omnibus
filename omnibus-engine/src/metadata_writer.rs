@@ -1021,8 +1021,9 @@ fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
 
     let tmp_path = crate::converter::temp_sibling(path, "embed");
 
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<crate::converter::FileStamp> {
         let file = File::open(path)?;
+        let opened = crate::converter::FileStamp::of(&file.metadata()?);
         let mut archive = ZipArchive::new(file)?;
 
         let tmp_file = File::create(&tmp_path)?;
@@ -1043,19 +1044,24 @@ fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
         zip_writer.write_all(xml_content.as_bytes())?;
         zip_writer.finish()?;
 
-        Ok(())
+        Ok(opened)
     })();
 
     match result {
-        Ok(_) => {
+        Ok(opened) => {
             // FIX (comicinfo-embed-logging): the rename result was silently discarded via .is_ok() --
             // a failure here (e.g. cross-device rename, permissions) left the .tmp file orphaned on
             // disk with no trace in any log.
-            match std::fs::rename(&tmp_path, path) {
-                Ok(_) => true,
+            match crate::converter::replace_if_unchanged(&tmp_path, path, opened) {
+                Ok(true) => true,
+                // #301: Standardize renamed the file (or another writer replaced it) while this
+                // rewrite ran. Renaming over the old name would leave a second copy there.
+                Ok(false) => {
+                    log::warn!("[Writer] {} was moved or changed while its ComicInfo.xml was being written, so it was left as it is; the next metadata sync writes it", file_path);
+                    false
+                }
                 Err(e) => {
                     log::error!("[Writer] Failed to rename {} into place over {}: {}", tmp_path.display(), file_path, e);
-                    let _ = std::fs::remove_file(&tmp_path);
                     false
                 }
             }
@@ -1181,6 +1187,30 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left, vec!["Batman 001.cbz", "Batman 001.cbz.tmp"], "no temp file of ours left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #301: Standardize renamed a big trade while its ComicInfo.xml was being written. The rewrite
+    // was then renamed over the old name anyway, which left a second, full copy there.
+    #[test]
+    fn an_embed_never_leaves_a_copy_at_the_name_standardize_moved_the_file_from() {
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_moved_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("Absolute Batman v02 - Abomination (2026).cbz");
+        let renamed = dir.join("Absolute Batman #002.cbz");
+        std::fs::write(&old, crate::converter::stored_zip(&[("01.jpg", b"page")])).unwrap();
+        let before = std::fs::read(&old).unwrap();
+        let to = renamed.clone();
+
+        let ok = crate::converter::test_support::changing_mid_rewrite(move |path| std::fs::rename(path, &to).unwrap(),
+            || inject_xml_into_zip(old.to_str().unwrap(), "<ComicInfo>NEW</ComicInfo>"));
+
+        assert!(!ok, "the embed reports that it wrote nothing");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, vec!["Absolute Batman #002.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(std::fs::read(&renamed).unwrap(), before, "the renamed original is untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

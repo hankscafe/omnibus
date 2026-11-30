@@ -315,7 +315,60 @@ describe('Smart Matcher — Auto-Scan covers', () => {
         await screen.findByText('Conan & Dragonero (2026)');
         fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
         await screen.findByText('5 Issues');
+        expect(screen.getByText('Score: 1.10')).toBeTruthy();
         expect(screen.queryByTestId('matched-issue')).toBeNull();
+    });
+});
+
+describe('Smart Matcher — Accept All minimum score', () => {
+    const weakItem = { ...RAW_ITEM, id: 'raw_WmFnb3I', name: 'Zagor 001', folderPath: '/unmatched/Zagor 001.cbz' };
+    const weakSuggestion = { ...SEARCH_RESULT, id: 77, name: 'Zagor Adventures' };
+    // Nineteen of twenty tokens match (0.95), with a -0.05 adjustment for the year gap.
+    const cutoffName = 'The Secret Adventures of the Young Detective and Her Friends in the Hidden City Beneath the Mountains of the North';
+    const cutoffItem = { ...RAW_ITEM, id: 'raw_cutoff', name: cutoffName, year: 2020 };
+    const cutoffSuggestion = { ...SEARCH_RESULT, id: 90, name: cutoffName.replace(/North$/, 'South'), year: 2023 };
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        // Use the existing cache format, which stores provider results without scores.
+        sessionStorage.setItem('omnibus-smartmatch-suggestions-METRON', JSON.stringify({
+            ts: Date.now(),
+            data: {
+                [RAW_ITEM.id]: SEARCH_RESULT,
+                [weakItem.id]: weakSuggestion,
+                [cutoffItem.id]: cutoffSuggestion,
+            },
+        }));
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each([
+        { threshold: 'off', expectedIds: [16180, 77, 90] },
+        { threshold: '0.90', expectedIds: [16180, 90] },
+        { threshold: '1.00', expectedIds: [16180] },
+    ])('submits the eligible rows with minimum score $threshold', async ({ threshold, expectedIds }) => {
+        const submitted = vi.fn();
+        stubFetchRouter([
+            ['/api/admin/unmatched', () => ok([RAW_ITEM, weakItem, cutoffItem])],
+            ['/api/admin/config', () => ok({ settings: [{ key: 'primary_metadata_source', value: 'METRON' }] })],
+            ['/api/library/match-series/bulk', (_url, init) => {
+                const { items } = JSON.parse(init.body);
+                submitted(items.map((item: { metadataId: number }) => item.metadataId));
+                return ok({ results: items.map(() => ({ ok: true })) });
+            }],
+        ]);
+
+        render(<SmartMatchPage />);
+        await screen.findByRole('button', { name: 'Accept All (3)' });
+        expect(screen.getByText('Score: 0.90')).toBeTruthy();
+        const control = screen.getByRole('combobox', { name: 'Min. score for Accept All' }) as HTMLSelectElement;
+        expect(control.value).toBe('off');
+        if (threshold !== 'off') fireEvent.change(control, { target: { value: threshold } });
+
+        fireEvent.click(screen.getByRole('button', { name: `Accept All (${expectedIds.length})` }));
+        await waitFor(() => expect(submitted).toHaveBeenCalledExactlyOnceWith(expectedIds));
+        if (threshold !== 'off') expect(screen.getByText(weakSuggestion.name)).toBeTruthy();
     });
 });
 

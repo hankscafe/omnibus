@@ -17,7 +17,7 @@ import Link from "next/link"
 import { Logger } from "@/lib/logger"
 import { getErrorMessage, errorMessageOr } from "@/lib/utils/error";
 import { extractIssueNumber } from "@/lib/utils/issue-parser"
-import { buildManualSuggestion, buildKeepCarry, cleanProviderId, findIssueIdByNumber, resolveIssueIdByNumber, acceptableForBulk, seriesQueryFromName, pickSuggestion, closedRequestsNote, realSuggestion, matchedIssueLine, type ManualSuggestion, type MatchSuggestion, type SuggestionState } from "@/lib/utils/smart-match-search"
+import { buildManualSuggestion, buildKeepCarry, cleanProviderId, findIssueIdByNumber, resolveIssueIdByNumber, acceptableForBulk, seriesQueryFromName, scoreSearchResult, pickSuggestion, closedRequestsNote, realSuggestion, matchedIssueLine, type ManualSuggestion, type MatchSuggestion, type SuggestionState } from "@/lib/utils/smart-match-search"
 import SmartMatchMetadataDialog, { type SmartMatchOverride, type SmartMatchSeed, buildFolderPreview, shouldEmbedIssueCover, COMIC_INFO_DEFAULT_KEYS } from "@/components/smart-match-metadata-dialog"
 import { FolderCollisionDialog, type FolderCollision, type CollisionResolution } from "@/components/folder-collision-dialog"
 import { AttachLocalCollectedDialog } from "@/components/attach-local-collected-dialog"
@@ -43,6 +43,16 @@ type MetaEditorSeed = SmartMatchSeed & { metadataId?: string | number; metadataS
 // volatile nature of a matching session.
 const SCAN_CACHE_PREFIX = 'omnibus-smartmatch-suggestions';
 const SCAN_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+const ACCEPT_ALL_THRESHOLD_KEY = 'omnibus-smartmatch-accept-all-threshold';
+const ACCEPT_ALL_THRESHOLDS = ['0.80', '0.90', '1.00'];
+
+function suggestionScore(series: UnmatchedItem, suggestion: MatchSuggestion) {
+    const { query, year } = seriesQueryFromName(series.name, series.year);
+    const { score } = scoreSearchResult(query, year, suggestion);
+    // Correct floating-point error at hundredth boundaries before rounding down.
+    return Math.floor((score + Number.EPSILON) * 100) / 100;
+}
 
 function readScanCache(provider: string): Record<string, SuggestionState> {
     try {
@@ -187,6 +197,17 @@ export default function SmartMatchPage() {
     const [isSelectionMode, setIsSelectionMode] = useState(false);
     const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
     const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+    const [acceptAllThreshold, setAcceptAllThreshold] = useState('off');
+    useEffect(() => {
+        try {
+            const saved = localStorage.getItem(ACCEPT_ALL_THRESHOLD_KEY);
+            if (saved && ACCEPT_ALL_THRESHOLDS.includes(saved)) setAcceptAllThreshold(saved);
+        } catch { /* private mode */ }
+    }, []);
+    const updateAcceptAllThreshold = (value: string) => {
+        setAcceptAllThreshold(value);
+        try { localStorage.setItem(ACCEPT_ALL_THRESHOLD_KEY, value); } catch { /* private mode */ }
+    };
     // Accept All progress: null = idle, otherwise {done, total} across the chunked bulk calls.
     const [acceptAllProgress, setAcceptAllProgress] = useState<{ done: number; total: number } | null>(null);
     const [isBulkManualMatch, setIsBulkManualMatch] = useState(false);
@@ -443,9 +464,7 @@ export default function SmartMatchPage() {
                 // ("X-Men 001 (2024)"), and the issue number pollutes the provider query. The year is
                 // kept aside for ranking and never sent — the search route would only turn it into a
                 // boolean sort that pulls every same-year volume ahead of the exact name.
-                const { query: cleanName, year: nameYear } = seriesQueryFromName(series.name);
-                // A loose file has no year of its own (undefined), so its name's year is used.
-                const wantedYear = series.year != null && series.year > 0 ? series.year : nameYear;
+                const { query: cleanName, year: wantedYear } = seriesQueryFromName(series.name, series.year);
                 const query = `${cleanName} ${wantedYear ?? ''}`.trim();
 
                 Logger.log(`[Smart Match Debug] Auto-scanning for "${query}" using provider: ${searchProvider}`, 'debug');
@@ -668,7 +687,11 @@ export default function SmartMatchPage() {
     const visibleUnmatched = showIgnored ? unmatched : unmatched.filter(s => !s.isIgnored);
     // Accept All never touches an ignored row: the point of ignoring is that a bulk action can't
     // quietly undo it while it happens to be on screen (shared helper, unit-tested).
-    const acceptableSeries = acceptableForBulk(unmatched, suggestions);
+    const acceptableSeries = acceptableForBulk(unmatched, suggestions).filter(series => {
+        if (acceptAllThreshold === 'off') return true;
+        const suggestion = realSuggestion(suggestions[series.id]);
+        return suggestion && suggestionScore(series, suggestion) >= Number(acceptAllThreshold);
+    });
 
     const handleAcceptAll = async () => {
         const targets = acceptableSeries;
@@ -1160,7 +1183,7 @@ export default function SmartMatchPage() {
                     </div>
                 </div>
                 
-                <div className="flex flex-col sm:flex-row flex-wrap gap-3 w-full lg:w-auto shrink-0 items-stretch sm:items-center">
+                <div className="flex flex-col sm:flex-row flex-wrap gap-3 w-full lg:w-auto lg:max-w-[65%] lg:justify-end items-stretch sm:items-center">
                     <Button 
                         variant={isSelectionMode ? "secondary" : "outline"} 
                         onClick={() => { setIsSelectionMode(!isSelectionMode); setSelectedItems(new Set()); }} 
@@ -1188,10 +1211,24 @@ export default function SmartMatchPage() {
                         {isScanning ? <><Loader2 className="w-5 h-5 mr-2 animate-spin shrink-0" /> <span className="whitespace-nowrap">Scanning...</span></> : <><FolderSearch className="w-5 h-5 mr-2 shrink-0" /> <span className="whitespace-nowrap">Start Auto-Scan</span></>}
                     </Button>
 
+                    <label className="flex h-12 w-full sm:w-auto items-center justify-between gap-2 rounded-md border border-border bg-background px-3 text-sm font-medium" title="Accept All skips suggestions scored below this">
+                        <span className="whitespace-nowrap">Min. score</span>
+                        <select
+                            aria-label="Min. score for Accept All"
+                            value={acceptAllThreshold}
+                            onChange={event => updateAcceptAllThreshold(event.target.value)}
+                            disabled={acceptAllProgress !== null}
+                            className="rounded border border-border bg-background px-2 py-1 text-foreground"
+                        >
+                            <option value="off">Off</option>
+                            {ACCEPT_ALL_THRESHOLDS.map(score => <option key={score} value={score}>{score}</option>)}
+                        </select>
+                    </label>
+
                     <Button
                         onClick={handleAcceptAll}
                         disabled={isScanning || isBulkProcessing || acceptAllProgress !== null || acceptableSeries.length === 0}
-                        title="Accept every suggestion the auto-scan produced (rows without a suggestion are skipped)"
+                        title="Accept suggestions that meet the minimum score, if set"
                         className="h-12 w-full sm:w-auto flex-1 sm:flex-none bg-green-600 hover:bg-green-700 text-white font-bold px-6 shadow-lg border-0"
                     >
                         {acceptAllProgress
@@ -1342,6 +1379,9 @@ export default function SmartMatchPage() {
                                             <div className="min-w-0 flex-1">
                                                 <h4 className="font-bold text-foreground break-words whitespace-normal text-sm leading-tight">{suggestion.name}</h4>
                                                 <p className="text-xs text-muted-foreground break-words whitespace-normal mt-1">{suggestion.publisher || 'Unknown'} • {suggestion.year || '????'}</p>
+                                                <p className="text-xs text-muted-foreground" title="Name similarity plus a year adjustment">
+                                                    Score: {suggestionScore(series, suggestion).toFixed(2)}
+                                                </p>
                                                 {/* Item 15B: a loose file is one issue of this series - say which. */}
                                                 {series.isRawFile && (() => {
                                                     const line = matchedIssueLine(suggestion, issueOverrides[series.id]?.issueNumber || extractIssueNumber(series.name), issueOverrides[series.id]?.issueId);

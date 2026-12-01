@@ -651,7 +651,9 @@ mod tests {
         assert_eq!(details[3].owner.as_ref().map(|owner| owner.id.as_str()), Some("nova"));
         assert!(!details[3].has_other_copy, "a missing issue file is not another copy");
         db.pool.close().await;
-        fs::remove_dir_all(root).unwrap();
+        // Best effort: on Windows the just-closed SQLite file can still be held for a moment, and a
+        // failed cleanup of a temp folder isn't a failed inspection.
+        let _ = fs::remove_dir_all(root);
     }
 
     // #282: while rayon's shared pool was busy, a walk came back empty: the Deep Storage Scan wrote

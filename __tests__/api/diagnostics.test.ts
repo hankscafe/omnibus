@@ -139,7 +139,9 @@ describe('Diagnostics orphan actions', () => {
         const outside = path.join(scratch, 'outside');
         await mkdir(outside);
         const symlinkFolder = path.join(library, 'outside-link');
-        await symlink(outside, symlinkFolder, 'dir');
+        // A junction: Windows refuses a 'dir' symlink without Developer Mode (EPERM), and Node ignores
+        // the type everywhere else.
+        await symlink(outside, symlinkFolder, 'junction');
         folderPath = symlinkFolder;
 
         const res = await request('move-orphan', { path: source, seriesId: 'nova' });

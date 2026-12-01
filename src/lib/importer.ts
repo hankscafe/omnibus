@@ -946,6 +946,51 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     Logger.log(`[Importer Debug] Target move operation: [${actualSourceFile}] -> [${finalPath}]`, 'debug');
 
     try {
+      // #295: the row this download fills is decided BEFORE anything is copied (#293's rule, on the
+      // download path). Its number: the file's own ComicInfo, else a Special's, else the name's.
+      // #203: the annual domain is part of numbering identity, so "Annual #1" never pairs with the
+      // plain #1 - signals: ComicInfo <Format> / <Number> shape / filename; #271: with the same run
+      // guard as the naming above.
+      let issueNum = extractIssueNumber(fileName);
+      if (specialMatch) issueNum = specialMatch.number;
+      if (xmlMeta?.number) issueNum = xmlMeta.number;
+      const isAnnual = annualFlagAfterRunGuard(
+          { format: xmlMeta?.format, number: xmlMeta?.number, filename: fileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
+          issueNum,
+          seriesRows,
+      );
+      const allSeriesIssues = series?.id ? await prisma.issue.findMany({ where: { seriesId: series.id } }) : [];
+      // A Special's download fills its lane's own row; anything else never takes a Special's row
+      // (#255). Not found: a new row, unbound, which the lane's name claim then binds. Nor a
+      // collected edition's book: a run download is never "Vol. 1" of a trade.
+      const sameNumberRow = specialLane
+          ? allSeriesIssues.find(i => i.attachedVolumeId === specialLane.id && isSameIssue(i.number, issueNum))
+          : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !isNonAnnualLaneRow(i) && isSameIssue(i.number, issueNum));
+      const rowFileOnDisk = !!sameNumberRow?.filePath && fs.existsSync(sameNumberRow.filePath);
+      // Never orphan a file the library has: a row whose file is still on disk is filled by a
+      // download that says it is ANOTHER issue (its ComicInfo id, same provider) only at the cost
+      // of that file - left on disk with no row. The download gets a row of its own instead, and
+      // the request waits for a person.
+      const keptOtherFile = sameNumberRow && rowFileOnDisk && namesAnotherIssue(sameNumberRow, embeddedIssueId, xmlMeta?.metadataSource)
+          ? sameNumberRow : null;
+      // #295: any other download of an issue whose file is still on disk is a second copy - a stale
+      // download folder, a duplicate request, a file that came in another way meanwhile (nothing in
+      // Omnibus asks for an issue it has). The library's file wins: the download isn't copied or
+      // moved anywhere, no row changes, and the request waits for a person. Not imported, so an
+      // admin's upload falls back to the watched folder, which parks it the same way.
+      if (sameNumberRow?.filePath && rowFileOnDisk && !keptOtherFile) {
+          const downloadAt = unwrappedFrom ?? actualSourceFile;
+          Logger.log(`[Importer] Not filing ${path.basename(downloadAt)}: #${sameNumberRow.number} of ${series?.name ?? 'the series'} already has a file (${sameNumberRow.filePath}). The download stays where it is.`, 'warn');
+          await prisma.request.update({
+              where: { id: requestId },
+              data: {
+                  status: 'NEEDS_REVIEW',
+                  statusNote: `#${sameNumberRow.number} already has a file in the library (${path.basename(sameNumberRow.filePath)}), so this download wasn't filed as a second copy. It is still at ${downloadAt}.`,
+              },
+          });
+          return false;
+      }
+
       await fs.ensureDir(destFolder);
 
       if (fs.existsSync(finalPath)) {
@@ -1027,21 +1072,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
               : await countArchivePages(finalPath);
       }
 
-      // A row of the same number whose file was kept because the download names another issue.
-      let keptOtherFile: { number: string } | null = null;
       if (series?.id) {
-         let issueNum = extractIssueNumber(fileName);
-         if (specialMatch) issueNum = specialMatch.number;
-         if (xmlMeta?.number) issueNum = xmlMeta.number;
-         // #203: annual domain — part of numbering identity, so the dedupe below never pairs
-         // "Annual #1" with the plain #1. Signals: ComicInfo <Format> / <Number> shape / filename.
-         // #271: with the same run guard as the naming above.
-         const isAnnual = annualFlagAfterRunGuard(
-             { format: xmlMeta?.format, number: xmlMeta?.number, filename: fileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
-             issueNum,
-             seriesRows,
-         );
-
          const writersStr = xmlMeta?.writers?.length ? JSON.stringify(xmlMeta.writers) : null;
          const artistsStr = xmlMeta?.artists?.length ? JSON.stringify(xmlMeta.artists) : null;
          const charsStr = xmlMeta?.characters?.length ? JSON.stringify(xmlMeta.characters) : null;
@@ -1070,22 +1101,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
              communityRating: xmlMeta?.communityRating ?? null,
          };
 
-         const allSeriesIssues = await prisma.issue.findMany({
-             where: { seriesId: series.id }
-         });
-         // A Special's download fills its lane's own row; anything else never takes a Special's row
-         // (#255). Not found: a new row, unbound, which the lane's name claim then binds. Nor a
-         // collected edition's book: a run download is never "Vol. 1" of a trade.
-         const sameNumberRow = specialLane
-             ? allSeriesIssues.find(i => i.attachedVolumeId === specialLane.id && isSameIssue(i.number, issueNum))
-             : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !isNonAnnualLaneRow(i) && isSameIssue(i.number, issueNum));
-         // Never orphan a file the library has: a row whose file is still on disk is filled by a
-         // download that says it is ANOTHER issue (its ComicInfo id, same provider) only at the cost
-         // of that file - left on disk with no row. The download gets a row of its own instead, and
-         // the request waits for a person.
-         keptOtherFile = !!sameNumberRow && namesAnotherIssue(sameNumberRow, embeddedIssueId, xmlMeta?.metadataSource)
-             && !!sameNumberRow.filePath && fs.existsSync(sameNumberRow.filePath)
-             ? sameNumberRow : null;
+         // The row decided before the copy (above): the download's own row when it names another
+         // issue, else the same-number row - whose file was gone, or which had none.
          const existingIssue = keptOtherFile ? undefined : sameNumberRow;
          const targetMetaId = xmlMeta?.metadataIssueId ? xmlMeta.metadataIssueId.toString() : `unmatched_${Math.random()}`;
          const targetMetaSource = xmlMeta?.metadataIssueId ? xmlMeta.metadataSource : 'LOCAL';

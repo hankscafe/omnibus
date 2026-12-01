@@ -587,6 +587,37 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
             };
             let final_dest = dest_folder.join(format!("{}.{}", new_filename, dest_ext));
 
+            // #295 (#293's rule at this door): the issue row this file would fill, read BEFORE the
+            // move - same number, same annual domain (#203). A row whose file is still on disk keeps
+            // it: this file is a second copy and is parked in /unmatched for review, never filed beside
+            // it and never moved over a library file of the same name (robust_move replaces its
+            // destination). A row whose file is gone takes this one, as before.
+            let existing_issue: Option<(String, Option<String>)> = sqlx::query(
+                r#"SELECT id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "filePath" FROM "Issue" WHERE "seriesId" = $1"#,
+            )
+            .bind(&series_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .find_map(|r| {
+                let n: String = r.get("number");
+                let row_annual = r.try_get::<i64, _>("is_annual").map(|v| v != 0).unwrap_or(false);
+                (row_annual == is_annual && crate::metadata::is_same_issue(&n, &issue_num))
+                    .then(|| (r.get::<String, _>("id"), r.try_get::<Option<String>, _>("filePath").unwrap_or(None)))
+            });
+            if let Some((_, Some(held))) = &existing_issue {
+                if Path::new(held).is_file() {
+                    log::warn!(
+                        "[Watched Sync] {:?} is another copy of '{}' #{}: the library's file {} stays. Parked in unmatched for review.",
+                        path.file_name().unwrap_or_default(), series_name, issue_num, held
+                    );
+                    if park_to_unmatched(&db, &watched_dir, &handoff_path, &path, &unmatched_dir).await { unmatched_count += 1; }
+                    continue;
+                }
+            }
+            let existing_issue_id = existing_issue.map(|(id, _)| id);
+
             if robust_move(&path, &final_dest).is_ok() {
                 // Move sibling images (Cover scans) utilizing the original path
                 if let Some(parent_dir) = file_data.original_path.parent() {
@@ -659,21 +690,8 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 let page_count = tokio::task::spawn_blocking(move || crate::converter::count_zip_pages(&count_path))
                     .await.ok().flatten().unwrap_or(0);
 
-                // Dedupe: update an existing issue with the same number — in the same annual
-                // domain (#203) — instead of inserting a duplicate.
-                let existing_issue_id: Option<String> = sqlx::query(
-                    r#"SELECT id, number, CAST("isAnnual" AS INTEGER) AS is_annual FROM "Issue" WHERE "seriesId" = $1"#,
-                )
-                .bind(&series_id)
-                .fetch_all(&db.pool)
-                .await
-                .unwrap_or_default()
-                .iter()
-                .find_map(|r| {
-                    let n: String = r.get("number");
-                    let row_annual = r.try_get::<i64, _>("is_annual").map(|v| v != 0).unwrap_or(false);
-                    if row_annual == is_annual && crate::metadata::is_same_issue(&n, &issue_num) { Some(r.get::<String, _>("id")) } else { None }
-                });
+                // Dedupe: an existing issue with the same number - in the same annual domain (#203),
+                // read before the move above - is updated instead of inserting a duplicate.
 
                 // #240 PR B: the id the handoff reports is the issue row this file really landed
                 // in — the existing row when that number already had one, the new id otherwise.
@@ -1980,6 +1998,123 @@ mod handoff_tests {
         let new5: Vec<_> = rows.iter().filter(|r| r.1 == "5" && r.0 != "sp_5").collect();
         assert!(new5.len() == 1 && new5[0].2 == 1, "{rows:?}");
         assert_eq!(rows.len(), 5, "{rows:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #295: a library with one series ('wf', Worlds Finest) for the second-copy tests below.
+    async fn second_copy_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Db) {
+        let base = std::env::temp_dir().join(format!("omnibus_ws295_{}_{}", tag, uuid::Uuid::new_v4()));
+        let (watched, unmatched, lib) = (base.join("watched"), base.join("unmatched"), base.join("lib"));
+        let series_dir = lib.join("DC Comics").join("Worlds Finest (2022)");
+        for d in [&watched, &unmatched, &series_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let db = handoff_db(&base).await;
+        for ddl in [
+            r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
+            r#"CREATE TABLE "Library" (id TEXT PRIMARY KEY, name TEXT, path TEXT, "isDefault" BOOLEAN NOT NULL DEFAULT false, "isManga" BOOLEAN NOT NULL DEFAULT false)"#,
+            r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER, "folderPath" TEXT, "metadataId" TEXT,
+                "metadataSource" TEXT, "matchState" TEXT, "isManga" BOOLEAN NOT NULL DEFAULT false, "seriesGroup" TEXT, "libraryId" TEXT,
+                imprint TEXT, "hasCustomMetadata" BOOLEAN NOT NULL DEFAULT false, "updatedAt" DATETIME)"#,
+            r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, number TEXT, "isAnnual" BOOLEAN NOT NULL DEFAULT false, status TEXT,
+                "filePath" TEXT, name TEXT, description TEXT, writers TEXT, artists TEXT, characters TEXT, "matchState" TEXT,
+                "metadataId" TEXT, "metadataSource" TEXT, "pageCount" INTEGER NOT NULL DEFAULT 0, "releaseDate" TEXT,
+                "attachedVolumeId" TEXT, "fileAddedAt" DATETIME, "createdAt" DATETIME)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.expect("create table");
+        }
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path, "isDefault") VALUES ('lib', 'Comics', $1, true)"#)
+            .bind(lib.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('wf', 'Worlds Finest', 'DC Comics', 2022, $1, '141907', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(series_dir.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        (base, watched, unmatched, series_dir, db)
+    }
+
+    /// A comic for the watched folder, its ComicInfo naming Worlds Finest and the given number;
+    /// `marker` (the Title) tells two copies of one issue apart.
+    fn drop_comic(watched: &Path, name: &str, number: &str, marker: &str) {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(watched.join(name)).unwrap());
+        zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(format!(
+            r#"<?xml version="1.0"?><ComicInfo><Series>Worlds Finest</Series><Number>{number}</Number><Year>2022</Year><Title>{marker}</Title><Publisher>DC Comics</Publisher><ComicVineVolumeId>141907</ComicVineVolumeId></ComicInfo>"#
+        ).as_bytes()).unwrap();
+        zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        zw.finish().unwrap();
+    }
+
+    async fn sweep(db: &Db, watched: &Path, unmatched: &Path) -> (i32, i32) {
+        let (imported, parked, _) = sweep_folders(db.clone(), watched.to_string_lossy().to_string(), unmatched.to_string_lossy().to_string())
+            .await.expect("the sweep runs");
+        (imported, parked)
+    }
+
+    async fn rows_for(db: &Db, number: &str) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(r#"SELECT id, "filePath" FROM "Issue" WHERE number = $1 ORDER BY id"#)
+            .bind(number).fetch_all(&db.pool).await.unwrap()
+    }
+
+    // #295 (and #293's rule): a file dropped for an issue whose row already has its file on disk
+    // is a second copy. It is parked in /unmatched; the row and the library's file stay as they
+    // were. Another issue dropped beside it imports as usual.
+    #[tokio::test]
+    async fn a_dropped_copy_of_an_issue_the_library_has_is_parked_not_filed() {
+        let (base, watched, unmatched, series_dir, db) = second_copy_fixture("copy").await;
+        let held = series_dir.join("Worlds Finest #002 (an older name).cbz");
+        std::fs::write(&held, b"the library's copy").unwrap();
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('run_2', 'wf', '2', 'DOWNLOADED', $1, '911244', 'COMICVINE', 'MATCHED')"#)
+            .bind(held.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        drop_comic(&watched, "Worlds Finest 002.cbz", "2", "a second copy");
+        drop_comic(&watched, "Worlds Finest 003.cbz", "3", "a new issue");
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 1));
+
+        assert_eq!(rows_for(&db, "2").await, vec![("run_2".to_string(), Some(held.to_string_lossy().to_string()))]);
+        assert_eq!(std::fs::read(&held).unwrap(), b"the library's copy");
+        assert_eq!(names_in(&unmatched), vec!["Worlds Finest 002.cbz".to_string()], "the copy is parked for review");
+        assert_eq!(names_in(&series_dir).iter().filter(|n| n.contains("002")).count(), 1, "{:?}", names_in(&series_dir));
+        let new3 = rows_for(&db, "3").await;
+        assert!(new3.len() == 1 && new3[0].1.as_deref().is_some_and(|f| Path::new(f).is_file()), "{new3:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The same copy under the name the library's file already has used to replace that file.
+    #[tokio::test]
+    async fn a_dropped_copy_never_overwrites_the_file_at_its_name() {
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("same_name").await;
+        drop_comic(&watched, "Worlds Finest 003.cbz", "3", "the first copy");
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+        let first = rows_for(&db, "3").await;
+        let held = first[0].1.clone().expect("the first copy has the row");
+        let held_bytes = std::fs::read(&held).unwrap();
+
+        drop_comic(&watched, "Worlds Finest 003.cbz", "3", "a later copy");
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (0, 1));
+
+        assert_eq!(rows_for(&db, "3").await, first);
+        assert_eq!(std::fs::read(&held).unwrap(), held_bytes, "the library's file is untouched");
+        assert_eq!(names_in(&unmatched), vec!["Worlds Finest 003.cbz".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A row whose file is gone (renamed or deleted outside Omnibus) takes the dropped file, as before.
+    #[tokio::test]
+    async fn a_dropped_file_fills_a_row_whose_file_is_gone() {
+        let (base, watched, unmatched, series_dir, db) = second_copy_fixture("gone").await;
+        let gone = series_dir.join("Worlds Finest #002 (deleted).cbz").to_string_lossy().to_string();
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('run_2', 'wf', '2', 'DOWNLOADED', $1, '911244', 'COMICVINE', 'MATCHED')"#)
+            .bind(&gone).execute(&db.pool).await.unwrap();
+        drop_comic(&watched, "Worlds Finest 002.cbz", "2", "the replacement");
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+
+        let rows = rows_for(&db, "2").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "run_2");
+        assert!(rows[0].1.as_deref().is_some_and(|f| f != gone && Path::new(f).is_file()), "{rows:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

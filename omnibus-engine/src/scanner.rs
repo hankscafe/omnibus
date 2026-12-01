@@ -2642,8 +2642,9 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // Any-driver bool rule.
     // #255 / #257: and the row's attachment, so a lane's file (a Special's, a collected edition's)
     // dedupes within its lane, and a run file never repoints a lane's row.
-    // (row id, number, isAnnual, attachedVolumeId)
-    type KnownIssue = (String, String, bool, Option<String>);
+    // Item 31: and the row's file, so a row whose file is still on disk is never handed a second copy.
+    // (row id, number, isAnnual, attachedVolumeId, filePath)
+    type KnownIssue = (String, String, bool, Option<String>, Option<String>);
     let mut series_issue_nums: std::collections::HashMap<String, Vec<KnownIssue>> = std::collections::HashMap::new();
     let mut series_meta_nums: std::collections::HashMap<String, Vec<(String, String, bool)>> = std::collections::HashMap::new();
     // #271: (metadataSource, metadataId, number, main_run) per series, for the main-run guard below.
@@ -2651,7 +2652,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     if !involved_series.is_empty() {
         // Portable IN (...) list — see the ghost-purge note above on `= ANY($1)`.
         let ph = Db::in_placeholders(1, involved_series.len());
-        let sql = format!(r#"SELECT "seriesId", id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "metadataId", "metadataSource", "attachedVolumeId" FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
+        let sql = format!(r#"SELECT "seriesId", id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "metadataId", "metadataSource", "attachedVolumeId", "filePath" FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
         let mut q = sqlx::query(&sql);
         for sid in &involved_series {
             q = q.bind(sid);
@@ -2662,8 +2663,9 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             let row_annual = r.try_get::<i64, _>("is_annual").map(|v| v != 0).unwrap_or(false);
             let row_lane = r.try_get::<Option<String>, _>("attachedVolumeId").unwrap_or(None);
             let main_run = !row_annual && row_lane.is_none();
+            let row_file = r.try_get::<Option<String>, _>("filePath").unwrap_or(None);
             series_issue_nums.entry(sid.clone()).or_default()
-                .push((r.get::<String, _>("id"), r.get::<String, _>("number"), row_annual, row_lane));
+                .push((r.get::<String, _>("id"), r.get::<String, _>("number"), row_annual, row_lane, row_file));
             // (metadataId, number, isAnnual) per series for the embedded-id conflict check below (#194 (c2)).
             if let Ok(Some(mid)) = r.try_get::<Option<String>, _>("metadataId") {
                 if !mid.is_empty() && !mid.starts_with("unmatched") {
@@ -2677,8 +2679,9 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
 
     // GATHER (file I/O): decide repoint-vs-insert and compute page counts for every file BEFORE
     // any transaction opens (invariant above). The dedupe fold-in stays order-dependent: a number
-    // gathered earlier in this batch parks in series_issue_nums so a later same-number file
-    // repoints against it instead of double-inserting, even though the INSERT itself flushes later.
+    // gathered earlier in this batch parks in series_issue_nums (with its file) so a later
+    // same-number file is left without a row instead of double-inserting or taking the new row over
+    // (item 31), even though the INSERT itself flushes later.
     // #203 Phase 1: attachments already on these series, keyed by (series, source, provider volume
     // id). A new annual FILE landing in an attached series binds itself here — same zero-API rule as
     // the fresh-folder restore: the file's own ComicInfo names its volume.
@@ -2726,6 +2729,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     };
 
     let mut pending_writes: Vec<PendingIssueWrite> = Vec::new();
+    let mut copies_left_unlinked = 0usize;
     for (series_id, file, info) in parsed_files {
         let file_name = Path::new(&file).file_name().unwrap_or_default().to_string_lossy().to_string();
         // The folder-derived series name isn't in scope on this path (files landing in EXISTING
@@ -2784,15 +2788,25 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // "Batman Annual 001" repoints its annual row, never the plain #1. On a match the file was
         // renamed/moved — repoint the existing row's filePath rather than inserting a second row.
         // A lane's file dedupes within its own lane; any other file never repoints a lane's row.
-        let dup_id: Option<String> = series_issue_nums.get(&series_id).and_then(|v| match &lane {
+        let dup: Option<(String, Option<String>)> = series_issue_nums.get(&series_id).and_then(|v| match &lane {
             Some((lane, lane_num, _)) => v.iter()
-                .find(|(_, n, _, att)| att.as_deref() == Some(lane.as_str()) && crate::metadata::is_same_issue(n, lane_num))
-                .map(|(id, _, _, _)| id.clone()),
+                .find(|(_, n, _, att, _)| att.as_deref() == Some(lane.as_str()) && crate::metadata::is_same_issue(n, lane_num))
+                .map(|(id, _, _, _, f)| (id.clone(), f.clone())),
             None => v.iter()
-                .find(|(_, n, ann, att)| *ann == is_annual && crate::metadata::is_same_issue(n, &issue_num) && !is_lane_row(att))
-                .map(|(id, _, _, _)| id.clone()),
+                .find(|(_, n, ann, att, _)| *ann == is_annual && crate::metadata::is_same_issue(n, &issue_num) && !is_lane_row(att))
+                .map(|(id, _, _, _, f)| (id.clone(), f.clone())),
         });
-        if let Some(eid) = dup_id {
+        // Item 31: only a row whose file is gone takes this one (a file renamed on disk). A row whose
+        // file is still there keeps it, and this copy stays without a row - two copies of one issue
+        // used to trade the row on every scan. Diagnostics' Orphaned Files lists the copy.
+        if let Some((_, Some(held))) = &dup {
+            if Path::new(held).is_file() {
+                copies_left_unlinked += 1;
+                log::debug!("[Scanner] {} is another copy of an issue whose file is still on disk ({}) - left without a row.", file, held);
+                continue;
+            }
+        }
+        if let Some((eid, _)) = dup {
             // Repointed file: refresh the page count too (a 0-count row may finally have a readable zip).
             let page_count = count_pages_blocking(&file).await;
             pending_writes.push(PendingIssueWrite::Repoint { issue_id: eid, file, page_count });
@@ -2851,7 +2865,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         }
         // Track the number so another file with the same number later in this batch dedupes
         // against it instead of inserting a second row.
-        series_issue_nums.entry(series_id.clone()).or_default().push((issue_id.clone(), issue_num.clone(), is_annual, attached_volume_id.clone()));
+        series_issue_nums.entry(series_id.clone()).or_default().push((issue_id.clone(), issue_num.clone(), is_annual, attached_volume_id.clone(), Some(file.clone())));
         pending_writes.push(PendingIssueWrite::Insert(Box::new(NewIssueRow {
             issue_id,
             series_id,
@@ -2865,6 +2879,13 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             page_count,
             fm,
         })));
+    }
+
+    if copies_left_unlinked > 0 {
+        log::info!(
+            "[Scanner] {} file(s) left without a row: each is another copy of an issue whose file is still on disk. Diagnostics -> Orphaned Files lists them.",
+            copies_left_unlinked
+        );
     }
 
     // FLUSH in short chunked transactions (invariant above: no file I/O from here to commit).
@@ -4845,6 +4866,115 @@ mod tests {
     ] {
         sqlx::query(ddl).execute(&db.pool).await.expect("create schema");
     }
+    }
+
+    /// A series folder of its own with one library, for the 5B repoint tests below (item 31).
+    async fn repoint_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, crate::db::Db) {
+        let base = std::env::temp_dir().join(format!("omnibus_{}_{}", tag, Uuid::new_v4()));
+        let series_dir = base.join("BOOM! Studios").join("Power Rangers Prime (2024)");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        let db_file = base.join("repoint.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path) VALUES ('lib', 'Comics', $1)"#)
+            .bind(base.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('prp', $1, 'Power Rangers Prime', 2024, 'BOOM! Studios', '161049', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(series_dir.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        (base, series_dir, db)
+    }
+
+    fn page_cbz(dir: &Path, name: &str) -> String {
+        use std::io::Write as _;
+        let p = dir.join(name);
+        let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+        zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        zw.finish().unwrap();
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    async fn files_for_number(db: &crate::db::Db, number: &str) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(r#"SELECT id, "filePath" FROM "Issue" WHERE number = $1 ORDER BY id"#)
+            .bind(number).fetch_all(&db.pool).await.unwrap()
+    }
+
+    // Item 31: two copies of one issue in a series folder (one with the row, one a scan found
+    // beside it) used to trade the row on every scan - the "new" copy took it, which made the
+    // other one new for the next scan. A row whose file is still on disk keeps it; the copy stays
+    // unlinked (Diagnostics' Orphaned Files lists it as an issue the series already has).
+    #[tokio::test]
+    async fn two_copies_of_one_issue_never_trade_the_row_between_scans() {
+        let (base, series_dir, db) = repoint_fixture("item31_copies").await;
+        let kept = page_cbz(&series_dir, "Power Rangers Prime #001.cbz");
+        page_cbz(&series_dir, "Power Rangers Prime 001 (2024).cbz");
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('issue_1', 'prp', '1', 'DOWNLOADED', $1, '1083785', 'COMICVINE', 'MATCHED')"#)
+            .bind(&kept).execute(&db.pool).await.unwrap();
+
+        for scan in 1..=2 {
+            scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+            assert_eq!(files_for_number(&db, "1").await, vec![("issue_1".to_string(), Some(kept.clone()))],
+                "scan {scan}: the row keeps the file it had, and the copy gets no row");
+        }
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The repoint stays for what it is for: a file renamed on disk takes its row back.
+    #[tokio::test]
+    async fn a_renamed_file_takes_its_row_back() {
+        let (base, series_dir, db) = repoint_fixture("item31_renamed").await;
+        let gone = series_dir.join("Power Rangers Prime #002 (old name).cbz").to_string_lossy().replace('\\', "/");
+        let renamed = page_cbz(&series_dir, "Power Rangers Prime #002.cbz");
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('issue_2', 'prp', '2', 'DOWNLOADED', $1, '1083786', 'COMICVINE', 'MATCHED')"#)
+            .bind(&gone).execute(&db.pool).await.unwrap();
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+
+        assert_eq!(files_for_number(&db, "2").await, vec![("issue_2".to_string(), Some(renamed))]);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A folder scan (an import's, a Move into series') skips the ghost pass, so the row still holds
+    // the old, missing path when 5B sees the renamed file: the file on disk is what decides.
+    #[tokio::test]
+    async fn a_renamed_file_takes_its_row_back_in_a_folder_scan_too() {
+        let (base, series_dir, db) = repoint_fixture("item31_renamed_folder").await;
+        let gone = series_dir.join("Power Rangers Prime #002 (old name).cbz").to_string_lossy().replace('\\', "/");
+        let renamed = page_cbz(&series_dir, "Power Rangers Prime #002.cbz");
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('issue_2', 'prp', '2', 'DOWNLOADED', $1, '1083786', 'COMICVINE', 'MATCHED')"#)
+            .bind(&gone).execute(&db.pool).await.unwrap();
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(),
+            Some(series_dir.to_string_lossy().replace('\\', "/"))).await.expect("folder scan");
+
+        assert_eq!(files_for_number(&db, "2").await, vec![("issue_2".to_string(), Some(renamed))]);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Two new copies of one number in a single scan: the first gets the new row, the second no
+    // longer takes it over within the same scan - so the next scan finds nothing to trade.
+    #[tokio::test]
+    async fn two_new_copies_in_one_scan_settle_on_one_row_and_stay() {
+        let (base, series_dir, db) = repoint_fixture("item31_new").await;
+        page_cbz(&series_dir, "Power Rangers Prime #003.cbz");
+        page_cbz(&series_dir, "Power Rangers Prime 003 (2024).cbz");
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+        let first = files_for_number(&db, "3").await;
+        assert_eq!(first.len(), 1, "one row for #3: {first:?}");
+        assert!(first[0].1.as_deref().is_some_and(|f| Path::new(f).is_file()), "{first:?}");
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("rescan");
+        assert_eq!(files_for_number(&db, "3").await, first, "the next scan leaves it where it is");
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // #257: a series folder holding the run's issues AND a local collected edition's books. New

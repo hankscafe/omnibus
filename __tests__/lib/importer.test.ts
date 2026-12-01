@@ -309,8 +309,11 @@ describe('File System: Importer Engine', () => {
             expect(data.fileAddedAt).toBeInstanceOf(Date);
         });
 
-        it('leaves the stamp alone when the download replaces a file the row already had', async () => {
+        // #295: a row whose file is still on disk keeps it (see "never orphans" below), so the
+        // download only fills a row whose old file is gone - and that is no new arrival either.
+        it('leaves the stamp alone when the download fills a row whose old file is gone', async () => {
             batmanRequest();
+            vi.mocked(fs.existsSync).mockImplementation((p: any) => !String(p).endsWith('Batman #01.cbr'));
             const { prisma } = await import('@/lib/db');
             const OLD = new Date('2026-06-01T08:00:00.000Z');
             (prisma.issue.findMany as any).mockResolvedValue([issueRow({ filePath: '/library/comics/DC Comics/Batman (2016)/Batman #01.cbr', status: 'DOWNLOADED', fileAddedAt: OLD })]);
@@ -532,22 +535,51 @@ describe('File System: Importer Engine', () => {
             expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
         });
 
-        it("replaces the row's file as before when the ComicInfo names the same issue (an upgrade)", async () => {
-            const { filled, statuses } = await download([runRow({})],
+        // #295: a download of the issue a row already has on disk is a second copy (a stale download
+        // folder, a duplicate request, a file that came in another way meanwhile) - nothing in Omnibus
+        // asks for an issue it has. The library's file wins, as in match-series (#293): the download
+        // isn't copied or moved anywhere, no row changes, and the request waits for a person.
+        it("keeps the row's file when the download is the same issue: nothing copied, Needs Review naming both (#295)", async () => {
+            vi.mocked(fs.copy).mockClear();
+            vi.mocked(fs.move).mockClear();
+            const { filled, created, statuses } = await download([runRow({})],
                 { series: 'Batman', number: '1', metadataIssueId: '900001', metadataSource: 'COMICVINE' });
-            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
-            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+            expect(filled).toEqual([]);
+            expect(created).toEqual([]);
+            expect(fs.copy).not.toHaveBeenCalled();
+            expect(fs.move).not.toHaveBeenCalled();
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses[0].statusNote).toContain('#1');
+            expect(statuses[0].statusNote).toContain('Batman #001.cbz');
+            expect(statuses[0].statusNote).toContain('Batman 01.cbz');
+            expect(notifierSendAlert.mock.calls.some((c: any[]) => c[0] === 'comic_available')).toBe(false);
+            expect(loggerLog.mock.calls.some((c: any[]) => /already has a file/.test(String(c[0])))).toBe(true);
         });
 
-        it('replaces it as before when the download carries no issue id, or another provider\'s', async () => {
+        it('says the download was not imported, so an admin upload falls back to the watched folder', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date(),
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce({ series: 'Batman', number: '1' });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false,
+            });
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([runRow({})]);
+            expect(await Importer.importRequest('req_1')).toBe(false);
+        });
+
+        it('keeps it too when the download carries no issue id, or another provider\'s (nothing says it is another issue)', async () => {
             for (const ci of [
                 { series: 'Batman', number: '1' },
                 // A file tagged with the series' volume only names its provider, not an issue.
                 { series: 'Batman', number: '1', metadataSource: 'COMICVINE' },
                 { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'METRON' },
             ]) {
-                const { filled } = await download([runRow({})], ci);
-                expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+                const { filled, created, statuses } = await download([runRow({})], ci);
+                expect(filled).toEqual([]);
+                expect(created).toEqual([]);
+                expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
             }
         });
 
@@ -558,10 +590,30 @@ describe('File System: Importer Engine', () => {
             expect(created).toEqual([]);
         });
 
-        it('replaces a file as before when the row has only a placeholder id (nothing proven)', async () => {
-            const { filled } = await download([runRow({ metadataId: 'unmatched_abc' })],
+        it('keeps a file the row has even when the row only has a placeholder id (#295)', async () => {
+            const { filled, created, statuses } = await download([runRow({ metadataId: 'unmatched_abc' })],
                 { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
+            expect(filled).toEqual([]);
+            expect(created).toEqual([]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+        });
+
+        it("an annual download is kept out of an annual row that has its file, the same way", async () => {
+            const { filled, created, statuses } = await download(
+                [runRow({ id: 'ann_1', isAnnual: true, filePath: '/library/comics/DC Comics/Batman (2016)/Batman Annual #001 (2016).cbz' })],
+                { series: 'Batman', number: '1', format: 'Annual' });
+            expect(filled).toEqual([]);
+            expect(created).toEqual([]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+        });
+
+        it("a run download beside an annual row with a file still fills the run's own empty row", async () => {
+            const { filled, statuses } = await download([
+                runRow({ id: 'ann_1', isAnnual: true, filePath: '/library/comics/DC Comics/Batman (2016)/Batman Annual #001 (2016).cbz' }),
+                runRow({ filePath: null, status: 'WANTED' }),
+            ], { series: 'Batman', number: '1' });
             expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
         });
 
         it("an annual download still fills its annual lane's row", async () => {

@@ -47,12 +47,13 @@ function isNewerVersion(latest: string, current: string): boolean {
 }
 
 export async function GET(req: NextRequest) {
-  // Use the new centralized API Auth
-  const authResult = await validateApiKey(req);
+  // #304: admin API keys only - the stats carry every user's downloads and the server's paths, so a
+  // reading app's profile key gets 403.
+  const authResult = await validateApiKey(req, { adminOnly: true });
 
   if (!authResult.valid) {
     Logger.log(`[Stats API] Auth Failed! ${authResult.error || 'Invalid API Key.'}`, 'warn');
-    return NextResponse.json({ error: authResult.error || 'Unauthorized. Invalid API Key.' }, { status: 401 });
+    return NextResponse.json({ error: authResult.error || 'Unauthorized. Invalid API Key.' }, { status: authResult.status ?? 401 });
   }
 
   try {

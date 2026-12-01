@@ -2,6 +2,30 @@
 import { prisma } from './db';
 import crypto from 'crypto';
 import { Logger } from './logger';
+import type { User } from '@prisma/client';
+
+/// Which kind of key a request carried: an admin API key (Settings → Access & Security, admins
+/// only), a user's profile key for reading apps (OpdsKey, any signed-in user), or the legacy key.
+export type ApiKeyType = 'ADMIN_KEY' | 'OPDS_KEY' | 'LEGACY_ADMIN';
+
+export interface ApiKeyResult {
+    valid: boolean;
+    user: User | null;
+    keyType: ApiKeyType | null;
+    error?: string;
+    /// Set on a refusal that isn't a 401: 403 for a valid key of the wrong kind (#304).
+    status?: number;
+}
+
+export interface ValidateApiKeyOptions {
+    /// #304: true on the endpoints meant for admin API keys (/api/v1/stats, /api/cron). A profile
+    /// key is made by any signed-in user for a reading app, so there it gets 403, whoever owns it.
+    /// The OPDS and Komga routes - what profile keys are for - leave this off.
+    adminOnly?: boolean;
+}
+
+export const PROFILE_KEY_REFUSED =
+    "This endpoint takes an API key from Settings → Access & Security. A profile key for a reading app can't be used here.";
 
 /// Constant-time equality for shared secrets. Guards length first (timingSafeEqual throws on unequal
 /// buffer lengths), then compares in constant time so the endpoint can't be used as a byte-by-byte
@@ -13,7 +37,7 @@ export function secretsMatch(provided: string | null | undefined, expected: stri
     return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-export async function validateApiKey(req: Request) {
+export async function validateApiKey(req: Request, options: ValidateApiKeyOptions = {}): Promise<ApiKeyResult> {
     const authHeader = req.headers.get('authorization') || '';
     const tokenFromBearer = authHeader.startsWith('Bearer ') ? authHeader.replace('Bearer ', '').trim() : null;
     
@@ -74,6 +98,10 @@ export async function validateApiKey(req: Request) {
             if (opdsKey.expiresAt && new Date() > opdsKey.expiresAt) {
                 Logger.log(`[API Auth Debug] OPDS key validation failed: Key has expired`, 'debug');
                 return { valid: false, user: null, keyType: null, error: "OPDS Key has expired." };
+            }
+            if (options.adminOnly) {
+                Logger.log(`[API Auth Debug] Refused a profile key on an admin-only endpoint (User: ${opdsKey.user.username})`, 'debug');
+                return { valid: false, user: null, keyType: null, status: 403, error: PROFILE_KEY_REFUSED };
             }
             prisma.opdsKey.update({ where: { id: opdsKey.id }, data: { lastUsedAt: new Date() } }).catch(() => {});
             return { valid: true, user: opdsKey.user, keyType: 'OPDS_KEY' };

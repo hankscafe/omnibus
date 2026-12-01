@@ -8,11 +8,12 @@ import { validateApiKey } from '@/lib/api-auth';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-    const authResult = await validateApiKey(req);
+    // #304: admin API keys only - a reading app's profile key gets 403.
+    const authResult = await validateApiKey(req, { adminOnly: true });
 
     if (!authResult.valid) {
         Logger.log(`[CRON] Blocked unauthorized execution attempt. ${authResult.error || ''}`, 'warn');
-        return NextResponse.json({ error: authResult.error || 'Unauthorized. Invalid API Key.' }, { status: 401 });
+        return NextResponse.json({ error: authResult.error || 'Unauthorized. Invalid API Key.' }, { status: authResult.status ?? 401 });
     }
 
     try {

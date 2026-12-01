@@ -61,6 +61,33 @@ describe('API Route: GET /api/v1/stats', () => {
         expect(data.error).toBe('Invalid API Key');
     });
 
+    // #304: the stats carry every user's downloads and the server's paths - admin API keys only.
+    it('asks for an admin API key: a reading-app profile key is not enough', async () => {
+        mocks.validateApiKey.mockResolvedValueOnce({ valid: true, user: null, keyType: 'ADMIN_KEY' });
+        mocks.transaction.mockResolvedValueOnce([10, 150, 20, 5, 2, 3]);
+        mocks.getAllActiveDownloads.mockResolvedValueOnce([]);
+
+        const req = new NextRequest('http://localhost/api/v1/stats', { headers: { 'x-api-key': 'valid_key' } });
+        await GET(req);
+
+        expect(mocks.validateApiKey).toHaveBeenCalledWith(req, { adminOnly: true });
+    });
+
+    it('answers a refused profile key with 403 and the reason, and reads nothing', async () => {
+        mocks.transaction.mockClear();
+        mocks.getAllActiveDownloads.mockClear();
+        const reason = "This endpoint takes an API key from Settings → Access & Security.";
+        mocks.validateApiKey.mockResolvedValueOnce({ valid: false, user: null, keyType: null, status: 403, error: reason });
+
+        const req = new NextRequest('http://localhost/api/v1/stats', { headers: { 'x-api-key': 'omn_reader_key' } });
+        const res = await GET(req);
+
+        expect(res.status).toBe(403);
+        expect((await res.json()).error).toBe(reason);
+        expect(mocks.transaction).not.toHaveBeenCalled();
+        expect(mocks.getAllActiveDownloads).not.toHaveBeenCalled();
+    });
+
     it('should return a 200 OK with the correct stats payload when authenticated', async () => {
         mocks.validateApiKey.mockResolvedValueOnce({ valid: true });
 

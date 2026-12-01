@@ -104,4 +104,80 @@ describe('Security: API Key Validator', () => {
         expect(result.valid).toBe(false);
         expect(result.error).toBe("API Key has expired.");
     });
+
+    // #304: /api/v1/stats and /api/cron are meant for admin API keys (Settings → Access & Security).
+    // A profile key is made by any signed-in user for a reading app, so it must not pass there, while
+    // the OPDS and Komga routes - what profile keys are for - keep taking it (they don't ask adminOnly).
+    describe('adminOnly: endpoints meant for admin API keys (#304)', () => {
+        const readerKey = {
+            id: '2', name: 'Reading app', keyHash: 'hashed', prefix: 'omn_', userId: 'user_2',
+            createdAt: new Date(), lastUsedAt: null, expiresAt: null,
+            user: { id: 'user_2', username: 'Reader', role: 'USER' }
+        };
+
+        it("refuses a valid profile key with 403 and says which key to use, without marking it used", async () => {
+            const req = new Request('http://localhost/api/v1/stats', { headers: { 'x-api-key': 'omn_reader_key' } });
+            mocks.findUniqueApiKey.mockResolvedValueOnce(null);
+            mocks.findUniqueOpdsKey.mockResolvedValueOnce(readerKey);
+
+            const result = await validateApiKey(req, { adminOnly: true });
+
+            expect(result.valid).toBe(false);
+            expect(result.status).toBe(403);
+            expect(result.user).toBeNull();
+            expect(result.keyType).toBeNull();
+            expect(result.error).toContain('Settings → Access & Security');
+            expect(mocks.updateOpdsKey).not.toHaveBeenCalled();
+        });
+
+        it("refuses an admin user's own profile key too - the kind of key decides, not its owner", async () => {
+            const req = new Request('http://localhost/api/cron', { headers: { 'x-api-key': 'omn_admin_profile_key' } });
+            mocks.findUniqueApiKey.mockResolvedValueOnce(null);
+            mocks.findUniqueOpdsKey.mockResolvedValueOnce({ ...readerKey, user: { id: 'admin_1', username: 'Admin', role: 'ADMIN' } });
+
+            const result = await validateApiKey(req, { adminOnly: true });
+
+            expect(result.valid).toBe(false);
+            expect(result.status).toBe(403);
+        });
+
+        it('still takes an admin API key', async () => {
+            const req = new Request('http://localhost/api/v1/stats', { headers: { 'x-api-key': 'valid_admin_key_123' } });
+            mocks.findUniqueApiKey.mockResolvedValueOnce({
+                id: '1', name: 'Homepage', keyHash: 'hashed', prefix: 'val', userId: 'admin_1', createdById: 'admin_1',
+                createdAt: new Date(), lastUsedAt: null, expiresAt: null,
+                user: { id: 'admin_1', username: 'Admin', role: 'ADMIN' }
+            });
+
+            const result = await validateApiKey(req, { adminOnly: true });
+
+            expect(result.valid).toBe(true);
+            expect(result.keyType).toBe('ADMIN_KEY');
+            expect(result.status).toBeUndefined();
+        });
+
+        it('still takes the legacy admin key', async () => {
+            const req = new Request('http://localhost/api/cron', { headers: { 'x-api-key': 'legacy_secret_value' } });
+            mocks.findUniqueApiKey.mockResolvedValueOnce(null);
+            mocks.findUniqueOpdsKey.mockResolvedValueOnce(null);
+            mocks.findUniqueSystem.mockResolvedValueOnce({ key: 'omnibus_api_key', value: 'legacy_secret_value' });
+
+            const result = await validateApiKey(req, { adminOnly: true });
+
+            expect(result.valid).toBe(true);
+            expect(result.keyType).toBe('LEGACY_ADMIN');
+        });
+
+        it('an endpoint that does not ask for admin keys only still takes a profile key', async () => {
+            const req = new Request('http://localhost/api/opds', { headers: { 'x-api-key': 'omn_reader_key' } });
+            mocks.findUniqueApiKey.mockResolvedValueOnce(null);
+            mocks.findUniqueOpdsKey.mockResolvedValueOnce(readerKey);
+
+            const result = await validateApiKey(req);
+
+            expect(result.valid).toBe(true);
+            expect(result.keyType).toBe('OPDS_KEY');
+            expect(result.status).toBeUndefined();
+        });
+    });
 });

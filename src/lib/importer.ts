@@ -109,6 +109,20 @@ async function noteImportBlocked(requestId: string, note: string): Promise<void>
     } catch { /* the note is a courtesy: never let it break the import's own bookkeeping */ }
 }
 
+// After a series folder moved from `from` to `to`, its issues' files are there too: each path under
+// the old folder takes the new one.
+async function repointSeriesFiles(seriesId: string, from: string, to: string): Promise<void> {
+    const existingIssues = await prisma.issue.findMany({ where: { seriesId } });
+    for (const issue of existingIssues) {
+        if (issue.filePath && issue.filePath.startsWith(from)) {
+            await prisma.issue.update({
+                where: { id: issue.id },
+                data: { filePath: issue.filePath.replace(from, to) }
+            });
+        }
+    }
+}
+
 // A lane row that is not an annual: a Special's or a collected edition's book. An annual download
 // may fill an annual lane's row; the run's downloads never take one of these.
 function isNonAnnualLaneRow(row: { attachedVolumeId?: string | null; isAnnual?: boolean | null }): boolean {
@@ -844,19 +858,22 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                     data: { folderPath: idealDestFolder, libraryId: targetLibrary.id }
                 });
 
-                const existingIssues = await prisma.issue.findMany({ where: { seriesId: series.id } });
-                for (const issue of existingIssues) {
-                    if (issue.filePath && issue.filePath.startsWith(series.folderPath)) {
-                        const newIssuePath = issue.filePath.replace(series.folderPath, idealDestFolder);
-                        await prisma.issue.update({
-                            where: { id: issue.id },
-                            data: { filePath: newIssuePath }
-                        });
-                    }
-                }
+                await repointSeriesFiles(series.id, series.folderPath, idealDestFolder);
                 destFolder = idealDestFolder;
             } catch (moveErr) {
-                destFolder = series.folderPath;
+                // #286: where the folder really is decides. The move can work and a database write
+                // after it fail; going back to the old path then re-created that folder beside the
+                // moved one (a second folder). Moved: import there, and point the files there - the
+                // series' own folderPath is written with the import below.
+                if (!fs.existsSync(series.folderPath) && fs.existsSync(idealDestFolder)) {
+                    Logger.log(`[Importer] The series folder moved to ${idealDestFolder}, but recording it failed (${getErrorMessage(moveErr)}) - importing there.`, 'warn');
+                    destFolder = idealDestFolder;
+                    await repointSeriesFiles(series.id, series.folderPath, idealDestFolder)
+                        .catch(e => Logger.log(`[Importer] Couldn't point ${series.name}'s files at ${idealDestFolder}: ${getErrorMessage(e)} - the next library scan relinks them.`, 'warn'));
+                } else {
+                    Logger.log(`[Importer] Couldn't move the series folder to ${idealDestFolder} (${getErrorMessage(moveErr)}) - importing into ${series.folderPath}.`, 'warn');
+                    destFolder = series.folderPath;
+                }
             }
         } else if (series.folderPath !== idealDestFolder && !fs.existsSync(series.folderPath)) {
             destFolder = idealDestFolder;

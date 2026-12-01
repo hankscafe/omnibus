@@ -10,6 +10,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
 import { Logger } from '@/lib/logger';
 import { cleanupEmptyDirs } from '@/lib/utils/safe-fs';
+import { movedCoverUrl, seriesCompanions } from '@/lib/series-companions';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
 import { issueFileName, issuePaddingFromSetting, issueTitleForName, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
 
@@ -236,11 +237,35 @@ export async function POST(request: NextRequest) {
             }
         }
 
+        // #286 (twin of renamer.rs): the series' own companions - series.json and the cover - go with
+        // the issues. Left behind they kept the old folder from emptying, and it stayed beside the new
+        // one like a second copy of the series. Never over a file the new folder already has; anything
+        // else in the old folder is the user's and stays (and keeps the folder).
+        const movedCompanions: string[] = [];
+        if (folderChanged && currentFolder) {
+            for (const name of seriesCompanions(currentFolder)) {
+                const src = path.join(currentFolder, name);
+                const dst = path.join(targetFolder, name);
+                if (fs.existsSync(dst)) {
+                    Logger.log(`[Rename] ${name} stays in ${currentFolder}: the new folder already has one.`, 'info');
+                    continue;
+                }
+                try {
+                    await fs.move(src, dst); // overwrite defaults to false - and we guarded above
+                    movedCompanions.push(name);
+                } catch (e) {
+                    Logger.log(`[Rename] Couldn't move ${name} out of ${currentFolder}: ${getErrorMessage(e)}`, 'error');
+                }
+            }
+        }
+        // The cover URL follows a cover file it named.
+        const newCoverUrl = movedCoverUrl(s.coverUrl, currentFolder, targetFolder, movedCompanions);
+
         // Point the series at the (now-populated) target folder.
         if (s.folderPath !== targetFolder) {
             await prisma.series.update({
                 where: { id: s.id },
-                data: { folderPath: targetFolder }
+                data: { folderPath: targetFolder, ...(newCoverUrl ? { coverUrl: newCoverUrl } : {}) }
             });
             if (folderChanged) foldersRenamed++;
         }

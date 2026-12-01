@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
     issueUpdate: vi.fn(),
     fsMove: vi.fn().mockResolvedValue(true),
     fsExistsSync: vi.fn(),
+    // #286: the series folder's listing, for the companions that move with the issues.
+    fsReaddirSync: vi.fn().mockReturnValue([]),
     log: vi.fn(),
     engineFetchLong: vi.fn(),
     auditLog: vi.fn(),
@@ -33,12 +35,14 @@ vi.mock('@/lib/db', () => ({
 vi.mock('fs-extra', () => ({
     move: mocks.fsMove,
     existsSync: mocks.fsExistsSync,
+    readdirSync: mocks.fsReaddirSync,
     ensureDir: vi.fn().mockResolvedValue(true),
     remove: vi.fn().mockResolvedValue(true),
     copy: vi.fn().mockResolvedValue(true),
-    default: { 
-        move: mocks.fsMove, 
-        existsSync: mocks.fsExistsSync, 
+    default: {
+        move: mocks.fsMove,
+        existsSync: mocks.fsExistsSync,
+        readdirSync: mocks.fsReaddirSync,
         ensureDir: vi.fn().mockResolvedValue(true),
         remove: vi.fn().mockResolvedValue(true),
         copy: vi.fn().mockResolvedValue(true)
@@ -284,6 +288,72 @@ describe('API Route: Bulk Library Renamer', () => {
                 filePath: expect.stringContaining('Batman #001.cbz')
             })
         }));
+    });
+
+    // #286: Standardize moved the issues and left series.json and the cover behind, so the old folder
+    // wasn't empty and stayed beside the new one. Omnibus' own companions go with the issues now
+    // (never over one the new folder has), the user's files stay, and the cover URL follows the cover.
+    describe('series.json and the cover go with the issues (#286)', () => {
+        const OLD = '/data/comics/Unknown/Batman (2099)';
+        const TARGET = path.join('/data/comics', 'DC Comics', 'Batman (2016)');
+        const run = async (coverUrl: string | null) => {
+            mocks.seriesFindMany.mockResolvedValue([{
+                id: 'series_1', libraryId: 'lib_1', folderPath: OLD,
+                publisher: 'DC Comics', name: 'Batman', year: 2016, isManga: false, coverUrl,
+            }]);
+            const res = await POST(new NextRequest('http://localhost/api/library/rename', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ seriesIds: ['series_1'], folderPattern: '{Publisher}/{Series} ({Year})', filePattern: '{Series} #{Issue}' }),
+            }));
+            expect(res.status).toBe(200);
+        };
+        beforeEach(() => {
+            mocks.libraryFindMany.mockResolvedValue([{ id: 'lib_1', path: '/data/comics' }]);
+            mocks.issueFindMany.mockResolvedValue([{
+                id: 'issue_1', seriesId: 'series_1', filePath: `${OLD}/Batman 1.cbz`, number: '1', releaseDate: '2016-01-01',
+            }]);
+            mocks.fsReaddirSync.mockReturnValue(['Batman 1.cbz', 'series.json', 'Cover.JPG', 'notes.txt']);
+            mocks.fsMove.mockClear();
+            mocks.seriesUpdate.mockClear();
+        });
+
+        it('moves series.json and the cover into the new folder, and the cover URL follows the cover', async () => {
+            mocks.fsExistsSync.mockImplementation((p: string | Buffer | URL) => !String(p).startsWith(TARGET));
+            const oldCover = path.join(OLD, 'Cover.JPG');
+            await run(`/api/library/cover?path=${encodeURIComponent(oldCover)}&v=7`);
+
+            expect(mocks.fsMove).toHaveBeenCalledWith(path.join(OLD, 'series.json'), path.join(TARGET, 'series.json'));
+            expect(mocks.fsMove).toHaveBeenCalledWith(oldCover, path.join(TARGET, 'Cover.JPG'));
+            expect(mocks.fsMove.mock.calls.some((c: any[]) => String(c[0]).endsWith('notes.txt'))).toBe(false);
+            const withCover = mocks.seriesUpdate.mock.calls.map((c: any[]) => c[0].data).find((d: any) => d.coverUrl);
+            expect(withCover?.coverUrl).toBe(`/api/library/cover?path=${encodeURIComponent(path.join(TARGET, 'Cover.JPG'))}&v=7`);
+        });
+
+        it('never moves a companion over one the new folder already has, and leaves a cover URL elsewhere alone', async () => {
+            mocks.fsExistsSync.mockImplementation((p: string | Buffer | URL) =>
+                String(p) === path.join(TARGET, 'series.json') || !String(p).startsWith(TARGET));
+            await run('https://comicvine.example/cover.jpg');
+
+            expect(mocks.fsMove.mock.calls.some((c: any[]) => c[0] === path.join(OLD, 'series.json'))).toBe(false);
+            expect(mocks.fsMove).toHaveBeenCalledWith(path.join(OLD, 'Cover.JPG'), path.join(TARGET, 'Cover.JPG'));
+            expect(mocks.seriesUpdate.mock.calls.some((c: any[]) => 'coverUrl' in c[0].data)).toBe(false);
+        });
+
+        it('moves nothing besides the issues when the folder stays the same', async () => {
+            mocks.fsExistsSync.mockImplementation((p: string | Buffer | URL) => !String(p).includes('#001'));
+            mocks.seriesFindMany.mockResolvedValue([{
+                id: 'series_1', libraryId: 'lib_1', folderPath: TARGET,
+                publisher: 'DC Comics', name: 'Batman', year: 2016, isManga: false, coverUrl: null,
+            }]);
+            mocks.issueFindMany.mockResolvedValue([{
+                id: 'issue_1', seriesId: 'series_1', filePath: path.join(TARGET, 'Batman 1.cbz'), number: '1', releaseDate: '2016-01-01',
+            }]);
+            await POST(new NextRequest('http://localhost/api/library/rename', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ seriesIds: ['series_1'], folderPattern: '{Publisher}/{Series} ({Year})', filePattern: '{Series} #{Issue}' }),
+            }));
+            expect(mocks.fsMove.mock.calls.map((c: any[]) => path.basename(String(c[0])))).toEqual(['Batman 1.cbz']);
+        });
     });
 
     // A LOCAL collected edition's files are claimed by NAME alone (no provider id to fall back on),

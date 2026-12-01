@@ -101,6 +101,46 @@ struct SeriesRow {
     folder_path: String,
     library_id: Option<String>,
     is_manga: bool,
+    cover_url: Option<String>,
+}
+
+/// #286: the files Omnibus itself keeps in a series folder beside the issues - its series.json and a
+/// cover (the names the importer's and the scanner's cover backfill use) - compared ignoring case.
+/// Standardize carries these with the issues; anything else in a folder is the user's and stays.
+const SERIES_COMPANION_FILES: [&str; 7] = ["series.json", "cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png"];
+
+/// The companion files in `folder`, by their names as they are on disk.
+fn series_companions(folder: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(folder) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| SERIES_COMPANION_FILES.contains(&n.to_lowercase().as_str()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The series' cover URL once its cover file moved from `old_folder` to `new_folder`: a local cover
+/// URL (`/api/library/cover?path=...`) that named one of the `moved` files there now names it in the
+/// new folder, keeping anything after the path. Any other URL - a provider's, a file elsewhere - None.
+fn moved_cover_url(url: &str, old_folder: &str, new_folder: &Path, moved: &[String]) -> Option<String> {
+    const PREFIX: &str = "/api/library/cover?path=";
+    let rest = url.strip_prefix(PREFIX)?;
+    let (encoded, tail) = match rest.split_once('&') {
+        Some((p, t)) => (p, Some(t)),
+        None => (rest, None),
+    };
+    let old_path = urlencoding::decode(encoded).ok()?.into_owned();
+    let old_path = Path::new(&old_path);
+    let name = old_path.file_name()?.to_string_lossy().to_string();
+    let in_old_folder = old_path.parent().is_some_and(|p| norm_ci(&p.to_string_lossy()) == norm_ci(old_folder));
+    if !in_old_folder || !moved.contains(&name) {
+        return None;
+    }
+    let new_path = new_folder.join(&name).to_string_lossy().to_string();
+    Some(format!("{}{}{}", PREFIX, urlencoding::encode(&new_path), tail.map(|t| format!("&{}", t)).unwrap_or_default()))
 }
 
 struct LibraryRow {
@@ -215,7 +255,7 @@ pub async fn run_bulk_rename(
     } else {
         // Portable IN (...) list + CAST bool columns for the Any driver (see src/db.rs).
         let sql = format!(
-            r#"SELECT id, name, publisher, year, universe, "seriesGroup", imprint, "folderPath", "libraryId", CAST("isManga" AS INTEGER) AS "isManga"
+            r#"SELECT id, name, publisher, year, universe, "seriesGroup", imprint, "folderPath", "libraryId", CAST("isManga" AS INTEGER) AS "isManga", "coverUrl"
                FROM "Series" WHERE id IN ({})"#,
             Db::in_placeholders(1, series_ids.len())
         );
@@ -260,6 +300,7 @@ pub async fn run_bulk_rename(
             folder_path: row.get("folderPath"),
             library_id: row.get("libraryId"),
             is_manga: row.get::<i64, _>("isManga") != 0,
+            cover_url: row.try_get("coverUrl").unwrap_or(None),
         };
 
         // Library resolution: the series' own library → the matching-type default → the first one.
@@ -471,6 +512,29 @@ pub async fn run_bulk_rename(
             }
         }
 
+        // #286: the series' own companions - series.json and the cover - go with the issues. Left
+        // behind they kept the old folder from emptying, and it stayed beside the new one like a
+        // second copy of the series. Never over a file the new folder already has; anything else in
+        // the old folder is the user's and stays (and keeps the folder).
+        let mut moved_companions: Vec<String> = Vec::new();
+        if folder_changed && !current_folder.is_empty() {
+            for name in series_companions(Path::new(&current_folder)) {
+                let (src, dst) = (Path::new(&current_folder).join(&name), target_folder.join(&name));
+                if dst.exists() {
+                    log::info!("[Renamer] {} stays in {:?}: the new folder already has one.", name, current_folder);
+                    continue;
+                }
+                match tokio::task::spawn_blocking(move || move_file(&src, &dst)).await {
+                    Ok(Ok(())) => moved_companions.push(name),
+                    Ok(Err(e)) => log::error!("[Renamer] Couldn't move {} out of {:?}: {}", name, current_folder, e),
+                    Err(e) => log::error!("[Renamer] Moving {} out of {:?} panicked: {}", name, current_folder, e),
+                }
+            }
+        }
+        // The cover URL follows a cover file it named.
+        let new_cover_url = s.cover_url.as_deref()
+            .and_then(|url| moved_cover_url(url, &current_folder, &target_folder, &moved_companions));
+
         // Point the series at the (now-populated) target folder.
         if s.folder_path != target_folder_str {
             sqlx::query(r#"UPDATE "Series" SET "folderPath" = $1 WHERE id = $2"#)
@@ -481,6 +545,13 @@ pub async fn run_bulk_rename(
             if folder_changed {
                 folders_renamed += 1;
             }
+        }
+        if let Some(url) = new_cover_url {
+            sqlx::query(r#"UPDATE "Series" SET "coverUrl" = $1 WHERE id = $2"#)
+                .bind(&url)
+                .bind(&s.id)
+                .execute(&db.pool)
+                .await?;
         }
 
         // Clean up emptied source folders ONLY — never the target, never a folder that still has files.
@@ -656,7 +727,7 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT NOT NULL, publisher TEXT, year INTEGER NOT NULL DEFAULT 0,
                 universe TEXT, "seriesGroup" TEXT, imprint TEXT, "folderPath" TEXT NOT NULL DEFAULT '', "libraryId" TEXT, "isManga" INTEGER NOT NULL DEFAULT 0,
-                "metadataId" TEXT, "metadataSource" TEXT NOT NULL DEFAULT 'COMICVINE')"#,
+                "metadataId" TEXT, "metadataSource" TEXT NOT NULL DEFAULT 'COMICVINE', "coverUrl" TEXT)"#,
             r#"CREATE TABLE "Library" (id TEXT PRIMARY KEY, path TEXT NOT NULL, "isDefault" INTEGER NOT NULL DEFAULT 0, "isManga" INTEGER NOT NULL DEFAULT 0)"#,
             r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, name TEXT, number TEXT NOT NULL, "filePath" TEXT,
                 "releaseDate" TEXT, "isAnnual" INTEGER NOT NULL DEFAULT 0, "attachedVolumeId" TEXT)"#,
@@ -667,6 +738,96 @@ mod tests {
             sqlx::query(ddl).execute(&db.pool).await.expect("create schema");
         }
         (db, base)
+    }
+
+    // #286: the cover URL follows only a cover that moved out of the old folder.
+    #[test]
+    fn moved_cover_url_follows_only_a_cover_that_moved_out_of_the_old_folder() {
+        let (old, new) = ("/data/comics/Unknown/Batman (2099)", Path::new("/data/comics/DC Comics/Batman (2016)"));
+        let url = |file: &str, tail: &str| format!("/api/library/cover?path={}{}", urlencoding::encode(file), tail);
+        let moved = vec!["cover.jpg".to_string()];
+        assert_eq!(
+            moved_cover_url(&url(&format!("{old}/cover.jpg"), "&v=3"), old, new, &moved),
+            Some(url(&new.join("cover.jpg").to_string_lossy(), "&v=3"))
+        );
+        assert_eq!(moved_cover_url("https://comicvine.example/cover.jpg", old, new, &moved), None, "a provider's URL");
+        assert_eq!(moved_cover_url(&url("/data/comics/Elsewhere/cover.jpg", ""), old, new, &moved), None, "a cover in another folder");
+        assert_eq!(moved_cover_url(&url(&format!("{old}/cover.jpg"), ""), old, new, &["series.json".to_string()]), None, "a cover that stayed");
+    }
+
+    async fn series_folder_and_cover(db: &Db) -> (String, Option<String>) {
+        let row = sqlx::query(r#"SELECT "folderPath", "coverUrl" FROM "Series" WHERE id = 's1'"#).fetch_one(&db.pool).await.unwrap();
+        (row.get("folderPath"), row.get("coverUrl"))
+    }
+
+    // #286: Standardize moved the issues and left series.json and the cover in the old folder, which
+    // then wasn't empty: it stayed beside the new one, looking like a second copy of the series. They
+    // go with the issues now, the old folder (and its emptied parent) goes, and the series' cover URL
+    // follows the cover file it pointed at.
+    #[tokio::test]
+    async fn standardize_carries_series_json_and_the_cover_and_removes_the_old_folder() {
+        let (db, root) = rename_fixture("companions").await;
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        let old = root.join("Unknown").join("Batman (2099)");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("Batman 1.cbz"), b"data").unwrap();
+        fs::write(old.join("series.json"), b"{\"metadata\":{}}").unwrap();
+        fs::write(old.join("cover.jpg"), b"jpeg").unwrap();
+        let old_str = old.to_string_lossy().to_string();
+        let old_cover_url = format!("/api/library/cover?path={}&v=1", urlencoding::encode(&old.join("cover.jpg").to_string_lossy()));
+
+        sqlx::query(r#"INSERT INTO "Library" (id, path, "isDefault", "isManga") VALUES ('lib_1', $1, 1, 0)"#).bind(&root_str).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "libraryId", "isManga", "coverUrl") VALUES ('s1', 'Batman', 'DC Comics', 2016, $1, 'lib_1', 0, $2)"#)
+            .bind(&old_str).bind(&old_cover_url).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", name, number, "filePath") VALUES ('issue_1', 's1', 'Batman #1', '1', $1)"#)
+            .bind(old.join("Batman 1.cbz").to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+
+        let summary = run_bulk_rename(&db, &["s1".to_string()], "{Publisher}/{Series} ({Year})", "{Series} #{Issue}", None, None, IssuePadding::Three).await.unwrap();
+        assert_eq!((summary.files_renamed, summary.folders_renamed, summary.conflicts), (1, 1, 0));
+
+        let target = root.join("DC Comics").join("Batman (2016)");
+        for name in ["Batman #001.cbz", "series.json", "cover.jpg"] {
+            assert!(target.join(name).is_file(), "{name} is in the new folder");
+        }
+        assert!(!old.exists(), "the old folder is gone");
+        assert!(!root.join("Unknown").exists(), "and its emptied parent");
+        let (folder, cover) = series_folder_and_cover(&db).await;
+        let expected = format!("/api/library/cover?path={}&v=1", urlencoding::encode(&Path::new(&folder).join("cover.jpg").to_string_lossy()));
+        assert_eq!(cover.as_deref(), Some(expected.as_str()), "the cover URL follows the cover");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Only Omnibus' own companions move, and never over one the new folder already has: a file of
+    // the user's keeps the old folder (and is never deleted), and a series.json already in the target
+    // is not replaced - the old one stays where it was. A cover URL pointing elsewhere is left alone.
+    #[tokio::test]
+    async fn standardize_never_overwrites_a_companion_and_keeps_a_folder_with_other_files() {
+        let (db, root) = rename_fixture("companions_kept").await;
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        let old = root.join("Batman");
+        let target = root.join("DC Comics").join("Batman (2016)");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(old.join("Batman 1.cbz"), b"data").unwrap();
+        fs::write(old.join("series.json"), b"old").unwrap();
+        fs::write(old.join("Cover.PNG"), b"png").unwrap();
+        fs::write(old.join("notes.txt"), b"mine").unwrap();
+        fs::write(target.join("series.json"), b"new").unwrap();
+
+        sqlx::query(r#"INSERT INTO "Library" (id, path, "isDefault", "isManga") VALUES ('lib_1', $1, 1, 0)"#).bind(&root_str).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "libraryId", "isManga", "coverUrl") VALUES ('s1', 'Batman', 'DC Comics', 2016, $1, 'lib_1', 0, 'https://comicvine.example/cover.jpg')"#)
+            .bind(old.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", name, number, "filePath") VALUES ('issue_1', 's1', 'Batman #1', '1', $1)"#)
+            .bind(old.join("Batman 1.cbz").to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+
+        run_bulk_rename(&db, &["s1".to_string()], "{Publisher}/{Series} ({Year})", "{Series} #{Issue}", None, None, IssuePadding::Three).await.unwrap();
+
+        assert_eq!(fs::read(target.join("series.json")).unwrap(), b"new", "the target's series.json is not replaced");
+        assert_eq!(fs::read(old.join("series.json")).unwrap(), b"old", "the old one stays where it was");
+        assert!(target.join("Cover.PNG").is_file(), "the cover moves, whatever its case");
+        assert!(old.join("notes.txt").is_file() && old.is_dir(), "a file of the user's keeps the old folder");
+        assert_eq!(series_folder_and_cover(&db).await.1.as_deref(), Some("https://comicvine.example/cover.jpg"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

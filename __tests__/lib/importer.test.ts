@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import path from 'path';
 import { Importer } from '@/lib/importer';
 import fs from 'fs-extra';
 // Import the queue so we can assert against the mock
@@ -640,6 +641,69 @@ describe('File System: Importer Engine', () => {
                 { series: 'Batman', number: '1' });
             expect(filled.some((u: any) => u.where?.id === 'tpb_1')).toBe(false);
             expect(created).toHaveLength(1);
+        });
+    });
+
+    // #286: a download first moves its series' folder to the folder pattern's name. When the move
+    // worked but recording it failed, the fallback went back to the OLD path - which no longer
+    // existed - and the import re-created it beside the moved folder: a second folder. Where the
+    // folder really is decides now.
+    describe('the series folder move (#286)', () => {
+        const OLD = '/library/comics/Unknown/Batman (2099)';
+        const IDEAL = path.join('/library/comics', 'DC Comics', 'Batman (2016)');
+        const request = () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date(),
+            });
+            mocks.findManySettings.mockResolvedValue([
+                { key: 'download_path', value: '/downloads' },
+                { key: 'folder_naming_pattern', value: '{Publisher}/{Series} ({Year})' },
+                { key: 'file_naming_pattern', value: '{Series} #{Issue}' },
+            ]);
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false, folderPath: OLD,
+            });
+        };
+        const oldIssue = {
+            id: 'iss_5', seriesId: 'series_1', number: '5', isAnnual: false, attachedVolumeId: null, metadataId: '900005',
+            metadataSource: 'COMICVINE', matchState: 'MATCHED', filePath: `${OLD}/Batman #005.cbz`, status: 'DOWNLOADED',
+        };
+        afterEach(async () => {
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([]);
+            mocks.updateSeries.mockReset();
+        });
+
+        it('imports into the moved folder when recording the move fails, and points the files there', async () => {
+            request();
+            let moved = false;
+            vi.mocked(fs.move).mockImplementationOnce((async () => { moved = true; }) as any);
+            vi.mocked(fs.existsSync).mockImplementation((p: any) => (String(p) === OLD ? !moved : true));
+            mocks.updateSeries.mockRejectedValueOnce(new Error('database is locked'));
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([oldIssue]);
+            (prisma.issue.update as any).mockClear();
+            vi.mocked(fs.copy).mockClear();
+            vi.mocked(fs.ensureDir).mockClear();
+
+            await Importer.importRequest('req_1');
+
+            expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(IDEAL);
+            expect(vi.mocked(fs.ensureDir).mock.calls.some((c: any[]) => String(c[0]) === OLD)).toBe(false);
+            expect((prisma.issue.update as any).mock.calls.map((c: any[]) => c[0])).toContainEqual(
+                { where: { id: 'iss_5' }, data: { filePath: `${IDEAL}/Batman #005.cbz` } });
+            expect(mocks.updateSeries.mock.calls.some((c: any[]) => c[0].data?.folderPath === IDEAL)).toBe(true);
+        });
+
+        it('imports into the folder as it is when the move itself fails', async () => {
+            request();
+            vi.mocked(fs.move).mockRejectedValueOnce(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+            vi.mocked(fs.existsSync).mockImplementation(() => true);
+            vi.mocked(fs.copy).mockClear();
+
+            await Importer.importRequest('req_1');
+
+            expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(path.join(OLD));
         });
     });
 

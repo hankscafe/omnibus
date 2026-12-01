@@ -635,22 +635,16 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                     }
                 }
 
-                // Raw (un-sanitized) Series Group for DB storage — only set on a fresh insert; the
-                // ON CONFLICT path touches folderPath only, so an existing group is never clobbered.
+                // Raw (un-sanitized) Series Group for DB storage — only set on a fresh insert; an
+                // existing series' row is left as it is (upsert_series_row), so its group is never clobbered.
                 let series_group_db = info.series_group.clone()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
 
-                let _ = sqlx::query(&format!(
-                    r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", "matchState", "isManga", "seriesGroup", "libraryId", "updatedAt")
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, 'MATCHED', $8, $9, $10, {now})
-                       ON CONFLICT (id) DO UPDATE SET "folderPath" = EXCLUDED."folderPath", "updatedAt" = {now}"#,
-                    now = db.now_expr()
-                ))
-                .bind(&series_id).bind(&series_name).bind(&publisher).bind(year)
-                .bind(dest_folder.to_string_lossy().to_string())
-                .bind(&meta_id).bind(&meta_source).bind(is_manga).bind(&series_group_db).bind(&target_lib_id)
-                .execute(&db.pool).await;
+                let _ = upsert_series_row(
+                    &db, &series_id, &series_name, &publisher, year, &dest_folder.to_string_lossy(),
+                    &meta_id, &meta_source, is_manga, series_group_db.as_deref(), &target_lib_id,
+                ).await;
 
                 if should_adopt_imprint {
                     if let Some(imprint_value) = imprint_db.as_deref() {
@@ -779,6 +773,27 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
     }
 
     Ok((success_count, unmatched_count, format!("Processed watched folder. Imported: {}. Moved to unmatched: {}.", success_count, unmatched_count)))
+}
+
+/// The series row a watched-folder file lands in. A new series is created with the folder its first
+/// file went to. An existing series keeps the folder it has (#286): this file was filed into the
+/// folder read for it, and if another import moved the series meanwhile, writing that folder back
+/// pointed the series at its old folder again - the second folder #286 found.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_series_row(
+    db: &Db, id: &str, name: &str, publisher: &str, year: i32, folder: &str,
+    meta_id: &str, meta_source: &str, is_manga: bool, series_group: Option<&str>, library_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", "matchState", "isManga", "seriesGroup", "libraryId", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'MATCHED', $8, $9, $10, {now})
+           ON CONFLICT (id) DO UPDATE SET "updatedAt" = {now}"#,
+        now = db.now_expr()
+    ))
+    .bind(id).bind(name).bind(publisher).bind(year).bind(folder)
+    .bind(meta_id).bind(meta_source).bind(is_manga).bind(series_group).bind(library_id)
+    .execute(&db.pool).await?;
+    Ok(())
 }
 
 /// #271: whether one of the series' run rows (neither an annual nor on a lane) holds this provider
@@ -2096,6 +2111,33 @@ mod handoff_tests {
         assert_eq!(rows_for(&db, "3").await, first);
         assert_eq!(std::fs::read(&held).unwrap(), held_bytes, "the library's file is untouched");
         assert_eq!(names_in(&unmatched), vec!["Worlds Finest 003.cbz".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #286: a watched-folder file is filed into the folder its series had when the file was read. If
+    // another import moved the series meanwhile, writing that folder back pointed the series at the
+    // old folder again - a second folder. An existing series keeps the folder it has now; a new
+    // series is created with the folder its first file went to.
+    #[tokio::test]
+    async fn the_watched_folder_never_writes_back_an_existing_series_folder() {
+        let (base, _watched, _unmatched, series_dir, db) = second_copy_fixture("writeback").await;
+        let read_before = series_dir.to_string_lossy().to_string();
+        let moved = base.join("lib").join("DC Comics").join("Worlds Finest (2023)").to_string_lossy().to_string();
+        sqlx::query(r#"UPDATE "Series" SET "folderPath" = $1 WHERE id = 'wf'"#).bind(&moved).execute(&db.pool).await.unwrap();
+
+        upsert_series_row(&db, "wf", "Worlds Finest", "DC Comics", 2022, &read_before, "141907", "COMICVINE", false, None, "lib")
+            .await.expect("upsert");
+        upsert_series_row(&db, "new_series", "Batman", "DC Comics", 2016, "/lib/DC Comics/Batman (2016)", "796", "COMICVINE", false, None, "lib")
+            .await.expect("insert");
+
+        let folder_of = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(r#"SELECT "folderPath" FROM "Series" WHERE id = $1"#).bind(id).fetch_one(&db.pool).await.unwrap()
+            }
+        };
+        assert_eq!(folder_of("wf").await, moved, "the series keeps the folder it was moved to");
+        assert_eq!(folder_of("new_series").await, "/lib/DC Comics/Batman (2016)");
         let _ = std::fs::remove_dir_all(&base);
     }
 

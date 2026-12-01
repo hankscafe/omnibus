@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, ShieldAlert, Ghost, FileQuestion, FileWarning, Trash2, CheckCircle2, Search, ArrowLeft, EyeOff, Files, Star, AlertTriangle, RefreshCw } from "lucide-react"
 import Link from "next/link"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
+import { ORPHAN_DESTINATION_NOTE, describeMoveOrphanReply } from "@/lib/diagnostics-move-result"
 import type { CorruptedFile, DiagnosticsScanReply, DuplicateGroup, GhostRow, OrphanFile } from "@/types/api/diagnostics"
 
 // Stable key per duplicate group. seriesId + attached lane + issue number identifies the group (#203:
@@ -45,6 +46,7 @@ export default function DiagnosticsPage() {
     const [selectedOrphans, setSelectedOrphans] = useState<Set<string>>(new Set());
     // #284: Delete asks first - a file no issue points to can still be the only copy of an issue.
     const [confirmOrphanDelete, setConfirmOrphanDelete] = useState(false);
+    const onlyCopies = orphans?.filter(orphan => selectedOrphans.has(orphan.path) && !orphan.hasOtherCopy) ?? [];
 
     const [duplicates, setDuplicates] = useState<DuplicateGroup[] | null>(null);
     // Per-group keeper selection: groupKey -> the file id to KEEP (or DELETE_ALL to remove every copy).
@@ -68,6 +70,7 @@ export default function DiagnosticsPage() {
             // below checks the list for truth, so null and the old undefined render the same).
             if (type === 'scan-ghosts') setGhosts(data.ghosts ?? null);
             if (type === 'scan-orphans') {
+                if (!res.ok) throw new Error(data.error || "Orphan scan failed.");
                 setOrphans(data.orphans ?? null);
                 setSelectedOrphans(new Set()); // Reset selection on new scan
             }
@@ -174,23 +177,59 @@ export default function DiagnosticsPage() {
         } finally { setIsResolving(false); }
     };
 
+    const removeOrphans = (paths: string[]) => {
+        const removed = new Set(paths);
+        setOrphans(prev => prev?.filter(orphan => !removed.has(orphan.path)) ?? null);
+        setSelectedOrphans(prev => new Set([...prev].filter(file => !removed.has(file))));
+    };
+
+    const moveIntoSeries = async (orphan: OrphanFile) => {
+        setIsResolving(true);
+        try {
+            const res = await fetch('/api/admin/diagnostics', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'move-orphan', payload: { path: orphan.path, seriesId: orphan.owner?.id } }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "The file could not be moved.");
+            const outcome = describeMoveOrphanReply(data);
+            if (outcome.keepRow) {
+                setOrphans(prev => prev?.map(row => row.path === orphan.path
+                    ? { ...row, destinationExists: true }
+                    : row) ?? null);
+            } else {
+                removeOrphans([orphan.path]);
+            }
+            toast(outcome.toast);
+        } catch (error) {
+            toast({ title: "Move failed", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+        } finally { setIsResolving(false); }
+    };
+
     // Runs only from the confirmation dialog (#284).
     const deleteOrphans = async () => {
         if (selectedOrphans.size === 0) return;
         setIsResolving(true);
         try {
             const paths = Array.from(selectedOrphans);
-            const res = await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths } }) });
-            const data: { deleted?: string[]; error?: string } = await res.json().catch(() => ({}));
+            const res = await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths, confirmedOnlyCopies: onlyCopies.map(orphan => orphan.path) } }) });
+            const data: { deleted?: string[]; error?: string; onlyCopies?: OrphanFile[]; success?: boolean } = await res.json().catch(() => ({}));
             if (!res.ok) {
-                toast({ title: "Nothing Deleted", description: data.error || "The server couldn't delete the files.", variant: "destructive" });
+                const description = data.onlyCopies?.length
+                    ? "Some selected files may now be the only copy. Scan disks again before deleting."
+                    : data.error || "The server couldn't delete the files.";
+                toast({ title: "Nothing Deleted", description, variant: "destructive" });
                 return;
             }
             // Only what the server really deleted leaves the list (a blocked path or a file already gone stays).
-            const gone = new Set(data.deleted ?? paths);
-            toast({ title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
-            setOrphans(prev => prev ? prev.filter(o => !gone.has(o.path)) : null);
-            setSelectedOrphans(prev => new Set([...prev].filter(p => !gone.has(p))));
+            const gone = new Set(data.deleted ?? []);
+            toast(data.success === false
+                ? { title: "Deletion incomplete", description: `${gone.size} of ${paths.length} files removed from disk.`, variant: "destructive" }
+                : { title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
+            removeOrphans([...gone]);
+        } catch (error) {
+            toast({ title: "Nothing Deleted", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
         } finally {
             setIsResolving(false);
             setConfirmOrphanDelete(false);
@@ -311,7 +350,7 @@ export default function DiagnosticsPage() {
                             <h3 className="font-bold text-primary">Orphaned Files</h3>
                             <p className="text-sm text-primary/80">Comic files on disk that no issue in Omnibus points to. A file a scan skipped can be the only copy of an issue, so check before deleting, or use Ignore to keep it off this list.</p>
                         </div>
-                        <Button onClick={() => runScan('scan-orphans')} disabled={isScanning} className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold">
+                        <Button onClick={() => runScan('scan-orphans')} disabled={isScanning || isResolving} className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold">
                             {isScanning ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Search className="w-4 h-4 mr-2" />} Scan Disks
                         </Button>
                     </div>
@@ -345,8 +384,8 @@ export default function DiagnosticsPage() {
                                 </div>
                             </div>
                             <div className="divide-y border-border max-h-[500px] overflow-y-auto">
-                                {orphans.map((o, i) => (
-                                    <div key={i} className="p-3 text-sm flex items-start gap-3 hover:bg-muted transition-colors">
+                                {orphans.map(o => (
+                                    <div key={o.path} className="p-3 text-sm flex items-start gap-3 hover:bg-muted transition-colors">
                                         <div className="pt-0.5">
                                             <Checkbox 
                                                 checked={selectedOrphans.has(o.path)}
@@ -366,7 +405,20 @@ export default function DiagnosticsPage() {
                                         }}>
                                             <div className="font-bold truncate text-foreground">{o.name}</div>
                                             <div className="text-xs text-muted-foreground font-mono truncate mt-1">{o.path}</div>
+                                            {o.owner && <div className="mt-1 text-muted-foreground">Series: {o.owner.name}</div>}
                                         </div>
+                                        {o.hasOtherCopy && (
+                                            <div className="ml-auto max-w-xs shrink-0 text-xs text-muted-foreground">The series already has this issue.</div>
+                                        )}
+                                        {!o.hasOtherCopy && o.owner && o.destinationExists && (
+                                            <div className="ml-auto max-w-xs shrink-0 text-xs text-muted-foreground">{ORPHAN_DESTINATION_NOTE}</div>
+                                        )}
+                                        {o.owner && !o.hasOtherCopy && !o.destinationExists && (
+                                            <Button size="sm" variant="outline" className="ml-auto shrink-0"
+                                                disabled={isResolving || isScanning} onClick={() => moveIntoSeries(o)}>
+                                                Move into series
+                                            </Button>
+                                        )}
                                     </div>
                                 ))}
                             </div>
@@ -565,7 +617,21 @@ export default function DiagnosticsPage() {
                 confirmText={`Delete ${selectedOrphans.size} file${selectedOrphans.size === 1 ? '' : 's'}`}
                 variant="destructive"
                 isLoading={isResolving}
-            />
+            >
+                {onlyCopies.length > 0 && (
+                    <div className="space-y-2 text-sm">
+                        <p>No other copy was verified for these files.</p>
+                        <ul className="max-h-48 space-y-2 overflow-y-auto">
+                            {onlyCopies.map(orphan => (
+                                <li key={orphan.path} className="break-all">
+                                    <div className="font-medium">{orphan.name}</div>
+                                    <div className="text-xs text-muted-foreground">{orphan.path}</div>
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
+                )}
+            </ConfirmationDialog>
         </div>
     )
 }

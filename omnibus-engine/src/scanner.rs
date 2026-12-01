@@ -1172,6 +1172,25 @@ fn derive_meta(info: &ScanComicInfo) -> DerivedMeta {
     DerivedMeta { cv_id, metron_id, cv_issue_id, metron_issue_id, metadata_id, metadata_issue_id, metadata_source, is_manga, parsed_year }
 }
 
+/// Offline evidence for a single orphan. As in the scanner, embedded volume ids take
+/// precedence over the folder sidecar. Issue ids alone do not identify a volume.
+pub(crate) fn orphan_evidence(file: &Path) -> (Vec<(&'static str, String)>, String, bool) {
+    let info = parse_comic_info(file);
+    let mut volumes = Vec::new();
+    if let Some(meta) = info.as_ref().map(derive_meta) {
+        volumes.extend(meta.cv_id.filter(|id| *id > 0).map(|id| ("COMICVINE", id.to_string())));
+        volumes.extend(meta.metron_id.filter(|id| *id > 0).map(|id| ("METRON", id.to_string())));
+    }
+    if volumes.is_empty() {
+        volumes.extend(file.parent().and_then(read_series_json).and_then(|sj| sj.comicid)
+            .map(|id| ("COMICVINE", id.to_string())));
+    }
+    let filename = file.file_name().unwrap_or_default().to_string_lossy();
+    let hint = info.as_ref().and_then(|i| i.series.as_deref());
+    let (number, annual) = issue_descriptor_for_file(info.as_ref(), &filename, hint);
+    (volumes, number, annual)
+}
+
 /// Offline sanity for embedded issue ids (issue #194 (c2)): within one folder, the same provider
 /// issue id claimed by files with DIFFERENT issue numbers is provably wrong for at least one of
 /// them (an earlier Omnibus bug wrote crossed ids into ComicInfo.xml — a poisoned file must not

@@ -5,6 +5,8 @@
 // entire destination first, which wipes any files already there (the "Standardize names ate my comics"
 // bug). Nothing here ever removes a folder that still contains files.
 import fs from 'fs-extra';
+import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage, errorCode } from '@/lib/utils/error';
@@ -40,13 +42,26 @@ export async function cleanupEmptyDirs(startDir: string, libraryRoot: string): P
  * the libraries are separate bind mounts or physical drives (GitHub discussion #169 / issue #170:
  * Smart Matcher failed with "EXDEV: cross-device link not permitted").
  *
- * On EXDEV: copy to a temp name BESIDE the destination, then rename into place (same-filesystem →
- * atomic), then delete the source. A crash mid-copy can therefore never leave a partial file at the
- * real filename — only a stale `.omnitmp` that never matches the comic-extension filters.
- * Never overwrites: callers guard collisions first, and the fallback's final rename refuses an
- * existing target.
+ * The default EXDEV fallback stages a copy beside the destination before renaming it into place.
+ * Callers using the default rename must guard collisions first.
+ *
+ * noClobber publishes via hard link where supported. On mounts without hard links, an
+ * exclusive copy prevents replacement but can expose partial contents until it completes.
+ * The source is kept until publication succeeds. Returns true if source cleanup failed.
  */
-export async function moveFileSafe(src: string, dest: string): Promise<void> {
+export async function moveFileSafe(src: string, dest: string, { noClobber = false } = {}): Promise<boolean> {
+    if (noClobber) {
+        await publishFileExclusive(src, dest);
+        try {
+            await fs.unlink(src);
+        } catch (error) {
+            if (errorCode(error) !== 'ENOENT') {
+                Logger.log(`[safe-fs] Published ${dest} but could not remove ${src}: ${getErrorMessage(error)}`, 'warn');
+                return true;
+            }
+        }
+        return false;
+    }
     try {
         await fs.rename(src, dest);
     } catch (e) {
@@ -61,6 +76,31 @@ export async function moveFileSafe(src: string, dest: string): Promise<void> {
             await fs.remove(tmp).catch(() => {});
             throw fallbackErr;
         }
+    }
+    return false;
+}
+
+async function publishFileExclusive(src: string, dest: string): Promise<void> {
+    try {
+        await fs.link(src, dest);
+        return;
+    } catch (error) {
+        if (!['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EMLINK'].includes(errorCode(error) ?? '')) throw error;
+    }
+
+    // Stage on the destination filesystem. Linking publishes the completed file atomically.
+    const staged = path.join(path.dirname(dest), `.${randomUUID()}.omnitmp`);
+    await fs.copyFile(src, staged, constants.COPYFILE_EXCL);
+    try {
+        try {
+            await fs.link(staged, dest);
+        } catch (error) {
+            // Some mounts (for example SMB) do not support hard links.
+            if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EMLINK'].includes(errorCode(error) ?? '')) throw error;
+            await fs.copyFile(staged, dest, constants.COPYFILE_EXCL);
+        }
+    } finally {
+        await fs.unlink(staged).catch(() => {});
     }
 }
 

@@ -19,6 +19,9 @@ export interface GhostRow {
 export interface OrphanFile {
     path: string;
     name: string;
+    owner: { id: string; name: string; folderPath: string } | null;
+    hasOtherCopy: boolean;
+    destinationExists: boolean;
 }
 
 /** scan-integrity: an issue whose archive the engine marked CORRUPTED. */

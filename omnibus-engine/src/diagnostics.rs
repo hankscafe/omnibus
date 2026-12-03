@@ -45,7 +45,7 @@ async fn clear_status(db: &Db, from: &str, checked_files: &[(String, String)]) -
             r#"UPDATE "Issue" SET status = 'DOWNLOADED'
                WHERE status = $1 AND (id, "filePath") IN (VALUES {pairs})"#
         );
-        let mut query = sqlx::query(&sql).bind(from);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(from);
         for (id, file_path) in chunk {
             query = query.bind(id).bind(file_path);
         }
@@ -120,7 +120,7 @@ pub async fn run_ghost_check(db: Db) -> Result<(i32, i32, String)> {
     let missing_count = missing_ids.len() as i32;
     if !missing_ids.is_empty() {
         let sql = format!(r#"UPDATE "Issue" SET status = 'MISSING' WHERE id IN ({})"#, Db::in_placeholders(1, missing_ids.len()));
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in &missing_ids {
             q = q.bind(id);
         }
@@ -531,7 +531,7 @@ pub async fn run_integrity_scan(db: Db) -> Result<(i32, i32, String)> {
     if !corrupted_ids.is_empty() {
         // Portable IN (...) list — see the ghost-check note on `= ANY($1)`.
         let sql = format!(r#"UPDATE "Issue" SET status = 'CORRUPTED' WHERE id IN ({})"#, Db::in_placeholders(1, corrupted_ids.len()));
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in &corrupted_ids {
             q = q.bind(id);
         }

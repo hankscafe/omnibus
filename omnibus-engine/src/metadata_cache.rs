@@ -136,7 +136,7 @@ pub async fn get(db: &Db, provider: &str, url: &str) -> Option<serde_json::Value
         stale_detail = db.older_than(r#""createdAt""#, detail_secs),
         stale_list = db.older_than(r#""createdAt""#, list_secs),
     );
-    let row = sqlx::query(&sql).bind(&key).fetch_optional(&db.pool).await.ok().flatten()?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&key).fetch_optional(&db.pool).await.ok().flatten()?;
     let kind: String = row.try_get("kind").ok()?;
     let stale: i64 = if kind == "detail" {
         row.try_get("staleDetail").unwrap_or(1)
@@ -169,7 +169,7 @@ pub async fn put(db: &Db, provider: &str, url: &str, body: &serde_json::Value) {
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, kind = EXCLUDED.kind, "createdAt" = {now}"#,
         now = db.now_expr()
     );
-    if let Err(e) = sqlx::query(&sql).bind(&key).bind(&normalized).bind(kind).bind(&value).execute(&db.pool).await {
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&key).bind(&normalized).bind(kind).bind(&value).execute(&db.pool).await {
         log::debug!("[MetadataCache] Write failed for {}: {:?}", url, e);
     }
 }

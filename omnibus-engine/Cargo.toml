@@ -6,8 +6,12 @@ edition = "2021"
 [dependencies]
 # Async runtime (replaces the Node.js event loop)
 tokio = { version = "1.35", features = ["full"] }
-# SQLx: PostgreSQL + SQLite backends, selected at runtime via the Any driver (src/db.rs)
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "sqlite", "any", "chrono"] }
+# SQLx: PostgreSQL + SQLite backends, selected at runtime via the Any driver (src/db.rs).
+# 0.9 lets the bundled SQLite reach 3.54+ (libsqlite3-sys 0.39+), the fix for CVE-2026-119375.
+# 0.9 split the old features: runtime-tokio + tls-rustls-ring-webpki = 0.8's runtime-tokio-rustls,
+# and sqlite-bundled + sqlite-unlock-notify = 0.8's sqlite. 0.9's plain "sqlite" would also compile
+# in extension loading and serialize/deserialize, which the engine never uses.
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite-bundled", "sqlite-unlock-notify", "any", "chrono"] }
 jwalk = "0.8"
 regex = "1.10"
 uuid = { version = "1.8", features = ["v4"] }
@@ -33,7 +37,8 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 # Error handling and Logging
 anyhow = "1.0"
 log = "0.4"
-env_logger = "0.10"
+# 0.11 formats timestamps with jiff instead of humantime (RUSTSEC-2026-0542: humantime is unmaintained).
+env_logger = "0.11"
 
 # Web Framework & JSON Parsing
 axum = "0.7"

@@ -259,7 +259,7 @@ pub async fn run_bulk_rename(
                FROM "Series" WHERE id IN ({})"#,
             Db::in_placeholders(1, series_ids.len())
         );
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in series_ids {
             q = q.bind(id);
         }
@@ -1021,10 +1021,10 @@ mod tests {
             sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "libraryId", "metadataId", "metadataSource") VALUES ($1, 'Absolute Batman', 'DC Comics', $2, $3, 'lib_1', $4, 'COMICVINE')"#)
                 .bind(id).bind(year).bind(folder).bind(meta).execute(&db.pool).await.unwrap();
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name, retained) VALUES ('att', 'parent', 'COMICVINE', '167340', 'COLLECTED', 'Absolute Batman', {})"#,
             if retained { "true" } else { "false" }
-        ))
+        )))
         .execute(&db.pool).await.unwrap();
         for (id, series, number, file, date, att) in [
             ("p1", "parent", "1", format!("{}/Absolute Batman #001.cbz", p), "2024-10-09", None),

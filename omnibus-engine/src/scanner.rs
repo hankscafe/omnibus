@@ -898,7 +898,7 @@ pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> usize {
 async fn hand_split_file_back(db: &Db, tx: &mut sqlx::Transaction<'static, sqlx::Any>, annual: &str, run: &str) -> Result<(), sqlx::Error> {
     let now = db.now_expr();
     // The run's row takes the file. Its own arrival stamp stands: the run had the file first.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "Issue" SET
                "filePath" = (SELECT a."filePath" FROM "Issue" a WHERE a.id = $1),
                status = 'DOWNLOADED',
@@ -907,7 +907,7 @@ async fn hand_split_file_back(db: &Db, tx: &mut sqlx::Transaction<'static, sqlx:
                "fileAddedAt" = COALESCE("fileAddedAt", (SELECT a."fileAddedAt" FROM "Issue" a WHERE a.id = $1)),
                "updatedAt" = {now}
            WHERE id = $2"#
-    ))
+    )))
     .bind(annual).bind(run).execute(&mut **tx).await?;
 
     // Reading progress: per user, the further read stays on the run's row (unique per user + issue).
@@ -928,14 +928,14 @@ async fn hand_split_file_back(db: &Db, tx: &mut sqlx::Transaction<'static, sqlx:
             }
             Some((run_read_id, page, done)) => {
                 if further_progress(read, (*page, *done)) {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         r#"UPDATE "ReadProgress" SET
                                "currentPage" = (SELECT a."currentPage" FROM "ReadProgress" a WHERE a.id = $1),
                                "totalPages" = (SELECT a."totalPages" FROM "ReadProgress" a WHERE a.id = $1),
                                "isCompleted" = {done}, "updatedAt" = {now}
                            WHERE id = $2"#,
                         done = if read.1 { "true" } else { "false" }
-                    ))
+                    )))
                     .bind(&id).bind(run_read_id).execute(&mut **tx).await?;
                 }
                 sqlx::query(r#"DELETE FROM "ReadProgress" WHERE id = $1"#).bind(&id).execute(&mut **tx).await?;
@@ -958,12 +958,12 @@ async fn hand_split_file_back(db: &Db, tx: &mut sqlx::Transaction<'static, sqlx:
         ("KoreaderDocument", r#"o.digest = "KoreaderDocument".digest"#),
         ("ReadingListItem", r#"o."listId" = "ReadingListItem"."listId""#),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"UPDATE "{table}" SET "issueId" = $2 WHERE "issueId" = $1
                  AND NOT EXISTS (SELECT 1 FROM "{table}" o WHERE o."issueId" = $2 AND {same})"#
-        ))
+        )))
         .bind(annual).bind(run).execute(&mut **tx).await?;
-        sqlx::query(&format!(r#"DELETE FROM "{table}" WHERE "issueId" = $1"#)).bind(annual).execute(&mut **tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"DELETE FROM "{table}" WHERE "issueId" = $1"#))).bind(annual).execute(&mut **tx).await?;
     }
     sqlx::query(r#"DELETE FROM "Issue" WHERE id = $1"#).bind(annual).execute(&mut **tx).await?;
     Ok(())
@@ -1688,7 +1688,7 @@ async fn exec_issue_insert(
     // Any bool bind (the 5H lesson); TRUE/FALSE/NULL literals parse on both backends.
     let bw = match row.fm.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
     let annual = if row.is_annual { "true" } else { "false" };
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "Issue"
            (id, "seriesId", "metadataId", "metadataSource", "matchState", number, "isAnnual", status, "filePath", "pageCount",
             name, description, "releaseDate", genres, writers, artists, "coverArtists", colorists, letterers, characters, teams, locations, "storyArcs", inker, editor, translator,
@@ -1698,7 +1698,7 @@ async fn exec_issue_insert(
         annual = annual,
         bw = bw,
         now = db.now_expr()
-    ))
+    )))
     .bind(&row.issue_id)
     .bind(&row.series_id)
     .bind(&row.meta_id)
@@ -1855,7 +1855,7 @@ async fn heal_bare_issue_rows(db: &Db, library_id: &str, scan_workers: usize) ->
         let mut n = 0;
         for (iid, fm) in chunk {
             let bw = match fm.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-            if sqlx::query(&bare_issue_fill_sql(bw, db.now_expr()))
+            if sqlx::query(sqlx::AssertSqlSafe(bare_issue_fill_sql(bw, db.now_expr())))
                 .bind(&fm.name)
                 .bind(&fm.description)
                 .bind(&fm.release_date)
@@ -2070,7 +2070,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             // arrays and the Any driver can't bind Vec<T>. Ghost lists are small (per-library).
             let ph = Db::in_placeholders(1, bad_series_ids.len());
             let issues_sql = format!(r#"DELETE FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
-            let mut q = sqlx::query(&issues_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(issues_sql.as_str()));
             for id in &bad_series_ids {
                 q = q.bind(id);
             }
@@ -2078,7 +2078,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 log::error!("[Scan] Failed to delete ghost-series issues: {:?}", e);
             }
             let series_sql = format!(r#"DELETE FROM "Series" WHERE id IN ({})"#, ph);
-            let mut q = sqlx::query(&series_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(series_sql.as_str()));
             for id in &bad_series_ids {
                 q = q.bind(id);
             }
@@ -2517,13 +2517,13 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             }
         };
 
-        let insert_res = sqlx::query(&format!(
+        let insert_res = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO "Series"
                (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "cvId", "metronId", "isManga", "seriesGroup", "libraryId", description, status, "bookType", "bookTypeSource", "createdAt", "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, {now}, {now})
                ON CONFLICT DO NOTHING"#,
             now = db.now_expr()
-        ))
+        )))
         .bind(&series_id)
         .bind(&folder_path)
         .bind(&clean_name)
@@ -2565,14 +2565,14 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // point at them. A failure here costs the links, never the folder — the issues still index
         // (as plain annual rows) and a re-attach in the UI rebuilds the lane.
         for (attachment_id, seed) in &attachment_seeds {
-            if let Err(e) = sqlx::query(&format!(
+            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name, "startYear", "issueCount", retained, "createdAt", "updatedAt")
                    VALUES ($1, $2, $3, $4, $5, $6, $7, 0, {retained}, {now}, {now})
                    ON CONFLICT DO NOTHING"#,
                 // #239: a literal, not a bind — the Any driver has no portable boolean bind.
                 retained = if seed.retained { "true" } else { "false" },
                 now = db.now_expr()
-            ))
+            )))
             .bind(attachment_id)
             .bind(&series_id)
             .bind(&seed.source)
@@ -2653,7 +2653,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // Portable IN (...) list — see the ghost-purge note above on `= ANY($1)`.
         let ph = Db::in_placeholders(1, involved_series.len());
         let sql = format!(r#"SELECT "seriesId", id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "metadataId", "metadataSource", "attachedVolumeId", "filePath" FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for sid in &involved_series {
             q = q.bind(sid);
         }
@@ -2701,7 +2701,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 r#"SELECT id, "seriesId", "metadataSource", "volumeId", kind, name FROM "AttachedVolume" WHERE "seriesId" IN ({})"#,
                 Db::in_placeholders(1, series_ids.len())
             );
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for sid in &series_ids { q = q.bind(sid); }
             for r in q.fetch_all(&db.pool).await.unwrap_or_default() {
                 let (id, sid, kind) = (r.get::<String, _>("id"), r.get::<String, _>("seriesId"), r.try_get::<String, _>("kind").unwrap_or_else(|_| "ANNUAL".to_string()));
@@ -2718,7 +2718,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             if !lane_refs.is_empty() {
                 let names: Vec<&String> = lane_refs.keys().collect();
                 let sql = format!(r#"SELECT id, name FROM "Series" WHERE id IN ({})"#, Db::in_placeholders(1, names.len()));
-                let mut q = sqlx::query(&sql);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 for sid in names { q = q.bind(sid); }
                 for r in q.fetch_all(&db.pool).await.unwrap_or_default() {
                     series_names.insert(r.get::<String, _>("id"), r.get::<String, _>("name"));
@@ -2904,14 +2904,14 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                     // Issue.fileAddedAt (#206 follow-up): a placeholder the scan fills is an
                     // arrival; a matched file renamed on disk (the ghost pass nulled its path)
                     // keeps its stamp.
-                    if let Err(e) = sqlx::query(&format!(
+                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
                         r#"UPDATE "Issue" SET "filePath"=$1, status='DOWNLOADED',
                                "pageCount"=CASE WHEN $2 > 0 THEN $2 ELSE "pageCount" END,
                                {stamp},
                                "updatedAt"={now} WHERE id=$3"#,
                         stamp = crate::file_added::rescan_set(&db),
                         now = db.now_expr()
-                    ))
+                    )))
                     .bind(file).bind(*page_count).bind(issue_id).execute(&mut *tx).await
                     {
                         log::error!("[Scanner Debug] Failed to repoint existing issue {}: {:?}", file, e);
@@ -3168,7 +3168,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 // Per-column blank guards live in the UPDATE itself (same reasoning as 5E), so a
                 // concurrent provider sync writing a real value between our SELECT and now can't be
                 // clobbered.
-                match sqlx::query(&series_json_fill_blanks_sql())
+                match sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
                 .bind(&sj.description)
                 .bind(&sj.status)
                 .bind(&sj.booktype)
@@ -3221,14 +3221,14 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         let mut by_volume: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
         for seed in &seeds {
             let attachment_id = Uuid::new_v4().to_string();
-            if sqlx::query(&format!(
+            if sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name, "startYear", "issueCount", retained, "createdAt", "updatedAt")
                    VALUES ($1, $2, $3, $4, $5, $6, $7, 0, {retained}, {now}, {now})
                    ON CONFLICT DO NOTHING"#,
                 // #239: a literal, not a bind — the Any driver has no portable boolean bind.
                 retained = if seed.retained { "true" } else { "false" },
                 now = db.now_expr()
-            ))
+            )))
             .bind(&attachment_id)
             .bind(&series_id)
             .bind(&seed.source)
@@ -3341,7 +3341,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // fields are series-wide by definition, so ONE file speaks for the series: read one file-backed
     // issue's ComicInfo per candidate series (bounded-parallel, one small archive entry each) and
     // fill BLANK columns only — a provider, manual, or earlier value always wins.
-    let ci_candidates = sqlx::query(&comicinfo_defaults_candidates_sql())
+    let ci_candidates = sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_candidates_sql()))
         .bind(&library_id)
         .fetch_all(&db.pool)
         .await
@@ -3378,7 +3378,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             let mut n = 0;
             for (sid, d) in chunk {
                 let bw = match d.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-                match sqlx::query(&comicinfo_defaults_fill_sql(bw))
+                match sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_fill_sql(bw)))
                     .bind(&d.imprint)
                     .bind(&d.tags_json)
                     .bind(&d.format)
@@ -3809,7 +3809,7 @@ mod tests {
             .execute(&pool).await.unwrap();
 
         for sid in ["s1", "s2"] {
-            sqlx::query(&series_json_fill_blanks_sql())
+            sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
                 .bind(Some("The Dark Knight.")).bind(Some("Ended")).bind(Some("Print")).bind(Some("SERIES_JSON"))
                 .bind(Some("DC Comics")).bind(Some(2011))
                 .bind(sid)
@@ -3836,7 +3836,7 @@ mod tests {
         // trailing self-reference in each COALESCE keeps NULL instead of erroring or fabricating.
         sqlx::query(r#"INSERT INTO "Series" VALUES ('s3', NULL, NULL, NULL, '', NULL, NULL)"#)
             .execute(&pool).await.unwrap();
-        sqlx::query(&series_json_fill_blanks_sql())
+        sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
             .bind(None::<String>).bind(None::<String>).bind(None::<String>).bind(None::<String>)
             .bind(None::<String>).bind(None::<i32>)
             .bind("s3")
@@ -3851,7 +3851,7 @@ mod tests {
         // for a file's <Format> or Metron to replace.
         sqlx::query(r#"INSERT INTO "Series" VALUES ('s4', 'kept', 'Ongoing', 'Print', 'DC', 2011, NULL)"#)
             .execute(&pool).await.unwrap();
-        sqlx::query(&series_json_fill_blanks_sql())
+        sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
             .bind(None::<String>).bind(None::<String>).bind(Some("TPB")).bind(Some("SERIES_JSON"))
             .bind(None::<String>).bind(None::<i32>)
             .bind("s4")
@@ -3911,7 +3911,7 @@ mod tests {
             .execute(&pool).await.unwrap();
 
         // The real candidate query: a blank bookType (among other blanks) makes this series a hit.
-        let candidates = sqlx::query(&comicinfo_defaults_candidates_sql()).bind("lib1").fetch_all(&pool).await.unwrap();
+        let candidates = sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_candidates_sql())).bind("lib1").fetch_all(&pool).await.unwrap();
         assert_eq!(candidates.len(), 1);
         let fp: String = candidates[0].get("fp");
         assert_eq!(fp, cbz_str);
@@ -3921,7 +3921,7 @@ mod tests {
         let d = comicinfo_series_defaults(&info);
         assert_eq!(d.book_type, Some("OneShot"));
         let bw = match d.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-        sqlx::query(&comicinfo_defaults_fill_sql(bw))
+        sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_fill_sql(bw)))
             .bind(&d.imprint).bind(&d.tags_json).bind(&d.format).bind(&d.language_iso).bind(&d.age_rating)
             .bind(d.community_rating).bind(&d.gtin).bind(&d.notes).bind(&d.scan_information).bind(&d.review)
             .bind(&d.main_character_or_team).bind(&d.alternate_series).bind(&d.alternate_number)
@@ -3939,7 +3939,7 @@ mod tests {
         sqlx::query(r#"INSERT INTO "Series" (id, "libraryId", "bookType", "bookTypeSource") VALUES ('s_legacy', 'lib1', 'Print', NULL), ('s_admin', 'lib1', 'Print', 'ADMIN')"#)
             .execute(&pool).await.unwrap();
         for sid in ["s_legacy", "s_admin"] {
-            sqlx::query(&comicinfo_defaults_fill_sql(bw))
+            sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_fill_sql(bw)))
                 .bind(&d.imprint).bind(&d.tags_json).bind(&d.format).bind(&d.language_iso).bind(&d.age_rating)
                 .bind(d.community_rating).bind(&d.gtin).bind(&d.notes).bind(&d.scan_information).bind(&d.review)
                 .bind(&d.main_character_or_team).bind(&d.alternate_series).bind(&d.alternate_number)
@@ -3993,7 +3993,7 @@ mod tests {
                 .bind(format!("i_{id}")).bind(id).bind(format!("/lib/{id}.cbz")).execute(&pool).await.unwrap();
         }
 
-        let mut ids: Vec<String> = sqlx::query(&comicinfo_defaults_candidates_sql()).bind("lib1").fetch_all(&pool).await.unwrap()
+        let mut ids: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_candidates_sql())).bind("lib1").fetch_all(&pool).await.unwrap()
             .iter().map(|r| r.get::<String, _>("sid")).collect();
         ids.sort();
         assert_eq!(ids, vec!["s_guess", "s_legacy"]);
@@ -4677,7 +4677,7 @@ mod tests {
             crate::db::Dialect::Sqlite => r#"CAST("createdAt" AS TEXT)"#,
             crate::db::Dialect::Postgres => r#"CAST(CAST(EXTRACT(EPOCH FROM "createdAt") * 1000 AS BIGINT) AS TEXT)"#,
         };
-        let row = sqlx::query(&format!(r#"SELECT id, name, CAST("isManga" AS INTEGER) AS "isManga", "matchState", {created_expr} AS "createdAt" FROM "Series" WHERE "libraryId" = 'spike_lib'"#))
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT id, name, CAST("isManga" AS INTEGER) AS "isManga", "matchState", {created_expr} AS "createdAt" FROM "Series" WHERE "libraryId" = 'spike_lib'"#)))
             .fetch_one(&db.pool).await.unwrap();
         assert_eq!(row.get::<String, _>("name"), "Spike Series");
         assert_eq!(row.get::<i64, _>("isManga"), 1, "isManga reads back as 1 through CAST");
@@ -4723,10 +4723,10 @@ mod tests {
             .await
             .expect("sync_metadata through the Any pool");
 
-        let last_sync: Option<String> = sqlx::query_scalar(&format!(
+        let last_sync: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             r#"SELECT {} FROM "Series" WHERE id = $1"#,
             db.iso_utc_expr(r#""lastMetadataSync""#)
-        ))
+        )))
         .bind(&series_id_owned)
         .fetch_one(&db.pool)
         .await
@@ -5049,7 +5049,7 @@ mod tests {
         // onto it by NAME (5A) — none comes back as the run's #1 or #2.
         assert!(crate::metadata_writer::write_series_json(&db, "prp").await, "series.json written");
         for t in ["Issue", "Series", "AttachedVolume"] {
-            sqlx::query(&format!(r#"DELETE FROM "{t}""#)).execute(&db.pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(r#"DELETE FROM "{t}""#))).execute(&db.pool).await.unwrap();
         }
         scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("rescan");
         let lane_id: String = sqlx::query_scalar(r#"SELECT id FROM "AttachedVolume" WHERE name = 'Power Rangers Prime TPB' AND "metadataSource" = 'LOCAL'"#)
@@ -5234,11 +5234,11 @@ mod tests {
             ("o_ann_2", "other", "911244", "2", true, None, "DOWNLOADED", Some("/lib2/WF/Worlds Finest #002.cbz"), 20, None, None),
         ];
         for (id, sid, mid, num, annual, lane, status, file, pages, name, added) in &rows {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", "metadataSource", number, "isAnnual", "attachedVolumeId", status, "filePath", "pageCount", name, "fileAddedAt")
                    VALUES ($1, $2, $3, 'COMICVINE', $4, {}, $5, $6, $7, $8, $9, $10)"#,
                 if *annual { "true" } else { "false" }
-            ))
+            )))
             .bind(id).bind(sid).bind(mid).bind(num).bind(lane).bind(status).bind(file).bind(pages).bind(name).bind(added)
             .execute(&db.pool).await.unwrap();
         }
@@ -5250,10 +5250,10 @@ mod tests {
             ("rp3", "u2", "ann_2", 7, false),
             ("rp4", "u3", "run_2", 3, false), ("rp5", "u3", "ann_2", 22, true),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "ReadProgress" (id, "userId", "issueId", "currentPage", "totalPages", "isCompleted", "updatedAt") VALUES ($1, $2, $3, $4, 22, {}, 1000)"#,
                 if done { "true" } else { "false" }
-            )).bind(id).bind(user).bind(issue).bind(page).execute(&db.pool).await.unwrap();
+            ))).bind(id).bind(user).bind(issue).bind(page).execute(&db.pool).await.unwrap();
         }
         for (id, user, issue, page) in [("b1", "u1", "ann_2", 4), ("b2", "u1", "ann_2", 6), ("b3", "u1", "run_2", 6)] {
             sqlx::query(r#"INSERT INTO "Bookmark" (id, "userId", "issueId", "pageIndex", note) VALUES ($1, $2, $3, $4, $1)"#)
@@ -5363,11 +5363,11 @@ mod tests {
             ("ann_5", "5", "911247", true, Some(&split5), None),
             ("sp_7", "7", "911249", false, None, Some("att_sp")),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", status, "filePath", "metadataId", "metadataSource", "matchState", "attachedVolumeId")
                    VALUES ($1, 'wf', $2, {}, $3, $4, $5, 'COMICVINE', 'MATCHED', $6)"#,
                 if annual { "true" } else { "false" }
-            ))
+            )))
             .bind(id).bind(number).bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" }).bind(file).bind(mid).bind(lane)
             .execute(&db.pool).await.unwrap();
         }
@@ -5634,10 +5634,10 @@ mod tests {
 
         // -- 6. Zero recurring cost: the rebuilt series is file-complete, so the scheduled
         //       metadata sweep excludes it — browsing AND idling spend no provider calls.
-        let complete: i64 = sqlx::query_scalar(&format!(
+        let complete: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             r#"SELECT COUNT(*) FROM "Series" WHERE "metadataId" IS NOT NULL AND {}"#,
             crate::metadata::file_complete_predicate()
-        ))
+        )))
         .fetch_one(&db.pool).await.unwrap();
         assert_eq!(complete, 1, "the rebuilt series is excluded from the scheduled provider sweep");
 

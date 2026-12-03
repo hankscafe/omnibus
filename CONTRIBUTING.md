@@ -108,7 +108,7 @@ Please make sure the relevant checks pass before opening your PR. If you add new
 Two status checks run automatically on every pull request, and **both must pass before it can be merged** (this is enforced on the `main` and `dev` branches, so the Merge button stays locked until they're green):
 
 - **`build-and-test`** runs the Node app's Vitest suite and the Next.js production build.
-- **`Rust Engine (build · clippy · test)`** runs the engine's `cargo build`, Clippy (warnings are treated as errors), and `cargo test`.
+- **`Rust Engine (build · clippy · test)`** runs the engine's `cargo build`, Clippy (warnings are treated as errors), and `cargo test`, then the engine's end-to-end spike test against a throwaway Postgres built from the Prisma schema (plain `cargo test` only covers SQLite). You don't need Postgres locally; CI runs that part.
 
 Running the commands above locally before you push is the fastest way to a green PR. One note for your first contribution: GitHub holds the CI run until I approve it, so expect a short wait before the checks start on your very first PR.
 

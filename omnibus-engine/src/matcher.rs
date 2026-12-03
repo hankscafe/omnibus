@@ -51,11 +51,11 @@ async fn flush_sweep_audit(db: &Db, rows: &[SweepAudit]) {
             }
         };
         for r in chunk {
-            if let Err(e) = sqlx::query(&format!(
+            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "JobLog" (id, "jobType", status, "durationMs", message, "relatedItem", "createdAt", attempts)
                    VALUES ($1, 'SWEEP_MATCH', $2, 0, $3, $4, {now}, 1)"#,
                 now = db.now_expr()
-            ))
+            )))
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(r.status)
             .bind(&r.message)
@@ -163,7 +163,7 @@ async fn clear_sweep_cursor(db: &Db) {
 }
 
 async fn fetch_unmatched_candidates(db: &Db, cursor: Option<&str>) -> anyhow::Result<Vec<sqlx::any::AnyRow>> {
-    Ok(sqlx::query(&unmatched_candidates_sql())
+    Ok(sqlx::query(sqlx::AssertSqlSafe(unmatched_candidates_sql()))
         .bind(cursor)
         .bind(cursor)
         .fetch_all(&db.pool)

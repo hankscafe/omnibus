@@ -510,11 +510,11 @@ async fn insert_skeleton(
     name: Option<&str>, description: Option<&str>, release_date: Option<&str>, cover_url: Option<&str>,
 ) -> Option<String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let res = sqlx::query(&format!(
+    let res = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", "metadataSource", "matchState", number, name, description, "releaseDate", "coverUrl", status, "createdAt", "updatedAt")
            VALUES ($1, $2, $3, $4, 'MATCHED', $5, $6, $7, $8, $9, 'WANTED', {now}, {now})"#,
         now = db.now_expr()
-    ))
+    )))
     .bind(&id).bind(series_id).bind(metadata_id).bind(source).bind(number)
     .bind(name).bind(description).bind(release_date).bind(cover_url)
     .execute(&db.pool).await;
@@ -1096,7 +1096,7 @@ async fn phase2_comicvine(
             });
         }
 
-        let _ = sqlx::query(&format!(r#"UPDATE "Series" SET "updatedAt" = {} WHERE id = $1"#, db.now_expr())).bind(&series_id).execute(&db.pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "Series" SET "updatedAt" = {} WHERE id = $1"#, db.now_expr()))).bind(&series_id).execute(&db.pool).await;
         tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
     }
     Ok(())

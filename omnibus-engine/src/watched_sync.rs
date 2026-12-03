@@ -692,7 +692,7 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 let handoff_issue_id = existing_issue_id.clone().unwrap_or_else(|| issue_id.clone());
 
                 let res = if let Some(eid) = existing_issue_id {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         // Preserve already-present data on re-import (parity with importer.ts dedupe):
                         // keep existing non-empty name/description/credits and a real metadataId; only
                         // upgrade metadataSource from LOCAL and matchState from UNMATCHED — never clobber
@@ -716,20 +716,20 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                                "pageCount"=CASE WHEN $11 > 0 THEN $11 ELSE "pageCount" END
                            WHERE id=$12"#,
                         stamp = crate::file_added::arrival_set(&db)
-                    ))
+                    )))
                     .bind(&issue_num).bind(&file_path_str).bind(&issue_title).bind(&issue_summary)
                     .bind(&writers_json).bind(&artists_json).bind(&characters_json)
                     .bind(&issue_meta_id).bind(&issue_meta_source).bind(issue_match_state).bind(page_count).bind(&eid)
                     .bind(&release_date)
                     .execute(&db.pool).await
                 } else {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         // isAnnual as a SQL literal — the Any-driver bool rule (#203).
                         r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", status, "filePath", name, description, writers, artists, characters, "matchState", "metadataId", "metadataSource", "pageCount", "releaseDate", "fileAddedAt", "createdAt")
                            VALUES ($1, $2, $3, {annual}, 'DOWNLOADED', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, {now}, {now})"#,
                         annual = if is_annual { "true" } else { "false" },
                         now = db.now_expr()
-                    ))
+                    )))
                     .bind(&issue_id).bind(&series_id).bind(&issue_num).bind(&file_path_str)
                     .bind(&issue_title).bind(&issue_summary)
                     .bind(&writers_json).bind(&artists_json).bind(&characters_json)
@@ -784,12 +784,12 @@ async fn upsert_series_row(
     db: &Db, id: &str, name: &str, publisher: &str, year: i32, folder: &str,
     meta_id: &str, meta_source: &str, is_manga: bool, series_group: Option<&str>, library_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", "matchState", "isManga", "seriesGroup", "libraryId", "updatedAt")
            VALUES ($1, $2, $3, $4, $5, $6, $7, 'MATCHED', $8, $9, $10, {now})
            ON CONFLICT (id) DO UPDATE SET "updatedAt" = {now}"#,
         now = db.now_expr()
-    ))
+    )))
     .bind(id).bind(name).bind(publisher).bind(year).bind(folder)
     .bind(meta_id).bind(meta_source).bind(is_manga).bind(series_group).bind(library_id)
     .execute(&db.pool).await?;
@@ -849,7 +849,7 @@ async fn record_handoff(db: &Db, watched_dir: &str, handoff_path: &Path, outcome
                        ORDER BY "createdAt" DESC LIMIT 1)"#,
         now = db.now_expr()
     );
-    match sqlx::query(&sql).bind(outcome).bind(issue_id).bind(destination).bind(&rel).execute(&db.pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(outcome).bind(issue_id).bind(destination).bind(&rel).execute(&db.pool).await {
         Ok(res) if res.rows_affected() > 0 => {
             log::debug!("[Watched Sync] Import handoff {} -> {} ({})", rel, outcome, destination.unwrap_or(""));
         }
@@ -1967,11 +1967,11 @@ mod handoff_tests {
             ("ann_4", "4", true, None, "911246"),
             ("sp_5", "5", false, Some("av_special"), "911247"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", "attachedVolumeId", status, "metadataId", "metadataSource", "matchState")
                    VALUES ($1, 'wf', $2, {}, $3, 'WANTED', $4, 'COMICVINE', 'MATCHED')"#,
                 if annual { "true" } else { "false" }
-            ))
+            )))
             .bind(id).bind(number).bind(lane).bind(mid).execute(&db.pool).await.unwrap();
         }
         let drop_in = |name: &str, number: &str, issue_id: &str| {

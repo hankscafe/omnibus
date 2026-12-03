@@ -119,7 +119,7 @@ pub(crate) async fn persist_series_credits(db: &Db, series_id: &str, source: &st
         now = db.now_expr()
     );
     for c in credits {
-        if let Err(e) = sqlx::query(&insert)
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(insert.as_str()))
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(series_id)
             .bind(source)
@@ -145,10 +145,10 @@ pub(crate) async fn persist_series_credits(db: &Db, series_id: &str, source: &st
 
 /// Series.creditsSyncedAt = now, inside the caller's transaction.
 async fn stamp_credits_synced_in(tx: &mut sqlx::Transaction<'_, sqlx::Any>, db: &Db, series_id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "Series" SET "creditsSyncedAt" = {now_utc} WHERE id = $1"#,
         now_utc = db.now_utc_ts_expr()
-    ))
+    )))
     .bind(series_id)
     .execute(&mut **tx)
     .await
@@ -173,7 +173,7 @@ pub(crate) async fn cross_series_candidates(db: &Db, series_id: &str, source: &s
         r#"SELECT {columns} FROM "Issue" WHERE "metadataId" IN ({ids}) AND "metadataSource" = $2 AND "seriesId" <> $1 AND "isAnnual" = false AND "attachedVolumeId" IS NULL"#,
         ids = Db::in_placeholders(3, ids.len())
     );
-    let mut q = sqlx::query(&sql).bind(series_id).bind(source);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(series_id).bind(source);
     for id in ids {
         q = q.bind(id);
     }
@@ -193,7 +193,7 @@ pub(crate) async fn run_rows(db: &Db, series_id: &str, columns: &str) -> anyhow:
            AND ("attachedVolumeId" IS NULL OR "attachedVolumeId" NOT IN (SELECT id FROM "AttachedVolume" WHERE "seriesId" = $1))
            ORDER BY id"#
     );
-    Ok(sqlx::query(&sql).bind(series_id).fetch_all(&db.pool).await?)
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(series_id).fetch_all(&db.pool).await?)
 }
 
 /// #257: the step right before a series' provider fetch. Its LOCAL editions claim their books by
@@ -255,7 +255,7 @@ pub(crate) fn credits_backfill_candidates_sql(cap: usize) -> String {
 /// credit fields at all (a volume ComicVine no longer has) is stamped so it can't starve the
 /// queue — a manual refresh still re-asks. Targeted syncs write credits through fetch_comicvine.
 async fn backfill_series_credits(db: &Db, client: &Client, api_key: &str, cap: usize) {
-    let rows = match sqlx::query(&credits_backfill_candidates_sql(cap)).fetch_all(&db.pool).await {
+    let rows = match sqlx::query(sqlx::AssertSqlSafe(credits_backfill_candidates_sql(cap))).fetch_all(&db.pool).await {
         Ok(r) => r,
         Err(e) => {
             log::warn!("[Metadata] Credits backfill could not list series: {:?}", e);
@@ -504,7 +504,7 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
                 r#"{series_select} WHERE id IN ({}) AND "metadataId" IS NOT NULL"#,
                 Db::in_placeholders(1, ids.len())
             );
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in ids {
                 q = q.bind(id);
             }
@@ -515,10 +515,10 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
             // already provided everything — for a fully-tagged library the recurring sync cost
             // drops to zero API calls. Gaps and untagged series keep syncing exactly as before,
             // and a manual "Refresh Metadata" (series_ids given) always fetches live.
-            let skipped: i64 = sqlx::query_scalar(&format!(
+            let skipped: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 r#"SELECT COUNT(*) FROM "Series" WHERE "metadataId" IS NOT NULL AND {fc}"#,
                 fc = file_complete_predicate()
-            ))
+            )))
             .fetch_one(&db.pool)
             .await
             .unwrap_or(0);
@@ -529,7 +529,7 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
                 r#"{series_select} WHERE "metadataId" IS NOT NULL AND NOT {fc} ORDER BY "updatedAt" ASC LIMIT 15"#,
                 fc = file_complete_predicate()
             );
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .fetch_all(&db.pool)
                 .await?
         }
@@ -715,7 +715,7 @@ impl SeriesTarget {
 /// `"metadataId" IS NOT NULL` filter. None = gone, or no longer matched.
 async fn load_series_target(db: &Db, series_id: &str) -> anyhow::Result<Option<SeriesTarget>> {
     let sql = format!(r#"{} WHERE id = $1 AND "metadataId" IS NOT NULL"#, series_select_sql(db));
-    let row = sqlx::query(&sql).bind(series_id).fetch_optional(&db.pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(series_id).fetch_optional(&db.pool).await?;
     Ok(row.as_ref().map(SeriesTarget::from_row))
 }
 
@@ -914,11 +914,11 @@ async fn sync_series_pass(db: &Db, client: &Client, batch: &BatchSettings<'_>, t
         }
     }
 
-    if let Err(e) = sqlx::query(&format!(
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "Series" SET "updatedAt" = {now}, "lastMetadataSync" = {now_utc} WHERE id = $1"#,
         now = db.now_expr(),
         now_utc = db.now_utc_ts_expr()
-    ))
+    )))
         .bind(series_id)
         .execute(&db.pool)
         .await
@@ -1093,7 +1093,7 @@ async fn fetch_comicvine(
     let update_res = if series_is_locked(db, series_id).await || file_priority {
         // Locked OR file-priority: narrative fields stay as the files/admin set them; the cover and
         // blank-fills (incl. description/status, which the files may not have carried) still apply.
-        sqlx::query(&cv_series_update_sql(true))
+        sqlx::query(sqlx::AssertSqlSafe(cv_series_update_sql(true)))
         .bind(&final_cover)
         .bind(&image_url)
         .bind(guessed_book_type)
@@ -1105,7 +1105,7 @@ async fn fetch_comicvine(
         .execute(&db.pool)
         .await
     } else {
-        sqlx::query(&cv_series_update_sql(false))
+        sqlx::query(sqlx::AssertSqlSafe(cv_series_update_sql(false)))
         .bind(&name)
         .bind(&publisher)
         .bind(year)
@@ -1147,10 +1147,10 @@ async fn fetch_comicvine(
         let local_count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Issue" WHERE "seriesId" = $1"#)
             .bind(series_id).fetch_one(&db.pool).await.unwrap_or(0);
         if local_count >= cv_total {
-            let unenriched: i64 = sqlx::query_scalar(&format!(
+            let unenriched: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 r#"SELECT COUNT(*) FROM "Issue" WHERE "seriesId" = $1 AND {}"#,
                 unenriched_issue_predicate()
-            ))
+            )))
             .bind(series_id)
             .fetch_one(&db.pool)
             .await
@@ -1426,13 +1426,13 @@ async fn fetch_comicvine(
                     continue;
                 }
                 let new_id = uuid::Uuid::new_v4().to_string();
-                let q = sqlx::query(&format!(
+                let q = sqlx::query(sqlx::AssertSqlSafe(format!(
                     r#"INSERT INTO "Issue"
                        (id, "seriesId", "metadataId", "metadataSource", number, status, name, "releaseDate", description, "coverUrl", "matchState", genres,
                         writers, artists, "coverArtists", colorists, letterers, characters, teams, locations, inker, editor, translator, "createdAt", "updatedAt")
                        VALUES ($1,$2,$3,'COMICVINE',$4,'WANTED',$5,$6,$7,$8,'MATCHED',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, {now}, {now})"#,
                     now = db.now_expr()
-                ))
+                )))
                 .bind(&new_id).bind(series_id).bind(&cv_id_str).bind(&issue_num)
                 .bind(&name_val).bind(&release_val).bind(&cv_desc).bind(&cv_cover).bind(&genres_val)
                 .bind(&writers_val).bind(&artists_val).bind(&cover_artists_val).bind(&colorists_val)
@@ -1655,12 +1655,12 @@ async fn fetch_metron(
 
     // A manually curated series keeps its narrative fields; only the cover + blank-fills update.
     let update_res = if series_is_locked(db, series_id).await || file_priority {
-        sqlx::query(&metron_series_update_sql(true))
+        sqlx::query(sqlx::AssertSqlSafe(metron_series_update_sql(true)))
         .bind(&final_cover).bind(&universe).bind(&cover_remote).bind(book_type).bind(book_type_source).bind(&series_genres_json)
         .bind(&description).bind(status_str).bind(series_id)
         .execute(&db.pool).await
     } else {
-        sqlx::query(&metron_series_update_sql(false))
+        sqlx::query(sqlx::AssertSqlSafe(metron_series_update_sql(false)))
         .bind(&name).bind(&publisher).bind(year).bind(&description).bind(&final_cover).bind(status_str).bind(&universe)
         .bind(&cover_remote).bind(book_type).bind(book_type_source).bind(&series_genres_json).bind(series_id)
         .execute(&db.pool).await
@@ -1885,12 +1885,12 @@ async fn fetch_metron(
                 continue;
             }
             let new_id = uuid::Uuid::new_v4().to_string();
-            let q = sqlx::query(&format!(
+            let q = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue"
                    (id, "seriesId", "metadataId", "metadataSource", number, status, name, "releaseDate", description, "coverUrl", genres, writers, artists, characters, "matchState", "createdAt", "updatedAt")
                    VALUES ($1,$2,$3,'METRON',$4,'WANTED',$5,$6,$7,$8,$9,'[]','[]','[]','MATCHED', {now}, {now})"#,
                 now = db.now_expr()
-            ))
+            )))
             .bind(&new_id).bind(series_id).bind(&source_id).bind(&issue_num).bind(&name_val).bind(&release_val).bind(&issue_desc).bind(&issue_cover).bind(&genres_val)
             .execute(&db.pool).await;
             if q.is_ok() { inserted_nums.push(issue_num.clone()); }
@@ -2935,9 +2935,9 @@ mod tests {
             sqlx::query(r#"INSERT INTO "Series" (id, name, "metadataId", "metadataSource", "creditsSyncedAt", "updatedAt") VALUES ($1, $1, $2, $3, $4, $5)"#)
                 .bind(id).bind(mid).bind(src).bind(stamped).bind(updated).execute(&pool).await.unwrap();
         }
-        let picked: Vec<String> = sqlx::query_scalar(&credits_backfill_candidates_sql(2)).fetch_all(&pool).await.unwrap();
+        let picked: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(credits_backfill_candidates_sql(2))).fetch_all(&pool).await.unwrap();
         assert_eq!(picked, vec!["old".to_string(), "new".to_string()]);
-        let all: Vec<String> = sqlx::query_scalar(&credits_backfill_candidates_sql(50)).fetch_all(&pool).await.unwrap();
+        let all: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(credits_backfill_candidates_sql(50))).fetch_all(&pool).await.unwrap();
         assert_eq!(all, vec!["old".to_string(), "new".to_string(), "third".to_string()]);
     }
 
@@ -2981,7 +2981,7 @@ mod tests {
             r#"SELECT id FROM "Series" WHERE "metadataId" IS NOT NULL AND NOT {} ORDER BY id"#,
             file_complete_predicate()
         );
-        let rows = sqlx::query(&sql).fetch_all(&pool).await.unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).fetch_all(&pool).await.unwrap();
         let ids: Vec<String> = rows.iter().map(|r| r.get::<String, _>("id")).collect();
         assert_eq!(ids, vec!["s2", "s3", "s4"], "only s1 is file-complete");
     }
@@ -3016,7 +3016,7 @@ mod tests {
             r#"SELECT COUNT(*) FROM "Issue" WHERE "seriesId" = $1 AND {}"#,
             unenriched_issue_predicate()
         );
-        let n: i64 = sqlx::query_scalar(&sql).bind("s1").fetch_one(&pool).await.unwrap();
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str())).bind("s1").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 2, "exactly the scanner-born and NULL rows count as unenriched");
     }
 
@@ -3250,14 +3250,14 @@ mod tests {
             ("elsewhere", "other", "1", "1151955", "COMICVINE", Some("Ark-M 001.cbz"), false, false, false, None),
         ];
         for (id, series, number, mid, source, file, locked, covered, annual, lane) in rows {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", number, "metadataId", "metadataSource", "matchState", status, "filePath",
                        "hasCustomMetadata", "hasCustomCover", "isAnnual", "attachedVolumeId",
                        name, description, "releaseDate", "coverUrl", genres, writers, artists, characters, "storyArcs")
                    VALUES ($1, $2, $3, $4, $5, 'MATCHED', $6, $7, {}, {}, {}, $8,
                        'Old Title', 'Old text.', '2026-01-07', $9, '["Super-Hero"]', '["Old Writer"]', '["Old Artist"]', '["Old Hero"]', '["Old Arc"]')"#,
                 if locked { "true" } else { "false" }, if covered { "true" } else { "false" }, if annual { "true" } else { "false" },
-            ))
+            )))
             .bind(id).bind(series).bind(number).bind(mid).bind(source)
             .bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" })
             .bind(file.map(|f| format!("{dir}/{f}")))
@@ -3776,9 +3776,9 @@ mod tests {
         sync_metadata(db.clone(), Some(vec!["s251".into()]), false, None).await.expect("sync, writing off");
         assert_eq!(std::fs::read(&cbz).unwrap(), untouched, "writing off: the archive is left byte for byte");
         assert!(folder.join("series.json").exists(), "series.json is its own setting and still follows the sync");
-        let synced: Option<String> = sqlx::query_scalar(&format!(
+        let synced: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             r#"SELECT {} FROM "Series" WHERE id = 's251'"#, db.iso_utc_expr(r#""lastMetadataSync""#)
-        )).fetch_one(&db.pool).await.unwrap();
+        ))).fetch_one(&db.pool).await.unwrap();
         assert!(synced.is_some(), "the sync itself still ran");
 
         // The Smart Matcher's "Write to file" outranks the setting...
@@ -3977,10 +3977,10 @@ mod tests {
             ("metron", "elsewhere", "9200003", "METRON", false, None),              // another provider
             ("own", "child", "9200005", "COMICVINE", false, None),                  // already this series'
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", "metadataSource", number, "isAnnual", "attachedVolumeId") VALUES ($1, $2, $3, $4, '1', {}, $5)"#,
                 if annual { "true" } else { "false" }
-            ))
+            )))
             .bind(id).bind(series).bind(meta).bind(source).bind(attached)
             .execute(&db.pool).await.unwrap();
         }
@@ -4022,10 +4022,10 @@ mod tests {
             ("stray", "parent", false, Some("att_old")),
             ("other", "elsewhere", false, None),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", number, "isAnnual", "attachedVolumeId") VALUES ($1, $2, NULL, '1', {}, $3)"#,
                 if annual { "true" } else { "false" }
-            ))
+            )))
             .bind(id).bind(series).bind(attached)
             .execute(&db.pool).await.unwrap();
         }
@@ -4123,7 +4123,7 @@ mod tests {
     async fn cv_series_updates_land_each_value_in_its_column_and_the_guess_only_fills_a_blank() {
         let pool = series_update_table().await;
         for id in ["blank", "legacy"] {
-            sqlx::query(&cv_series_update_sql(true))
+            sqlx::query(sqlx::AssertSqlSafe(cv_series_update_sql(true)))
                 .bind("cover").bind("remote").bind(Some("OneShot")).bind(Some("GUESS")).bind("[\"g\"]").bind("desc").bind("Ended").bind(id)
                 .execute(&pool).await.unwrap();
         }
@@ -4132,7 +4132,7 @@ mod tests {
         assert_eq!(series_row(&pool, "legacy").await.9, s("Print"), "a guess never replaces a stored type");
 
         let pool = series_update_table().await;
-        sqlx::query(&cv_series_update_sql(false))
+        sqlx::query(sqlx::AssertSqlSafe(cv_series_update_sql(false)))
             .bind("Name").bind("Pub").bind(2001).bind("desc").bind("cover").bind("Ended").bind("remote")
             .bind(Some("OneShot")).bind(Some("GUESS")).bind("[\"g\"]").bind("blank")
             .execute(&pool).await.unwrap();
@@ -4144,7 +4144,7 @@ mod tests {
     async fn metron_series_updates_land_each_value_in_its_column_and_replace_a_print_nobody_chose() {
         let pool = series_update_table().await;
         for id in ["legacy", "admin"] {
-            sqlx::query(&metron_series_update_sql(true))
+            sqlx::query(sqlx::AssertSqlSafe(metron_series_update_sql(true)))
                 .bind("cover").bind("uni").bind("remote").bind(Some("TPB")).bind(Some("METRON")).bind("[\"g\"]").bind("desc").bind("Ended").bind(id)
                 .execute(&pool).await.unwrap();
         }
@@ -4154,7 +4154,7 @@ mod tests {
         assert_eq!((admin.9, admin.10), (s("Print"), s("ADMIN")), "Metron never replaces the admin's choice");
 
         let pool = series_update_table().await;
-        sqlx::query(&metron_series_update_sql(false))
+        sqlx::query(sqlx::AssertSqlSafe(metron_series_update_sql(false)))
             .bind("Name").bind("Pub").bind(2001).bind("desc").bind("cover").bind("Ended").bind("uni").bind("remote")
             .bind(Some("TPB")).bind(Some("METRON")).bind("[\"g\"]").bind("legacy")
             .execute(&pool).await.unwrap();

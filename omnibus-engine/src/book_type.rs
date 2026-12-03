@@ -43,7 +43,7 @@ mod tests {
         let pool = series_table().await;
         sqlx::query(r#"INSERT INTO "Series" (id, "bookType", "bookTypeSource") VALUES ('s', $1, $2)"#)
             .bind(stored.0).bind(stored.1).execute(&pool).await.unwrap();
-        sqlx::query(&format!(r#"UPDATE "Series" SET {} WHERE id = $3"#, set_clauses(cond, 1, 2)))
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "Series" SET {} WHERE id = $3"#, set_clauses(cond, 1, 2))))
             .bind(value).bind(source_for(value, source)).bind("s").execute(&pool).await.unwrap();
         let row: (Option<String>, Option<String>) = sqlx::query_as(r#"SELECT "bookType", "bookTypeSource" FROM "Series" WHERE id = 's'"#)
             .fetch_one(&pool).await.unwrap();

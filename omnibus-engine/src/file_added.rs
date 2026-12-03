@@ -63,7 +63,7 @@ mod tests {
 
     /// Point a row at a file with the given rule, as the scanner and watched sync do.
     async fn point(db: &Db, id: &str, file: &str, rule: &str) {
-        sqlx::query(&format!(r#"UPDATE "Issue" SET "filePath" = $1, {rule} WHERE id = $2"#))
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "Issue" SET "filePath" = $1, {rule} WHERE id = $2"#)))
             .bind(file).bind(id)
             .execute(&db.pool).await.unwrap();
     }

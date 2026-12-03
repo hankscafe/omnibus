@@ -357,7 +357,7 @@ mod scan_lock_tests {
     #[tokio::test]
     async fn a_running_scan_keeps_its_lock_and_a_second_one_is_skipped() {
         let (db, base) = scan_db("held").await;
-        sqlx::query(&format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {})"#, db.now_expr()))
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {})"#, db.now_expr())))
             .bind(LOCK).execute(&db.pool).await.unwrap();
 
         let ran = Arc::new(AtomicBool::new(false));
@@ -379,7 +379,7 @@ mod scan_lock_tests {
     async fn engine_start_clears_only_library_scan_locks() {
         let (db, base) = scan_db("startup").await;
         for id in [LOCK, "LIBRARY_SCAN_lib2", "LIBRARYXSCANXlib3", "METADATA_SYNC", "library_scan_x"] {
-            sqlx::query(&format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {})"#, db.now_expr()))
+            sqlx::query(sqlx::AssertSqlSafe(format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {})"#, db.now_expr())))
                 .bind(id).execute(&db.pool).await.unwrap();
         }
 
@@ -398,7 +398,7 @@ mod scan_lock_tests {
     async fn a_lock_older_than_ten_minutes_is_taken_over() {
         let (db, base) = scan_db("stale").await;
         // SQLite's now_expr() is epoch-ms: 11 minutes ago.
-        sqlx::query(&format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {} - 660000)"#, db.now_expr()))
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {} - 660000)"#, db.now_expr())))
             .bind(LOCK).execute(&db.pool).await.unwrap();
 
         let ran = Arc::new(AtomicBool::new(false));
@@ -920,11 +920,11 @@ async fn write_failed_joblog(db: &db::Db, job_type: &str, duration_ms: i32, mess
 /// Records a JobLog row via the per-dialect "now" expression (src/db.rs). All handler success/
 /// failure logging funnels through here so the dialect handling lives in one place.
 async fn write_joblog(db: &db::Db, job_type: &str, status: &str, duration_ms: i32, message: String) {
-    if let Err(e) = sqlx::query(&format!(
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "JobLog" (id, "jobType", status, "durationMs", message, "createdAt", attempts)
            VALUES ($1, $2, $3, $4, $5, {now}, 1)"#,
         now = db.now_expr()
-    ))
+    )))
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(job_type)
     .bind(status)
@@ -1626,13 +1626,13 @@ where
     // SAME library while one is active, so overlapping scheduled+manual triggers can't race two
     // inserts of the same issue. Per-library so different libraries still scan concurrently. A stale
     // lock (>10 min, e.g. from an engine that died mid-scan) is atomically taken over.
-    match sqlx::query(&format!(
+    match sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {now})
            ON CONFLICT (id) DO UPDATE SET "lockedAt" = {now}
            WHERE {stale}"#,
         now = db.now_expr(),
         stale = db.older_than(r#""JobLock"."lockedAt""#, 600)
-    ))
+    )))
     .bind(lock_id)
     .execute(&db.pool)
     .await

@@ -108,21 +108,21 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
 
     // User-controlled ids are bound (NOT interpolated); only the fixed WHERE clause is appended.
     let rows = if let Some(s_id) = payload.series_id {
-        sqlx::query(&format!("{} AND s.id = $1", base)).bind(s_id).fetch_all(&db.pool).await?
+        sqlx::query(sqlx::AssertSqlSafe(format!("{} AND s.id = $1", base))).bind(s_id).fetch_all(&db.pool).await?
     } else if let Some(i_ids) = payload.issue_ids {
         if i_ids.is_empty() {
             Vec::new()
         } else {
             // Portable IN (...) list — `= ANY($1)` array binds are Postgres-only (see src/db.rs).
             let sql = format!("{} AND i.id IN ({})", base, Db::in_placeholders(1, i_ids.len()));
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in &i_ids {
                 q = q.bind(id);
             }
             q.fetch_all(&db.pool).await?
         }
     } else {
-        sqlx::query(&format!("{} AND s.\"metadataSource\" IN ('COMICVINE', 'METRON')", base)).fetch_all(&db.pool).await?
+        sqlx::query(sqlx::AssertSqlSafe(format!("{} AND s.\"metadataSource\" IN ('COMICVINE', 'METRON')", base))).fetch_all(&db.pool).await?
     };
 
     // Embed guard (issue #194 (c3)): an issue id shared by rows with DIFFERENT numbers in the same
@@ -141,7 +141,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
             r#"SELECT "seriesId", "metadataId", number, CAST("isAnnual" AS INTEGER) AS is_annual FROM "Issue" WHERE "seriesId" IN ({}) AND "metadataId" IS NOT NULL AND "metadataId" <> '' AND "metadataId" NOT LIKE 'unmatched%'"#,
             Db::in_placeholders(1, involved_series.len())
         );
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for sid in &involved_series { q = q.bind(sid); }
         let id_rows = q.fetch_all(&db.pool).await.unwrap_or_default();
         let mut first_num: std::collections::HashMap<(String, String), (String, bool)> = std::collections::HashMap::new();
@@ -815,7 +815,7 @@ pub async fn run_series_json_export(db: &Db, series_ids: Option<Vec<String>>) ->
                 r#"SELECT id FROM "Series" WHERE "metadataSource" IN ('COMICVINE','METRON') AND id IN ({})"#,
                 Db::in_placeholders(1, ids.len())
             );
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in ids {
                 q = q.bind(id);
             }

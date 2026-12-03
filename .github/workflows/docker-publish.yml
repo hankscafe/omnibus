@@ -215,6 +215,22 @@ jobs:
     defaults:
       run:
         working-directory: omnibus-engine
+    # A throwaway Postgres (the image docker-compose.postgres.yml runs) so the gate also proves the
+    # engine on the Postgres profile: a Postgres-only break stops the engine image like any failed test.
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: spike
+          POSTGRES_PASSWORD: spike
+          POSTGRES_DB: spike
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U spike -d spike"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -234,6 +250,36 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
+
+      # Postgres end-to-end (same steps as test-and-notify.yml's rust-engine job): the schema goes in
+      # the way the container puts it there, then the engine's dual-DB spike test runs against it.
+      - name: Setup Node.js (Prisma CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Dependencies (Prisma CLI)
+        working-directory: .
+        run: npm ci --legacy-peer-deps
+      - name: Push the Prisma schema to Postgres
+        working-directory: .
+        env:
+          DATABASE_URL: postgresql://spike:spike@localhost:5432/spike?schema=public
+          PRISMA_SCHEMA: prisma/schema.prisma
+        run: |
+          node scripts/prepare-datasource.mjs
+          npx prisma db push --skip-generate
+      - name: Postgres spike test (engine end-to-end on Postgres)
+        shell: bash
+        env:
+          OMNIBUS_SPIKE_PG: postgresql://spike:spike@localhost:5432/spike?schema=public
+        run: |
+          OMNIBUS_SPIKE_PG_LIB="$RUNNER_TEMP/spike-pg-lib" cargo test postgres_spike_end_to_end_scan -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pg-spike.log"
+          # The test passes silently when its env is unset, so prove it really ran.
+          if grep -q 'skipping Postgres spike test' "$RUNNER_TEMP/pg-spike.log"; then
+            echo "::error::The Postgres spike test was skipped (OMNIBUS_SPIKE_PG / OMNIBUS_SPIKE_PG_LIB not seen)"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/pg-spike.log"
 
       # Surface a gate failure to Discord: when this job fails, build-and-push-engine is SKIPPED (so its
       # own failure ping never fires) and the engine image is NOT rebuilt — without this, only the web

@@ -143,4 +143,16 @@ mod tests {
         assert_eq!(Db::in_placeholders(1, 3), "$1, $2, $3");
         assert_eq!(Db::in_placeholders(4, 1), "$4");
     }
+
+    /// RUSTSEC-2026-0459 / CVE-2026-119375: SQLite before 3.54.0 can return uninitialized page-cache
+    /// memory when a database is opened next to a crafted `-wal` with a different page size. The
+    /// engine opens omnibus.db through sqlx's bundled SQLite, so the bundled copy must be the patched
+    /// one (libsqlite3-sys 0.39+, which sqlx 0.9 allows).
+    #[tokio::test]
+    async fn bundled_sqlite_is_patched_for_cve_2026_119375() {
+        let db = Db::connect("sqlite::memory:", 1).await.unwrap();
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()").fetch_one(&db.pool).await.unwrap();
+        let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(parts.as_slice() >= &[3, 54, 0][..], "bundled SQLite {version} predates 3.54.0");
+    }
 }

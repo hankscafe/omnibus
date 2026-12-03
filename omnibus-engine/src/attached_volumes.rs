@@ -439,7 +439,7 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
             // `number` is ABSENT from this UPDATE on purpose: inside an attached lane the number is
             // the user's curation, and the id is the anchor. A claim additionally stamps the link.
             // coversIssues is fill-blank: COALESCE over the existing value (blank = empty).
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"UPDATE "Issue" SET "attachedVolumeId"=$1, "metadataId"=$2, "metadataSource"=$3, "isAnnual"={annual},
                    name=$4, description=$5, "releaseDate"=$6, "coverUrl"=$7, "matchState"=$8,
                    writers=$9, artists=$10, "coverArtists"=$11, colorists=$12, letterers=$13,
@@ -447,7 +447,7 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
                    "coversIssues"=COALESCE(NULLIF("coversIssues", ''), $20)
                    WHERE id=$21"#,
                 annual = annual_lit
-            ))
+            )))
             .bind(attachment_id)
             .bind(&issue.source_id)
             .bind(&source)
@@ -476,7 +476,7 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
             // existing missing-issue Request button needs (and P0's composite already asks the
             // downloader for "<Series> Annual #N", flipping its annual guard the right way).
             let new_id = uuid::Uuid::new_v4().to_string();
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "Issue"
                    (id, "seriesId", "attachedVolumeId", "metadataId", "metadataSource", number, "isAnnual", status,
                     name, description, "releaseDate", "coverUrl", "matchState",
@@ -485,7 +485,7 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
                    VALUES ($1,$2,$3,$4,$5,$6,{annual},'WANTED',$7,$8,$9,$10,'MATCHED',$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,{now},{now})"#,
                 annual = annual_lit,
                 now = db.now_expr()
-            ))
+            )))
             .bind(&new_id)
             .bind(&series_id)
             .bind(attachment_id)
@@ -546,12 +546,12 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
         .await
         .unwrap_or(0);
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "AttachedVolume" SET name=COALESCE($1, name), "startYear"=COALESCE($2, "startYear"),
            "issueCount"=$3, "lastSyncedAt"={now_utc}, "updatedAt"={now} WHERE id=$4"#,
         now_utc = db.now_utc_ts_expr(),
         now = db.now_expr()
-    ))
+    )))
     .bind(&volume.name)
     .bind(volume.start_year)
     .bind(lane_count)
@@ -689,12 +689,12 @@ async fn sync_local_attachment(db: &Db, attachment_id: &str, series_id: &str, ki
         let covers_fill = crate::coverage::coverage_fill_for(kind, existing_covers.as_deref(), sj_covers(&m.number), None, None, false);
         let local_id = format!("local_{}_{}", attachment_id, m.number);
         let vol_name = format!("Vol. {}", m.number);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"UPDATE "Issue" SET "attachedVolumeId"=$1, "isAnnual"={annual}, "matchState"='MATCHED', "metadataId"=$2, "metadataSource"='LOCAL',
                number=$3, name=CASE WHEN name IS NULL OR name = '' OR name LIKE 'Issue %' THEN $4 ELSE name END,
                "coversIssues"=COALESCE(NULLIF("coversIssues", ''), $5) WHERE id=$6"#,
             annual = annual_lit
-        ))
+        )))
         .bind(attachment_id)
         .bind(&local_id)
         .bind(&m.number)
@@ -722,11 +722,11 @@ async fn sync_local_attachment(db: &Db, attachment_id: &str, series_id: &str, ki
     }
     summary.total = bound.len() as i64;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "AttachedVolume" SET "issueCount"=$1, "lastSyncedAt"={now_utc}, "updatedAt"={now} WHERE id=$2"#,
         now_utc = db.now_utc_ts_expr(),
         now = db.now_expr()
-    ))
+    )))
     .bind(summary.total)
     .bind(attachment_id)
     .execute(&db.pool)
@@ -1088,11 +1088,11 @@ mod tests {
     }
 
     async fn insert_issue(db: &Db, id: &str, number: &str, annual: bool, file: Option<&str>, attached: Option<&str>, meta_id: Option<&str>) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", "filePath", "attachedVolumeId", "metadataId", "metadataSource", status)
                VALUES ($1, 's1', $2, {annual}, $3, $4, $5, 'COMICVINE', 'DOWNLOADED')"#,
             annual = if annual { "true" } else { "false" }
-        ))
+        )))
         .bind(id).bind(number).bind(file).bind(attached).bind(meta_id)
         .execute(&db.pool).await.expect("insert issue");
     }
@@ -1247,10 +1247,10 @@ mod tests {
             sqlx::query(r#"INSERT INTO "Series" (id, "metadataId", "metadataSource", name, year, "folderPath") VALUES ($1, $2, 'COMICVINE', 'Absolute Batman', $3, $4)"#)
                 .bind(id).bind(meta).bind(year).bind(folder).execute(&db.pool).await.unwrap();
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name, retained) VALUES ('att', 'parent', 'COMICVINE', '167340', 'COLLECTED', 'Absolute Batman', {})"#,
             if retained { "true" } else { "false" }
-        ))
+        )))
         .execute(&db.pool).await.unwrap();
     }
 

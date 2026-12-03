@@ -39,7 +39,7 @@ fn mark_naive_timestamps_utc(v: &mut serde_json::Value, re: &regex::Regex) {
 async fn export_table_json_sqlite(pool: &sqlx::AnyPool, table_name: &str) -> Result<String> {
     // Table names come from the static backup_tables() list (never user input); pragma_table_info
     // takes the name as a literal.
-    let cols = sqlx::query(&format!("SELECT name, type FROM pragma_table_info('{}')", table_name))
+    let cols = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT name, type FROM pragma_table_info('{}')", table_name)))
         .fetch_all(pool)
         .await?;
     if cols.is_empty() {
@@ -65,7 +65,7 @@ async fn export_table_json_sqlite(pool: &sqlx::AnyPool, table_name: &str) -> Res
         pairs.join(", "),
         table_name
     );
-    Ok(sqlx::query_scalar(&query).fetch_one(pool).await?)
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str())).fetch_one(pool).await?)
 }
 
 fn backup_tables() -> Vec<(&'static str, &'static str)> {
@@ -146,7 +146,7 @@ pub async fn process_backup(db: Db) -> Result<(i32, String)> {
             crate::db::Dialect::Postgres => {
                 // Postgres (C-engine) serializes the entire table natively.
                 let query = format!(r#"SELECT COALESCE(json_agg(row_to_json(t)), '[]')::text FROM "{}" t"#, table_name);
-                sqlx::query_scalar(&query).fetch_one(&db.pool).await?
+                sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str())).fetch_one(&db.pool).await?
             }
             crate::db::Dialect::Sqlite => export_table_json_sqlite(&db.pool, table_name).await?,
         };

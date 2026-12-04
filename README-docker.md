@@ -18,7 +18,7 @@
 
 **Omnibus** is a self-hosted web application built specifically for the comic book and manga community. It seamlessly bridges the gap between discovering, requesting, downloading, managing, and reading your digital collection.
 
-Built with Next.js 15, Tailwind v4, Prisma, and a serverless SQLite engine, Omnibus is lightweight, performant, and responsive across all devices.
+Built with Next.js 15, Tailwind v4, Prisma, and SQLite (the default; PostgreSQL also works), Omnibus is lightweight, performant, and responsive across all devices.
 
 **For full documentation, screenshots, and deep-dive feature breakdowns, please visit the [Official Omnibus GitHub Repository](https://github.com/hankscafe/omnibus).**
 

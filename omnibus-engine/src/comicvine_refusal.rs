@@ -1,10 +1,12 @@
-//! A ComicVine 401/403, named. ComicVine sits behind Cloudflare, so a 403 can mean four different
+//! A ComicVine 401/403, named. ComicVine sits behind Cloudflare, so a 403 can mean five different
 //! things, and only the reply's body and headers tell them apart:
 //!   - Cloudflare challenging the server's IP (`cf-mitigated: challenge`, a "Just a moment..." page).
 //!     A browser passes it; an app can't. Usual cause: traffic leaving through a VPN, a proxy or a
 //!     hosting provider's network.
 //!   - A Cloudflare block ("error code: 1010" and the like): by IP address or by how a request looks.
 //!   - ComicVine's own bot filter ("Anonymous Bot or Scraper Blocked"): no User-Agent, or a scraper's.
+//!   - ComicVine's "API Key Blocked ... due to malicious use" page. Despite the wording, ComicVine
+//!     sends it for a blocked IP address whatever the key (seen 2026-12-04 from a VPN with a made-up key).
 //!   - A 403 that says nothing.
 //!
 //! A 401 is ComicVine saying the API key is invalid. The call sites used to parse these pages as JSON
@@ -39,6 +41,9 @@ pub(crate) fn describe_cv_refusal(status: u16, cf_mitigated: Option<&str>, body:
     }
     if lower.contains("anonymous bot or scraper blocked") {
         return Some(r#"ComicVine's bot filter blocked the request (HTTP 403). It blocks requests with no User-Agent or a scraper's. Omnibus sends "Omnibus/1.0", so a proxy or a custom User-Agent header may be replacing it."#.to_string());
+    }
+    if lower.contains("api key blocked") || lower.contains("blocked due to malicious use") {
+        return Some(r#"ComicVine blocked the request for "malicious use" (HTTP 403, "API Key Blocked"). Despite its wording, ComicVine sends this for a blocked IP address whatever the key, so the usual cause is a VPN or proxy address that someone else overused. Run Omnibus outside the VPN or switch VPN servers; if it still happens, the key itself may be blocked."#.to_string());
     }
     Some("ComicVine refused the request (HTTP 403) without saying why. If ComicVine works in your browser, its Cloudflare protection may be blocking this server's IP address.".to_string())
 }
@@ -100,6 +105,9 @@ mod tests {
     const CHALLENGE_PAGE: &str = r#"<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title>"#;
     const BOT_FILTER_PAGE: &str = "<html> <body> \t<h1>Wordpress RSS Reader, Anonymous Bot or Scraper Blocked</h1> \t<p> \t\tSorry we do not allow";
     const INVALID_KEY: &str = r#"{"error":"Invalid API Key","limit":0,"offset":0,"number_of_page_results":0,"number_of_total_results":0,"status_code":100,"results":[]}"#;
+    // What a user's server behind a VPN got on 2026-12-04, with a made-up key; the same request from
+    // elsewhere got INVALID_KEY. So ComicVine sends it for a blocked IP address, whatever the key.
+    const KEY_BLOCKED_PAGE: &str = "<html> <body> <h1>API Key Blocked</h1> <p> Your API key was blocked due to malicious use. </p>";
 
     fn says(status: u16, cf: Option<&str>, body: &str) -> String {
         describe_cv_refusal(status, cf, body).unwrap_or_default()
@@ -114,6 +122,10 @@ mod tests {
         assert!(says(403, None, "error code: 1010").contains("Cloudflare protection blocked this server (HTTP 403, Cloudflare error 1010)"));
         assert!(says(403, None, r#"<span class="cf-error-code">1020</span>"#).contains("Cloudflare error 1020"));
         assert!(says(403, None, BOT_FILTER_PAGE).contains(r#"bot filter blocked the request (HTTP 403). It blocks requests with no User-Agent or a scraper's. Omnibus sends "Omnibus/1.0""#));
+        assert!(says(403, None, KEY_BLOCKED_PAGE).contains(r#"blocked the request for "malicious use" (HTTP 403, "API Key Blocked")"#), "ComicVine's API Key Blocked page");
+        assert!(says(403, None, KEY_BLOCKED_PAGE).contains("a blocked IP address whatever the key"));
+        assert!(says(403, None, "Your API key was blocked due to malicious use.").contains(r#""API Key Blocked""#), "its sentence alone");
+        assert!(says(403, None, "<h1>API Key Blocked</h1>").contains(r#""API Key Blocked""#), "its title alone");
         assert!(says(403, None, "Forbidden").contains("refused the request (HTTP 403) without saying why"));
     }
 

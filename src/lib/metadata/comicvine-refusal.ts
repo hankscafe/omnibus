@@ -1,12 +1,14 @@
 // src/lib/metadata/comicvine-refusal.ts
 //
 // A ComicVine 401/403, named. ComicVine sits behind Cloudflare, so "Request failed with status code
-// 403" can mean four different things, and only the reply's body and headers tell them apart:
+// 403" can mean five different things, and only the reply's body and headers tell them apart:
 //   - Cloudflare challenging the server's IP (`cf-mitigated: challenge`, a "Just a moment..." page).
 //     A browser passes it; an app can't. Usual cause: traffic leaving through a VPN, a proxy or a
 //     hosting provider's network.
 //   - A Cloudflare block ("error code: 1010" and the like): by IP address or by how a request looks.
 //   - ComicVine's own bot filter ("Anonymous Bot or Scraper Blocked"): no User-Agent, or a scraper's.
+//   - ComicVine's "API Key Blocked ... due to malicious use" page. Despite the wording, ComicVine sends
+//     it for a blocked IP address whatever the key (seen 2026-12-04 from a VPN with a made-up key).
 //   - A 403 that says nothing.
 // A 401 is ComicVine saying the API key is invalid. Anything else is left to the caller.
 // Engine parity: omnibus-engine/src/comicvine_refusal.rs classifies the same way, with the same words.
@@ -16,11 +18,13 @@ export type ComicVineRefusal =
     | { kind: 'cloudflare-challenge' }
     | { kind: 'cloudflare-block'; code: string }
     | { kind: 'bot-filter' }
+    | { kind: 'api-key-blocked' }
     | { kind: 'unexplained-403' };
 
 const CHALLENGE_PAGE = /Just a moment|challenge-platform|cf_chl_/i;
 const CLOUDFLARE_ERROR_CODE = /error code[^0-9]{0,4}(\d{4})(?!\d)|cf-error-code[^0-9]{0,40}(\d{4})(?!\d)/i;
 const BOT_FILTER_PAGE = /Anonymous Bot or Scraper Blocked/i;
+const KEY_BLOCKED_PAGE = /API Key Blocked|blocked due to malicious use/i;
 
 /** Which refusal a ComicVine reply is, from its status, its `cf-mitigated` header and its body. */
 export function classifyComicVineRefusal(status: number, cfMitigated: string | null | undefined, body: string): ComicVineRefusal | null {
@@ -30,6 +34,7 @@ export function classifyComicVineRefusal(status: number, cfMitigated: string | n
     const blocked = CLOUDFLARE_ERROR_CODE.exec(body);
     if (blocked) return { kind: 'cloudflare-block', code: blocked[1] ?? blocked[2] };
     if (BOT_FILTER_PAGE.test(body)) return { kind: 'bot-filter' };
+    if (KEY_BLOCKED_PAGE.test(body)) return { kind: 'api-key-blocked' };
     return { kind: 'unexplained-403' };
 }
 
@@ -44,6 +49,8 @@ export function describeComicVineRefusal(refusal: ComicVineRefusal): string {
             return `ComicVine's Cloudflare protection blocked this server (HTTP 403, Cloudflare error ${refusal.code}). Cloudflare blocks by IP address or by how a request looks; a VPN, a proxy or a hosting provider's IP address is the usual cause.`;
         case 'bot-filter':
             return `ComicVine's bot filter blocked the request (HTTP 403). It blocks requests with no User-Agent or a scraper's. Omnibus sends "Omnibus/1.0", so a proxy or a custom User-Agent header may be replacing it.`;
+        case 'api-key-blocked':
+            return `ComicVine blocked the request for "malicious use" (HTTP 403, "API Key Blocked"). Despite its wording, ComicVine sends this for a blocked IP address whatever the key, so the usual cause is a VPN or proxy address that someone else overused. Run Omnibus outside the VPN or switch VPN servers; if it still happens, the key itself may be blocked.`;
         case 'unexplained-403':
             return "ComicVine refused the request (HTTP 403) without saying why. If ComicVine works in your browser, its Cloudflare protection may be blocking this server's IP address.";
     }

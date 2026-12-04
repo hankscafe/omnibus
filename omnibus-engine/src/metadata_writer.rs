@@ -186,6 +186,8 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
     // 2. Inject concurrently, BOUNDED so a full-library embed can't fan out hundreds of concurrent
     //    full-archive ZIP rewrites and thrash the disk / exhaust the blocking pool.
     let cfg = crate::engine_config::EngineConfig::load(&db.pool).await;
+    // #276: a .cbz that is really a RAR or 7z is converted first when Auto-Convert is on.
+    let convert = crate::converter::auto_convert_settings(&db.pool).await;
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(cfg.convert_workers));
     let mut join_set = JoinSet::new();
     for task in tasks {
@@ -193,7 +195,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             tokio::task::spawn_blocking(move || {
-                let ok = inject_xml_into_zip(&task.file_path, &task.xml_content);
+                let ok = embed_into_archive(&task.file_path, &task.xml_content, convert);
                 (ok, task.series_id)
             })
             .await
@@ -986,6 +988,26 @@ fn is_well_formed_xml(xml: &str) -> bool {
     }
 }
 
+/// Writes the ComicInfo.xml into a .cbz. #276: a .cbz that is really a RAR or 7z can't take it as
+/// it is (opening it as a zip failed with "invalid Zip archive"). With Auto-Convert on (`convert` =
+/// its WebP settings) it becomes a real .cbz under the same name first; with Auto-Convert off it's
+/// left as it is, and the log says what it really is.
+fn embed_into_archive(file_path: &str, generated_xml: &str, convert: Option<(bool, f32)>) -> bool {
+    let path = Path::new(file_path);
+    if let Some(kind) = crate::converter::disguised_archive_kind(path) {
+        let Some((convert_to_webp, webp_quality)) = convert else {
+            log::warn!("[Writer] {} is a {} archive with a .cbz name, so ComicInfo.xml can't be written into it; it was left as it is. Turn on Auto-Convert CBR/RAR to CBZ, or run the CBR Auto-Converter job, to make it a real .cbz.", file_path, kind);
+            return false;
+        };
+        log::info!("[Writer] {} is a {} archive with a .cbz name - converting it to a real .cbz before writing its ComicInfo.xml", file_path, kind);
+        if let Err(e) = crate::converter::process_archive(path, convert_to_webp, webp_quality) {
+            log::error!("[Writer] Couldn't convert {} (a {} archive with a .cbz name), so its ComicInfo.xml wasn't written: {}", file_path, kind, e);
+            return false;
+        }
+    }
+    inject_xml_into_zip(file_path, generated_xml)
+}
+
 /// Rewrites the ZIP to include the new ComicInfo.xml, preserving the source compression of every entry.
 fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
     let path = Path::new(file_path);
@@ -1159,6 +1181,113 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // #276: a .cbz that is really a 7z (or RAR). The embed opened it as a zip and failed with
+    // "invalid Zip archive". With Auto-Convert on, it becomes a real .cbz under the same name first,
+    // then gets its ComicInfo.xml; with Auto-Convert off, it's left exactly as it is.
+    fn names_in_276(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    fn disguised_276(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_276_{}_{}", tag, uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cbz = crate::converter::test_support::make_7z(&dir, "X-Factor Forever #004 (2010).cbz", &[("01.jpg", b"one"), ("02.jpg", b"two")]);
+        (dir, cbz)
+    }
+
+    const XML_276: &str = "<ComicInfo><Series>X-Factor Forever</Series><Number>4</Number></ComicInfo>";
+
+    #[test]
+    fn an_embed_converts_a_cbz_that_is_really_a_7z_first_when_auto_convert_is_on() {
+        let (dir, cbz) = disguised_276("on");
+
+        assert!(embed_into_archive(cbz.to_str().unwrap(), XML_276, Some((false, 80.0))));
+
+        assert!(crate::converter::is_zip_archive(&cbz), "a real .cbz now");
+        assert_eq!(read_comicinfo_from_zip(&cbz).unwrap().as_deref(), Some(XML_276));
+        assert_eq!(crate::converter::list_image_entries(&cbz).unwrap().len(), 2);
+        assert_eq!(names_in_276(&dir), vec!["X-Factor Forever #004 (2010).cbz"], "one file, no temp file left");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_embed_leaves_a_cbz_that_is_really_a_7z_alone_when_auto_convert_is_off() {
+        let (dir, cbz) = disguised_276("off");
+        let before = std::fs::read(&cbz).unwrap();
+
+        assert!(!embed_into_archive(cbz.to_str().unwrap(), XML_276, None));
+
+        assert_eq!(std::fs::read(&cbz).unwrap(), before, "left as it is");
+        assert_eq!(names_in_276(&dir), vec!["X-Factor Forever #004 (2010).cbz"], "no temp file left");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The embed job reads Auto-Convert (cbr_conversion_enabled, on unless "false") and hands it down.
+    #[tokio::test]
+    async fn the_embed_job_follows_the_auto_convert_setting_for_a_cbz_that_is_really_a_7z() {
+        for setting in [Some("false"), None] {
+            let (dir, cbz) = disguised_276("job");
+            let before = std::fs::read(&cbz).unwrap();
+            let db_file = dir.join("ci.db");
+            File::create(&db_file).unwrap();
+            let db_url = format!("file:{}", db_file.to_string_lossy().replace('\\', "/"));
+            let db = crate::db::Db::connect(&db_url, 2).await.expect("connect file-backed sqlite");
+            for ddl in [
+                r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
+                r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
+                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                    "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
+                    writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
+                    characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
+                    inker TEXT, editor TEXT, translator TEXT, imprint TEXT, tags TEXT, format TEXT,
+                    "languageISO" TEXT, "ageRating" TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                    gtin TEXT, notes TEXT, "scanInformation" TEXT, review TEXT, "mainCharacterOrTeam" TEXT,
+                    "alternateSeries" TEXT, "alternateNumber" TEXT, "alternateCount" INTEGER, "storyArcNumber" TEXT)"#,
+                r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "filePath" TEXT, number TEXT,
+                    "isAnnual" INTEGER DEFAULT 0, "hasCustomMetadata" INTEGER DEFAULT 0,
+                    name TEXT, description TEXT, "releaseDate" TEXT, universe TEXT, genres TEXT, "storyArcs" TEXT,
+                    writers TEXT, artists TEXT, characters TEXT, "coverArtists" TEXT, colorists TEXT,
+                    letterers TEXT, teams TEXT, locations TEXT, inker TEXT, editor TEXT, translator TEXT,
+                    tags TEXT, "mainCharacterOrTeam" TEXT, "alternateSeries" TEXT, "alternateNumber" TEXT,
+                    "alternateCount" INTEGER, "storyArcNumber" TEXT, gtin TEXT, notes TEXT,
+                    "scanInformation" TEXT, review TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                    "metadataId" TEXT, "metadataSource" TEXT, "attachedVolumeId" TEXT)"#,
+                r#"CREATE TABLE "AttachedVolume" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataSource" TEXT,
+                    "volumeId" TEXT, kind TEXT, name TEXT, "startYear" INTEGER, "issueCount" INTEGER DEFAULT 0,
+                    "lastSyncedAt" TEXT, "createdAt" TEXT, "updatedAt" TEXT)"#,
+            ] {
+                sqlx::query(ddl).execute(&db.pool).await.expect("create schema");
+            }
+            sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('export_series_json', 'false')"#)
+                .execute(&db.pool).await.unwrap();
+            if let Some(value) = setting {
+                sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('cbr_conversion_enabled', $1)"#)
+                    .bind(value).execute(&db.pool).await.unwrap();
+            }
+            sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "metadataId", "metadataSource") VALUES ('xf', 'X-Factor Forever', 'Marvel', 2010, '33062', 'COMICVINE')"#)
+                .execute(&db.pool).await.unwrap();
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", "filePath", number, "metadataId", "metadataSource") VALUES ('xf4', 'xf', $1, '4', '225118', 'COMICVINE')"#)
+                .bind(cbz.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+
+            let (ok, fail, _) = process_embed_job(db.clone(), EmbedRequest { series_id: Some("xf".to_string()), issue_ids: None }).await.expect("embed job");
+
+            if setting == Some("false") {
+                assert_eq!((ok, fail), (0, 1), "Auto-Convert off");
+                assert_eq!(std::fs::read(&cbz).unwrap(), before, "Auto-Convert off: left as it is");
+            } else {
+                assert_eq!((ok, fail), (1, 0), "Auto-Convert on (the default)");
+                let xml = read_comicinfo_from_zip(&cbz).unwrap().expect("ComicInfo.xml embedded");
+                assert!(xml.contains("<Series>X-Factor Forever</Series>"), "{xml}");
+            }
+            db.pool.close().await;
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     // Unique temp files: every embed of "X.cbz" used to build its new archive at the one shared

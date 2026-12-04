@@ -29,6 +29,7 @@ import { parseComicVineCredits } from '@/lib/utils';
 import { folderOwner, suggestFreeFolderName, attachAsCollected } from '@/lib/match-collision';
 import { issueFileName, issuePaddingFromSetting, issueTitleForName, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
 import { ANNUAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
+import { correctedComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
 import type { MatchSeriesFailure, MatchSeriesOk } from '@/types/api/smart-match';
 
 // One place on disk however it's spelled (slash form, a trailing separator, case), the way this
@@ -552,20 +553,6 @@ export async function POST(request: Request) {
                 let finalExt = rawExt.toLowerCase();
                 let issueNumStr = "";
                 let targetIssueMetaId = null;
-                
-                // --- NEW: Magic Number Check! Fix fake CBRs directly in the Matcher ---
-                if (finalExt === '.cbr') {
-                    try {
-                        const buffer = Buffer.alloc(4);
-                        const fd = await fs.promises.open(path.join(activeFolderPath, file), 'r');
-                        await fd.read(buffer, 0, 4, 0);
-                        await fd.close();
-                        if (buffer.toString('hex') === '504b0304') {
-                            finalExt = '.cbz';
-                            Logger.log(`[Match Series Debug] Fake CBR detected for ${file}. Correcting to .cbz`, 'debug');
-                        }
-                    } catch (e) {}
-                }
 
                 // 1. Identify if this is the EXACT file we clicked in the UI
                 const isTargetFile = path.basename(file) === path.basename(oldFolderPath);
@@ -580,7 +567,25 @@ export async function POST(request: Request) {
                 if (looseFileConflict) {
                     continue;
                 }
-                
+
+                // The file's first bytes, not its name, say what it is: a ZIP named .cbr is filed as
+                // .cbz, and (#276) a RAR or 7z named .cbz as .cbr / .cb7, so Auto-Convert below makes
+                // it a real .cbz (it used to keep the .cbz name and fail every ComicInfo.xml write).
+                try {
+                    const head = Buffer.alloc(SIGNATURE_BYTES);
+                    const fd = await fs.promises.open(path.join(activeFolderPath, file), 'r');
+                    try {
+                        await fd.read(head, 0, SIGNATURE_BYTES, 0);
+                    } finally {
+                        await fd.close();
+                    }
+                    const trueExt = correctedComicExt(head, finalExt);
+                    if (trueExt) {
+                        Logger.log(`[Match Series] ${file} is really a ${trueExt} archive - filing it as ${trueExt}.`, 'info');
+                        finalExt = trueExt;
+                    }
+                } catch { /* unreadable here: keep the name it has */ }
+
                 Logger.log(`[Match Series Debug] Evaluating exact target file for rename: "${file}"`, 'debug');
                 
                 // Proceed with exact overrides

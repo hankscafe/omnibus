@@ -66,7 +66,11 @@ vi.mock('fs-extra', () => ({
         copy: vi.fn().mockResolvedValue(true),
         writeFile: vi.fn().mockResolvedValue(true),
         writeFileSync: vi.fn(),
-        remove: vi.fn().mockResolvedValue(true)
+        remove: vi.fn().mockResolvedValue(true),
+        // The file-signature reads: no bytes to read unless a test gives them (#276).
+        openSync: vi.fn(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }),
+        readSync: vi.fn().mockReturnValue(0),
+        closeSync: vi.fn(),
     }
 }));
 
@@ -92,7 +96,11 @@ vi.mock('@/lib/import-handoff', async (importOriginal) => ({
 
 // Identity by default, so the batch tests keep the name the importer planned; one test renames a file
 // through it to prove the row follows.
-vi.mock('@/lib/utils/archive-signature', () => ({ fixMagicNumberSync: mocks.fixMagicNumber }));
+// The signature reading itself (signatureComicExt) is the real one.
+vi.mock('@/lib/utils/archive-signature', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/lib/utils/archive-signature')>()),
+    fixMagicNumberSync: mocks.fixMagicNumber,
+}));
 
 vi.mock('@/lib/utils/path-resolver', () => ({ resolveRemotePath: vi.fn((path) => path) }));
 vi.mock('@/lib/download-clients', () => ({ DownloadService: { getAllActiveDownloads: mocks.getAllActiveDownloads } }));
@@ -1306,6 +1314,60 @@ describe('File System: Importer Engine', () => {
             expect(mocks.createIssue).toHaveBeenCalled();
             expect(mocks.zipGetEntries).not.toHaveBeenCalled();
             expect(mocks.requeue).not.toHaveBeenCalled();
+        });
+
+        // #276: a download that is really a 7z named .cbz is one comic. Read as a zip pack, its index
+        // couldn't be read, so it was refused as cut short and its release blocked.
+        it('imports a 7z named .cbz as one comic instead of refusing it as an unreadable zip', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'X-Factor Forever 004.cbz', volumeId: 'cv_123', createdAt: new Date()
+            });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'X-Factor Forever', publisher: 'Marvel', year: 2010, libraryId: 'lib_1', isManga: false
+            });
+            const sevenZ = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]);
+            vi.mocked(fs.openSync).mockReturnValueOnce(3 as any);
+            vi.mocked(fs.readSync).mockImplementationOnce(((_fd: number, buf: Buffer) => sevenZ.copy(buf)) as any);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(mocks.readZipEntryNames).not.toHaveBeenCalled();
+            expect(mocks.requeue).not.toHaveBeenCalled();
+            expect(mocks.createIssue).toHaveBeenCalled();
+        });
+
+        // The same file delivered the way SAB/qBit deliver one: alone in a job folder. The archive
+        // found in the folder gets the same signature check as a bare download.
+        it('imports a 7z named .cbz that arrives alone in a download-client job folder', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'X-Factor Forever 004 Job', volumeId: 'cv_123', createdAt: new Date()
+            });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'X-Factor Forever', publisher: 'Marvel', year: 2010, libraryId: 'lib_1', isManga: false
+            });
+            vi.mocked(fs.statSync).mockImplementation((p: any) => ({
+                isDirectory: () => typeof p === 'string' && !/\.cb[zr7t]$|\.zip$|\.rar$/i.test(p),
+                size: 1000000
+            }) as any);
+            vi.mocked(fs.promises.readdir).mockResolvedValue([
+                { name: 'X-Factor Forever 004.cbz', isDirectory: () => false }
+            ] as any);
+            const sevenZ = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]);
+            vi.mocked(fs.openSync).mockReturnValueOnce(3 as any);
+            vi.mocked(fs.readSync).mockImplementationOnce(((_fd: number, buf: Buffer) => sevenZ.copy(buf)) as any);
+
+            try {
+                expect(await Importer.importRequest('req_1')).toBe(true);
+
+                expect(vi.mocked(fs.openSync)).toHaveBeenCalledWith(expect.stringContaining('X-Factor Forever 004.cbz'), 'r');
+                expect(mocks.readZipEntryNames).not.toHaveBeenCalled();
+                expect(mocks.requeue).not.toHaveBeenCalled();
+                expect(mocks.createIssue).toHaveBeenCalled();
+            } finally {
+                // vi.clearAllMocks does not reset implementations.
+                vi.mocked(fs.statSync).mockReturnValue({ isDirectory: () => false, size: 1000000 } as any);
+                vi.mocked(fs.promises.readdir).mockResolvedValue([] as any);
+            }
         });
 
         it('when the engine lists the archive, its answer is trusted and the index isn\'t read again', async () => {

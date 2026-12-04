@@ -287,7 +287,9 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 let mut working_path = path.clone();
                 let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
 
-                if ext == "cbr" || ext == "rar" || ext == "cb7" {
+                // #276: a .cbz that is really a RAR or 7z converts like a .cb7, under its own name,
+                // so its ComicInfo.xml can be read and the library gets a real .cbz.
+                if ext == "cbr" || ext == "rar" || ext == "cb7" || crate::converter::disguised_archive_kind(&path).is_some() {
                     if let Ok(new_path) = crate::converter::convert_cbr_to_cbz(&path) {
                         working_path = new_path;
                     } else {
@@ -2092,6 +2094,26 @@ mod handoff_tests {
         assert_eq!(names_in(&series_dir).iter().filter(|n| n.contains("002")).count(), 1, "{:?}", names_in(&series_dir));
         let new3 = rows_for(&db, "3").await;
         assert!(new3.len() == 1 && new3[0].1.as_deref().is_some_and(|f| Path::new(f).is_file()), "{new3:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #276: a .cbz that is really a 7z is converted like a .cb7 before its ComicInfo.xml is read, so
+    // it files into its series as a real .cbz instead of being taken for a zip without one.
+    #[tokio::test]
+    async fn a_dropped_cbz_that_is_really_a_7z_files_as_a_real_cbz() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("sevenz").await;
+        crate::converter::test_support::make_7z(&watched, "Worlds Finest 004.cbz", &[
+            ("01.jpg", &[0xFF, 0xD8, 0xFF, 0xE0]),
+            ("ComicInfo.xml", br#"<?xml version="1.0"?><ComicInfo><Series>Worlds Finest</Series><Number>4</Number><Year>2022</Year><Publisher>DC Comics</Publisher><ComicVineVolumeId>141907</ComicVineVolumeId></ComicInfo>"#),
+        ]);
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+
+        let rows = rows_for(&db, "4").await;
+        let filed = rows.first().and_then(|r| r.1.clone()).unwrap_or_default();
+        assert!(crate::converter::is_zip_archive(Path::new(&filed)), "filed as a real .cbz: {rows:?}");
+        assert!(names_in(&unmatched).is_empty(), "{:?}", names_in(&unmatched));
         let _ = std::fs::remove_dir_all(&base);
     }
 

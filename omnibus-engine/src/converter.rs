@@ -121,23 +121,43 @@ struct NativeExtraction {
 /// judged by the extracted-vs-listed page count.
 fn extract_archive_native(source: &Path, temp_dir: &Path) -> Result<NativeExtraction> {
     let file_name = source.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let sig = read_file_signature(source);
 
-    if is_zip_signature(&read_file_signature(source)) {
+    if is_zip_signature(&sig) {
         log::info!("[Converter] {} is a ZIP in disguise — extracting natively", file_name);
         extract_zip(source, temp_dir)?;
         return Ok(NativeExtraction { expected_pages: None, unrar_exit_detail: None });
     }
 
+    // #276: a 7z is extracted by the 7z crate the reader already uses (it rejects entry names that
+    // would land outside temp_dir), so a .cb7 - or a 7z named .cbz - no longer needs the unar CLI.
+    // The listed page count is checked like unrar's. If the crate can't decode it, unar still gets
+    // a try below.
+    let is_7z = is_7z_signature(&sig);
+    if is_7z {
+        match sevenz_rust2::decompress_file(source, temp_dir) {
+            Ok(()) => {
+                let expected_pages = sevenz_image_entries(source).ok().map(|pages| pages.len());
+                return Ok(NativeExtraction { expected_pages, unrar_exit_detail: None });
+            }
+            Err(e) => {
+                log::warn!("[Converter] {} couldn't be extracted as a 7z ({}); trying unar", file_name, e);
+                let _ = fs::remove_dir_all(temp_dir);
+                fs::create_dir_all(temp_dir).context("Failed to recreate temp directory")?;
+            }
+        }
+    }
+
     // unrar listing — stdout is salvaged even when the exit code is non-zero. An empty listing
     // means "not a RAR" (unrar succeeds silently on non-RAR input) → route to unar instead.
-    // A missing unrar binary also falls through to unar.
-    let listing = Command::new("unrar")
+    // A missing unrar binary also falls through to unar. A 7z skips it.
+    let listing = if is_7z { None } else { Command::new("unrar")
         .args(["lb", "-p-"])
         .arg(source)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty()) };
 
     if let Some(listing) = listing {
         let expected_pages = count_image_lines(&listing);
@@ -295,18 +315,64 @@ pub(crate) mod test_support {
         super::BEFORE_REPLACE.with(|hook| *hook.borrow_mut() = None);
         out
     }
+
+    /// #276: a real 7z holding `entries`, written as `file_name` inside `dir`. Any extension, so it
+    /// can wear a .cbz name the way the archives in #276 did.
+    pub(crate) fn make_7z(dir: &Path, file_name: &str, entries: &[(&str, &[u8])]) -> std::path::PathBuf {
+        let staging = dir.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&staging).unwrap();
+        for (name, bytes) in entries {
+            std::fs::write(staging.join(name), bytes).unwrap();
+        }
+        let path = dir.join(file_name);
+        sevenz_rust2::compress_to_path(&staging, &path).unwrap();
+        std::fs::remove_dir_all(&staging).unwrap();
+        path
+    }
 }
 
 /// Never clobber an existing .cbz when converting to one (the rule page removal and cover insertion
 /// already follow): the original stays as it is — CBR/CB7 read natively — and the caller reports
 /// why. A .cbz source is a repack of itself, not a conversion, so it is never refused.
 fn refuse_existing_cbz(source: &Path, cbz: &Path) -> Result<()> {
-    let is_repack = source.extension().map(|e| e.eq_ignore_ascii_case("cbz")).unwrap_or(false);
-    if !is_repack && cbz.exists() {
+    if !has_cbz_name(source) && cbz.exists() {
         anyhow::bail!(
             "A .cbz with this name already exists next to the original ({:?}) — keeping the original; resolve the duplicate first.",
             cbz.file_name().unwrap_or_default()
         );
+    }
+    Ok(())
+}
+
+fn has_cbz_name(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+}
+
+/// Where a conversion's .cbz goes. A .cbz source - a repack, or (#276) a RAR or 7z wearing a .cbz
+/// name - is rebuilt under its own name, case included, so the row that holds that name keeps
+/// pointing at it. Anything else becomes "<name>.cbz" beside it.
+fn cbz_output_path(source: &Path) -> PathBuf {
+    if has_cbz_name(source) {
+        source.to_path_buf()
+    } else {
+        source.with_extension("cbz")
+    }
+}
+
+/// The last step of a conversion: the new archive goes into place. Rebuilding a file under its own
+/// name (`opened` = what the conversion saw of it) follows #301's rule for every in-place rewrite,
+/// so a file Standardize moved meanwhile never gets a copy at its old name.
+fn place_converted(tmp: &Path, out: &Path, opened: Option<FileStamp>) -> Result<()> {
+    match opened {
+        Some(stamp) => {
+            if !replace_if_unchanged(tmp, out, stamp)? {
+                anyhow::bail!(
+                    "{:?} was moved or changed while it was being converted, so it was left as it is",
+                    out.file_name().unwrap_or_default()
+                );
+            }
+        }
+        None => fs::rename(tmp, out)?,
     }
     Ok(())
 }
@@ -317,8 +383,10 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
         anyhow::bail!("File does not exist: {:?}", cbr_path);
     }
 
-    let cbz_path = cbr_path.with_extension("cbz");
+    let cbz_path = cbz_output_path(cbr_path);
+    let in_place = cbz_path == cbr_path;
     refuse_existing_cbz(cbr_path, &cbz_path)?;
+    let opened = if in_place { Some(FileStamp::of(&fs::metadata(cbr_path)?)) } else { None };
     // Extraction temp lives under the configured cache dir (see extraction_temp_base).
     let temp_dir_base = extraction_temp_base();
 
@@ -362,8 +430,7 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
         zip.finish()?;
         // A .cbz may have arrived while this one was being built.
         refuse_existing_cbz(cbr_path, &cbz_path)?;
-        fs::rename(&temp_cbz, &cbz_path)?;
-        Ok(())
+        place_converted(&temp_cbz, &cbz_path, opened)
     })();
     if let Err(e) = built {
         let _ = fs::remove_file(&temp_cbz);
@@ -371,9 +438,12 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
         return Err(e);
     }
 
-    // 4. Cleanup the temporary folder and the original CBR file
+    // 4. Cleanup the temporary folder and the original CBR file (a file rebuilt under its own name
+    // has no original left to retire).
     fs::remove_dir_all(&temp_dir)?;
-    fs::remove_file(cbr_path)?;
+    if !in_place {
+        fs::remove_file(cbr_path)?;
+    }
 
     Ok(cbz_path)
 }
@@ -402,19 +472,54 @@ pub async fn get_webp_settings(db: &sqlx::AnyPool) -> (bool, f32) {
     (convert_to_webp, webp_quality)
 }
 
+/// #276: Auto-Convert CBR/RAR to CBZ (`cbr_conversion_enabled`, on unless it says "false") with the
+/// WebP settings a conversion uses, or None when it's off. A setting that can't be read counts as
+/// the default, on.
+pub async fn auto_convert_settings(db: &sqlx::AnyPool) -> Option<(bool, f32)> {
+    let value: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cbr_conversion_enabled'"#)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+    if value.as_deref() == Some("false") {
+        return None;
+    }
+    Some(get_webp_settings(db).await)
+}
+
+/// #276: the library's .cbz/.zip files that are really RAR or 7z archives. Their names can't say
+/// so, so each one's first bytes are read, off the async runtime.
+async fn disguised_library_files(db: &Db) -> Result<Vec<(String, String)>> {
+    let zip_named: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT id, "filePath" FROM "Issue" WHERE LOWER("filePath") LIKE '%.cbz' OR LOWER("filePath") LIKE '%.zip'"#,
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let found = tokio::task::spawn_blocking(move || {
+        zip_named.into_iter().filter(|(_, file)| disguised_archive_kind(Path::new(file)).is_some()).collect::<Vec<_>>()
+    })
+    .await?;
+    if !found.is_empty() {
+        log::info!("[Converter] {} .cbz/.zip file(s) in the library are really RAR or 7z archives - converting them too.", found.len());
+    }
+    Ok(found)
+}
+
 /// The Parallel Background Sweep Job for converting all CBRs in the library.
 /// An `issue_id` converts just that issue (beta.034 targeted conversion).
 pub async fn process_cbr_sweep(db: Db, issue_id: Option<String>) -> anyhow::Result<(i32, i32, String)> {
-    let issues = if let Some(id) = &issue_id {
-        sqlx::query(r#"SELECT id, "filePath" FROM "Issue" WHERE id = $1 AND "filePath" IS NOT NULL"#)
+    let issues: Vec<(String, String)> = if let Some(id) = &issue_id {
+        sqlx::query_as(r#"SELECT id, "filePath" FROM "Issue" WHERE id = $1 AND "filePath" IS NOT NULL"#)
             .bind(id)
             .fetch_all(&db.pool)
             .await?
     } else {
-        sqlx::query(
+        let mut issues: Vec<(String, String)> = sqlx::query_as(
             r#"SELECT id, "filePath" FROM "Issue"
                WHERE LOWER("filePath") LIKE '%.cbr' OR LOWER("filePath") LIKE '%.rar' OR LOWER("filePath") LIKE '%.cb7'"#
-        ).fetch_all(&db.pool).await?
+        ).fetch_all(&db.pool).await?;
+        issues.extend(disguised_library_files(&db).await?);
+        issues
     };
 
     if issues.is_empty() {
@@ -434,9 +539,7 @@ pub async fn process_cbr_sweep(db: Db, issue_id: Option<String>) -> anyhow::Resu
     let sem = Arc::new(Semaphore::new(cfg.convert_workers));
     let mut join_set = JoinSet::new();
 
-    for row in issues {
-        let issue_id: String = row.get("id");
-        let file_path: String = row.get("filePath");
+    for (issue_id, file_path) in issues {
         let sem = sem.clone();
 
         join_set.spawn(async move {
@@ -505,33 +608,42 @@ pub fn process_archive(
     log::info!("Starting processing for: {:?}", source_path.file_name().unwrap_or_default());
 
     // Always outputs a .cbz; converting to one never replaces an existing .cbz (checked again
-    // before the final rename, in case one arrives while this one is being built).
-    let output_path = source_path.with_extension("cbz");
+    // before the final rename, in case one arrives while this one is being built). A .cbz is
+    // rebuilt under its own name (see cbz_output_path).
+    let output_path = cbz_output_path(source_path);
+    let in_place = output_path == source_path;
     refuse_existing_cbz(source_path, &output_path)?;
+    let opened = if in_place { Some(FileStamp::of(&fs::metadata(source_path)?)) } else { None };
+
+    let ext = source_path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    if !["cbr", "rar", "cb7", "cbz", "zip"].contains(&ext.as_str()) {
+        anyhow::bail!("Unsupported file extension: {}", ext);
+    }
+    // #276: a zip name on a RAR or 7z. Reading it as a zip failed with "invalid Zip archive".
+    let disguised = disguised_archive_kind(source_path);
+    if let Some(kind) = disguised {
+        log::info!("[Converter] {:?} is really a {} archive - converting it to a real .cbz", source_path.file_name().unwrap_or_default(), kind);
+    }
 
     // 1. Extraction temp lives under the configured cache dir (see extraction_temp_base).
     let temp_dir_base = extraction_temp_base();
-        
+
     let temp_dir = temp_dir_base.join(format!("omnibus_extraction_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&temp_dir).context("Failed to create temp directory")?;
 
     // 2. Extract the archive — the real container format (magic bytes), not the extension,
-    // picks the decoder for the RAR-family extensions.
-    let ext = source_path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let extraction = if ext == "cbr" || ext == "rar" || ext == "cb7" {
-        match extract_archive_native(source_path, &temp_dir) {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&temp_dir);
-                return Err(e);
-            }
-        }
-    } else if ext == "cbz" || ext == "zip" {
-        extract_zip(source_path, &temp_dir)?;
-        NativeExtraction { expected_pages: None, unrar_exit_detail: None }
+    // picks the decoder for the RAR-family extensions and for a zip name on a RAR or 7z.
+    let extracted = if (ext == "cbz" || ext == "zip") && disguised.is_none() {
+        extract_zip(source_path, &temp_dir).map(|_| NativeExtraction { expected_pages: None, unrar_exit_detail: None })
     } else {
-        let _ = fs::remove_dir_all(&temp_dir);
-        anyhow::bail!("Unsupported file extension: {}", ext);
+        extract_archive_native(source_path, &temp_dir)
+    };
+    let extraction = match extracted {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(e);
+        }
     };
 
     // 3. Find all valid images inside the extracted folder and validate against the unrar listing.
@@ -607,15 +719,14 @@ pub fn process_archive(
 
         // 8. Move the temp zip to the final destination (a .cbz may have arrived meanwhile)
         refuse_existing_cbz(source_path, &output_path)?;
-        fs::rename(&temp_output_path, &output_path)?;
-        Ok(())
+        place_converted(&temp_output_path, &output_path, opened)
     })();
     if let Err(e) = built {
         let _ = fs::remove_file(&temp_output_path);
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(e);
     }
-    if source_path != output_path && source_path.exists() {
+    if !in_place && source_path.exists() {
         fs::remove_file(source_path)?; // Delete original CBR if we made a CBZ
     }
     fs::remove_dir_all(&temp_dir)?;
@@ -1552,6 +1663,24 @@ pub fn is_zip_archive(path: &Path) -> bool {
     is_zip_signature(&read_file_signature(path))
 }
 
+/// #276: what a file with a zip name (.cbz / .zip) really is when its first bytes say RAR or 7z -
+/// "RAR" or "7z" - or None for a real zip, any other name, or a file that can't be read. The reader
+/// already opens these by their signature; everything that writes into a .cbz needs to know first.
+pub(crate) fn disguised_archive_kind(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if ext != "cbz" && ext != "zip" {
+        return None;
+    }
+    let sig = read_file_signature(path);
+    if is_7z_signature(&sig) {
+        Some("7z")
+    } else if is_rar_signature(&sig) {
+        Some("RAR")
+    } else {
+        None
+    }
+}
+
 /// SHA-256 hex + byte length of ONE entry from any natively readable archive (issue #189
 /// Phase 3): the fingerprint of the page an admin wants found across the series.
 pub fn hash_archive_entry(path: &Path, entry: &str) -> Result<(String, u64)> {
@@ -1821,27 +1950,27 @@ pub fn list_nested_archives(archive_path: &Path) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// The true comic extension for a file signature: `Rar!` → cbr, `PK` zip header → cbz.
+/// The true comic extension for a file signature: `Rar!` → cbr, `PK` zip header → cbz, 7z → cb7.
 fn magic_true_ext(sig: &[u8]) -> Option<&'static str> {
-    if sig.len() >= 4 && sig == [0x52, 0x61, 0x72, 0x21] { return Some(".cbr"); }
+    if is_rar_signature(sig) { return Some(".cbr"); }
     if sig.len() >= 4 && sig[..4] == [0x50, 0x4B, 0x03, 0x04] { return Some(".cbz"); }
+    if is_7z_signature(sig) { return Some(".cb7"); }
     None
 }
 
-/// Whether a fake extension should be corrected — only flips between the zip and rar families,
-/// never touches anything else (parity with importer.ts fixMagicNumberSync).
+/// Whether a fake extension should be corrected — flips between the zip and rar families, and
+/// (#276) takes a 7z out of a zip name; never touches anything else (parity with
+/// archive-signature.ts correctedComicExt).
 fn should_fix_ext(current_ext: &str, true_ext: &str) -> bool {
-    ((current_ext == ".cbz" || current_ext == ".zip") && true_ext == ".cbr")
+    ((current_ext == ".cbz" || current_ext == ".zip") && (true_ext == ".cbr" || true_ext == ".cb7"))
         || ((current_ext == ".cbr" || current_ext == ".rar") && true_ext == ".cbz")
 }
 
 /// Renames `path` to match its magic-byte container format when the extension lies
 /// (parity with importer.ts fixMagicNumberSync). Best-effort: any failure returns the path unchanged.
 fn fix_magic_extension(path: &Path) -> PathBuf {
-    let mut sig = [0u8; 4];
-    let read = File::open(path).and_then(|mut f| f.read(&mut sig));
-    let n = match read { Ok(n) => n, Err(_) => return path.to_path_buf() };
-    let true_ext = match magic_true_ext(&sig[..n]) { Some(e) => e, None => return path.to_path_buf() };
+    let sig = read_file_signature(path);
+    let true_ext = match magic_true_ext(&sig) { Some(e) => e, None => return path.to_path_buf() };
     let current_ext = format!(".{}", path.extension().unwrap_or_default().to_string_lossy().to_lowercase());
     if !should_fix_ext(&current_ext, true_ext) {
         return path.to_path_buf();
@@ -2313,6 +2442,203 @@ mod tests {
         assert_eq!(out, cbz, "a repack keeps its own name");
         assert_eq!(list_image_entries(&out).unwrap(), vec!["page_0001.jpg", "page_0002.jpg"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ==== #276: a comic archive whose extension lies about its format (a 7z or RAR named .cbz) is
+    // found by its signature, and converting it gives a real .cbz under the same name.
+
+    #[test]
+    fn a_7z_or_rar_named_cbz_is_found_by_its_signature() {
+        let dir = scratch_dir();
+        let page: &[(&str, &[u8])] = &[("01.jpg", b"page")];
+        let sevenz = test_support::make_7z(&dir, "X-Factor Forever #004 (2010).cbz", page);
+        let sevenz_zip = test_support::make_7z(&dir, "pack.zip", page);
+        let upper = test_support::make_7z(&dir, "Shouting.CBZ", page);
+        let honest = test_support::make_7z(&dir, "Honest.cb7", page);
+        let real = make_zip(&dir, "Real.cbz", page);
+        let rar = dir.join("Rar Inside.cbz");
+        fs::copy(reader_rar_fixture(), &rar).unwrap();
+
+        assert_eq!(disguised_archive_kind(&sevenz), Some("7z"));
+        assert_eq!(disguised_archive_kind(&sevenz_zip), Some("7z"));
+        assert_eq!(disguised_archive_kind(&upper), Some("7z"));
+        assert_eq!(disguised_archive_kind(&rar), Some("RAR"));
+        assert_eq!(disguised_archive_kind(&real), None, "a real zip");
+        assert_eq!(disguised_archive_kind(&honest), None, "its name already says 7z");
+        assert_eq!(disguised_archive_kind(&dir.join("missing.cbz")), None);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn process_archive_converts_a_7z_named_cbz_into_a_real_cbz_under_the_same_name() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "X-Factor Forever #004 (2010).cbz", &[
+            ("02.jpg", b"two"), ("01.jpg", b"one"),
+            ("ComicInfo.xml", b"<ComicInfo><Series>X-Factor Forever</Series></ComicInfo>"),
+        ]);
+
+        let out = process_archive(&src, false, 80.0).unwrap();
+
+        assert_eq!(out, src, "it keeps its name");
+        assert!(is_zip_archive(&out), "a real zip now");
+        assert_eq!(list_image_entries(&out).unwrap(), vec!["page_0001.jpg", "page_0002.jpg"]);
+        let mut zip = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        let mut first = String::new();
+        zip.by_name("page_0001.jpg").unwrap().read_to_string(&mut first).unwrap();
+        assert_eq!(first, "one", "pages keep their order");
+        let mut xml = String::new();
+        zip.by_name("ComicInfo.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains("X-Factor Forever"), "its ComicInfo.xml comes along: {xml}");
+        assert_eq!(names_in(&dir), vec!["X-Factor Forever #004 (2010).cbz"], "one file, no temp file left");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn process_archive_converts_a_rar_named_cbz_into_a_real_cbz_under_the_same_name() {
+        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = dir.join("Rar Inside.cbz");
+        fs::copy(reader_rar_fixture(), &src).unwrap();
+
+        let out = process_archive(&src, false, 80.0).unwrap();
+
+        assert_eq!(out, src);
+        assert!(is_zip_archive(&out), "a real zip now");
+        assert_eq!(list_image_entries(&out).unwrap().len(), 3);
+        assert_eq!(names_in(&dir), vec!["Rar Inside.cbz"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_7z_named_zip_becomes_a_cbz_and_the_zip_is_retired() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "pack.zip", &[("01.jpg", b"one")]);
+
+        let out = process_archive(&src, false, 80.0).unwrap();
+
+        assert_eq!(out, dir.join("pack.cbz"));
+        assert!(is_zip_archive(&out));
+        assert_eq!(names_in(&dir), vec!["pack.cbz"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // The database holds the file's own name: an uppercase .CBZ converted in place stays .CBZ (a
+    // lowercase twin would leave the row pointing at a file that's gone, on a case-sensitive disk).
+    #[test]
+    fn an_in_place_conversion_keeps_the_files_own_name() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "Shouting.CBZ", &[("01.jpg", b"one")]);
+
+        let out = process_archive(&src, false, 80.0).unwrap();
+
+        assert_eq!(out, src);
+        assert_eq!(names_in(&dir), vec!["Shouting.CBZ"]);
+        assert!(is_zip_archive(&out));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // #301's rule for every in-place rewrite: Standardize moved the file while it was being converted.
+    #[test]
+    fn an_in_place_conversion_never_leaves_a_copy_at_the_name_the_file_moved_from() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "Old Name.cbz", &[("01.jpg", b"one")]);
+        let before = fs::read(&src).unwrap();
+        let renamed = dir.join("New Name #001.cbz");
+        let to = renamed.clone();
+
+        let err = test_support::changing_mid_rewrite(move |p| fs::rename(p, &to).unwrap(),
+            || process_archive(&src, false, 80.0)).unwrap_err();
+
+        assert!(err.to_string().contains("moved or changed"), "{err}");
+        assert_eq!(names_in(&dir), vec!["New Name #001.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(fs::read(&renamed).unwrap(), before, "the moved original is untouched");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // A .cb7 used to need the unar CLI; the 7z crate the reader already uses extracts it now.
+    #[test]
+    fn a_cb7_converts_without_unar() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cb7 = test_support::make_7z(&dir, "Honest.cb7", &[("01.jpg", b"one"), ("02.jpg", b"two")]);
+
+        let out = convert_cbr_to_cbz(&cb7).unwrap();
+
+        assert_eq!(out, dir.join("Honest.cbz"));
+        assert_eq!(list_image_entries(&out).unwrap().len(), 2);
+        assert_eq!(names_in(&dir), vec!["Honest.cbz"], "the .cb7 is retired");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // The watched folder converts with convert_cbr_to_cbz: a .cbz that is really a 7z becomes a real
+    // .cbz under its own name. Retiring "the original" afterwards used to delete the result.
+    #[test]
+    fn convert_cbr_to_cbz_turns_a_disguised_cbz_into_a_real_one_and_keeps_it() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "Dropped 001.cbz", &[("01.jpg", b"one")]);
+
+        let out = convert_cbr_to_cbz(&src).unwrap();
+
+        assert_eq!(out, src);
+        assert!(is_zip_archive(&out));
+        assert_eq!(names_in(&dir), vec!["Dropped 001.cbz"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // ...and it follows #301's rule too: a file moved while it was being converted keeps no copy at
+    // the name it moved from.
+    #[test]
+    fn convert_cbr_to_cbz_in_place_never_leaves_a_copy_at_the_name_the_file_moved_from() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let src = test_support::make_7z(&dir, "Dropped 002.cbz", &[("01.jpg", b"one")]);
+        let before = fs::read(&src).unwrap();
+        let moved = dir.join("Moved 002.cbz");
+        let to = moved.clone();
+
+        let err = test_support::changing_mid_rewrite(move |p| fs::rename(p, &to).unwrap(),
+            || convert_cbr_to_cbz(&src)).unwrap_err();
+
+        assert!(err.to_string().contains("moved or changed"), "{err}");
+        assert_eq!(names_in(&dir), vec!["Moved 002.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(fs::read(&moved).unwrap(), before, "the moved original is untouched");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // The Auto-Convert sweep finds a .cbz that is really a 7z by its signature, the way it finds a
+    // .cb7 by its name, and converts it where it is. A real .cbz isn't touched.
+    #[tokio::test]
+    async fn the_sweep_converts_a_cbz_that_is_really_a_7z_and_leaves_real_ones_alone() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let disguised = test_support::make_7z(&dir, "X-Factor Forever #004 (2010).cbz", &[("01.jpg", b"one"), ("02.jpg", b"two")]);
+        let real = make_zip(&dir, "Real 001.cbz", &[("01.jpg", b"one")]);
+        let real_bytes = fs::read(&real).unwrap();
+        let db = Db::connect("sqlite::memory:", 1).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "filePath" TEXT, "pageCount" INTEGER NOT NULL DEFAULT 0)"#)
+            .execute(&db.pool).await.unwrap();
+        for (id, file) in [("disguised", &disguised), ("real", &real)] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "filePath") VALUES ($1, $2)"#)
+                .bind(id).bind(file.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        }
+
+        let (converted, failed, details) = process_cbr_sweep(db.clone(), None).await.unwrap();
+
+        assert_eq!((converted, failed), (1, 0), "{details}");
+        assert!(is_zip_archive(&disguised), "a real .cbz now, under the same name");
+        assert_eq!(list_image_entries(&disguised).unwrap().len(), 2);
+        assert_eq!(fs::read(&real).unwrap(), real_bytes, "a real .cbz isn't repacked");
+        let row: (String, i64) = sqlx::query_as(r#"SELECT "filePath", CAST("pageCount" AS INTEGER) FROM "Issue" WHERE id = 'disguised'"#)
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row, (disguised.to_string_lossy().to_string(), 2));
+        fs::remove_dir_all(&dir).ok();
     }
 
     // Unique temp files: both converters built their output at the one shared "X.cbz.tmp" - the
@@ -2804,15 +3130,21 @@ mod tests {
         assert_eq!(magic_true_ext(&[0x50, 0x4B, 0x03, 0x04]), Some(".cbz"));
         assert_eq!(magic_true_ext(&[0x50, 0x4B]), None); // too short
         assert_eq!(magic_true_ext(b"\x89PNG"), None);
+        // #276: 7z → .cb7, from the 8 bytes a signature read gives.
+        assert_eq!(magic_true_ext(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]), Some(".cb7"));
+        assert_eq!(magic_true_ext(&[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0x00]), Some(".cbr"));
 
-        // Rename only flips between the zip and rar families.
+        // Rename only flips between the zip and rar families, and a 7z out of a zip name.
         assert!(should_fix_ext(".cbz", ".cbr"));
         assert!(should_fix_ext(".zip", ".cbr"));
         assert!(should_fix_ext(".cbr", ".cbz"));
         assert!(should_fix_ext(".rar", ".cbz"));
+        assert!(should_fix_ext(".cbz", ".cb7"));
+        assert!(should_fix_ext(".zip", ".cb7"));
         assert!(!should_fix_ext(".cbz", ".cbz")); // already correct
         assert!(!should_fix_ext(".epub", ".cbz")); // outside both families
         assert!(!should_fix_ext(".cb7", ".cbz"));
+        assert!(!should_fix_ext(".cbr", ".cb7")); // a RAR name: the converter reads it by its signature
     }
 
     #[test]

@@ -20,7 +20,7 @@ import { issueFileName, issuePaddingFromSetting, seriesFolderSegments, type Nami
 import { ANNUAL_FILE_PATTERN, SPECIAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { readZipEntryNames } from '@/lib/utils/archive-pages';
-import { fixMagicNumberSync } from '@/lib/utils/archive-signature';
+import { fixMagicNumberSync, signatureComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
 import { storedFolderProblem } from '@/lib/utils/stored-folder';
 import { requeueWithNextRelease } from '@/lib/requeue';
 import { dropPendingHandoff, newImportBatchId, recordImportHandoff, recordPendingHandoff, rekeyPendingHandoff, watchedRelativePath } from '@/lib/import-handoff';
@@ -41,6 +41,19 @@ async function engineNestedArchives(archivePath: string, destDir?: string): Prom
     } catch (e) {
         Logger.log(`[Importer] Engine nested-pack offload unavailable, using local AdmZip: ${getErrorMessage(e)}`, 'debug');
         return null;
+    }
+}
+
+// The comic extension a file's first bytes say it has (RAR .cbr, ZIP .cbz, 7z .cb7), or null when
+// they say none of those. Throws when the file can't be read; callers keep the extension's guess.
+function readSignatureExtSync(filePath: string): string | null {
+    const buffer = Buffer.alloc(SIGNATURE_BYTES);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        const bytesRead = fs.readSync(fd, buffer, 0, SIGNATURE_BYTES, 0);
+        return signatureComicExt(buffer.subarray(0, bytesRead));
+    } finally {
+        fs.closeSync(fd);
     }
 }
 
@@ -285,17 +298,9 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     let inMemoryTrueExt = path.extname(sourcePath).toLowerCase();
     if (fs.existsSync(sourcePath) && !fs.statSync(sourcePath).isDirectory()) {
         try {
-            const buffer = Buffer.alloc(4);
-            const fd = fs.openSync(sourcePath, 'r');
-            fs.readSync(fd, buffer, 0, 4, 0);
-            fs.closeSync(fd);
-            const hex = buffer.toString('hex').toLowerCase();
-            
-            if (hex === '52617221') {
-                inMemoryTrueExt = '.cbr';
-            } else if (hex === '504b0304') {
-                inMemoryTrueExt = '.cbz';
-            }
+            // #276: a 7z counts too. Named .cbz, it was taken for a zip pack, its index couldn't be
+            // read, and the download was refused as cut short (#240).
+            inMemoryTrueExt = readSignatureExtSync(sourcePath) ?? inMemoryTrueExt;
         } catch (e) {
             Logger.log(`[Importer Debug] Failed to verify file signature for in-memory check: ${getErrorMessage(e)}`, 'warn');
         }
@@ -350,13 +355,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         if (actualSourceFile !== sourcePath) {
             containerExt = path.extname(actualSourceFile).toLowerCase();
             try {
-                const buffer = Buffer.alloc(4);
-                const fd = fs.openSync(actualSourceFile, 'r');
-                fs.readSync(fd, buffer, 0, 4, 0);
-                fs.closeSync(fd);
-                const hex = buffer.toString('hex').toLowerCase();
-                if (hex === '52617221') containerExt = '.cbr';
-                else if (hex === '504b0304') containerExt = '.cbz';
+                containerExt = readSignatureExtSync(actualSourceFile) ?? containerExt;
             } catch (e) { /* keep the extension-derived guess */ }
         }
         const isZipContainer = containerExt === '.zip' || containerExt === '.cbz';

@@ -78,7 +78,9 @@ vi.mock('fs', () => ({
             rename: vi.fn().mockResolvedValue(true),
             mkdir: vi.fn().mockResolvedValue(true),
             rmdir: vi.fn().mockResolvedValue(true),
-            writeFile: vi.fn().mockResolvedValue(true)
+            writeFile: vi.fn().mockResolvedValue(true),
+            // The file-signature check (#276): no file to read unless a test gives one.
+            open: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
         }
     }
 }));
@@ -166,6 +168,49 @@ describe('API Route: Smart Matcher (/api/library/match-series)', () => {
         expect(res.status).toBe(200);
         expect(mocks.moveFileSafe.mock.calls.map(c => String(c[1]).replace(/\\/g, '/')).at(-1))
             .toBe('/comics/DC Comics/Batman (2016)/Batman #001.cbz');
+    });
+
+    // #276: a .cbz that is really a 7z is filed as .cb7, so Auto-Convert turns it into a real .cbz the
+    // way it does any .cb7 (it used to keep its .cbz name and fail every ComicInfo.xml write).
+    it.each([
+        { kind: '7z', head: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04], ext: '.cb7' },
+        { kind: 'RAR', head: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0x00], ext: '.cbr' },
+    ])('files a .cbz that is really a $kind under $ext and queues its conversion', async ({ head, ext }) => {
+        vi.mocked(fs.existsSync).mockImplementation((p: any) => String(p) === '/unmatched/Batman 001.cbz');
+        vi.mocked(fs.promises.stat).mockResolvedValueOnce({ isFile: () => true } as any);
+        vi.mocked(fs.promises.readdir).mockResolvedValueOnce(['Batman 001.cbz'] as any);
+        const read = vi.fn(async (buf: Buffer) => { Buffer.from(head).copy(buf); return { bytesRead: head.length, buffer: buf }; });
+        vi.mocked(fs.promises.open).mockResolvedValueOnce({ read, close: vi.fn() } as any);
+
+        const res = await POST(createReq({
+            oldFolderPath: '/unmatched/Batman 001.cbz', metadataId: '1234',
+            name: 'Batman', year: 2016, publisher: 'DC Comics', exactIssueNumber: '1',
+        }));
+
+        expect(res.status).toBe(200);
+        expect(vi.mocked(fs.promises.open)).toHaveBeenCalledWith(expect.stringMatching(/Batman 001\.cbz$/), 'r');
+        expect(mocks.moveFileSafe.mock.calls.map(c => String(c[1]).replace(/\\/g, '/')).at(-1))
+            .toBe(`/comics/DC Comics/Batman (2016)/Batman #001${ext}`);
+        expect(vi.mocked(omnibusQueue.add).mock.calls.filter(c => c[0] === 'CBR_CONVERSION')).toHaveLength(1);
+    });
+
+    it('files a real .cbz under its own name and queues no conversion', async () => {
+        vi.mocked(fs.existsSync).mockImplementation((p: any) => String(p) === '/unmatched/Batman 001.cbz');
+        vi.mocked(fs.promises.stat).mockResolvedValueOnce({ isFile: () => true } as any);
+        vi.mocked(fs.promises.readdir).mockResolvedValueOnce(['Batman 001.cbz'] as any);
+        const zipHead = [0x50, 0x4b, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x00];
+        const read = vi.fn(async (buf: Buffer) => { Buffer.from(zipHead).copy(buf); return { bytesRead: zipHead.length, buffer: buf }; });
+        vi.mocked(fs.promises.open).mockResolvedValueOnce({ read, close: vi.fn() } as any);
+
+        const res = await POST(createReq({
+            oldFolderPath: '/unmatched/Batman 001.cbz', metadataId: '1234',
+            name: 'Batman', year: 2016, publisher: 'DC Comics', exactIssueNumber: '1',
+        }));
+
+        expect(res.status).toBe(200);
+        expect(mocks.moveFileSafe.mock.calls.map(c => String(c[1]).replace(/\\/g, '/')).at(-1))
+            .toBe('/comics/DC Comics/Batman (2016)/Batman #001.cbz');
+        expect(vi.mocked(omnibusQueue.add).mock.calls.filter(c => c[0] === 'CBR_CONVERSION')).toHaveLength(0);
     });
 
     // #255: a run file matched into a series never adopts an attached lane's row of the same number

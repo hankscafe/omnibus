@@ -451,7 +451,7 @@ export default function ScheduledJobsPage() {
                 <Card className="shadow-sm border-border bg-background transition-all hover:shadow-md">
                     <CardHeader className="pb-3">
                         <CardTitle className="flex items-center gap-2 text-lg text-foreground"><FileArchive className="w-5 h-5 text-primary" /> CBR Auto-Converter</CardTitle>
-                        <CardDescription className="text-muted-foreground">Finds legacy .cbr archives in your library and converts them to .cbz for instant loading.</CardDescription>
+                        <CardDescription className="text-muted-foreground">Finds .cbr/.rar/.cb7 archives in your library (and any .cbz that is really a RAR or 7z inside) and converts them to .cbz for instant loading.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
                         <Select value={converterSyncSchedule} onValueChange={setConverterSyncSchedule}>

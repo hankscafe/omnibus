@@ -6,7 +6,7 @@
 Omnibus provides a high-performance, authenticated API endpoint for system monitoring and dashboard integration (like [Homepage](https://gethomepage.dev)).
 
 ### Authentication
-All API requests require an API Key. This can be found or generated in your Omnibus **System Settings**.
+All API requests require an API key from **Settings → Access & Security**. Keys under **Profile → Manage API Keys** are for reading apps (OPDS, Komga) and get `403` here.
 
 Authentication can be handled in three ways:
 1. **Header:** `x-api-key: YOUR_API_KEY`
@@ -53,17 +53,22 @@ To display Omnibus stats on your Homepage dashboard, use the following configura
 
 ## Endpoint: `GET /api/v1/stats`
 
+The response is `{ "success": true, "data": { ... } }`, and the fields below sit under `data`. The contents of `queue` and `envPaths` may change between releases.
+
 | Field | Type | Description |
 | --- | --- | --- |
-| `systemHealth` | `string` | Status: `Healthy`, `Update Available`, or `Degraded`. |
+| `systemHealth` | `string` | Status: `Healthy`, `Update Available`, or `Degraded (Download Client Issue)`. |
+| `updateAvailable` | `boolean` | Whether a newer version than `currentVersion` is on GitHub. |
 | `currentVersion` | `string` | The version of Omnibus currently running. |
 | `latestVersion` | `string` | The most recent version available on GitHub. |
 | `totalSeries` | `number` | Total number of series in the library. |
-| `totalIssues` | `number` | Total count of comic/manga files indexed. |
+| `totalIssues` | `number` | Number of issues in the library, including ones without a file yet (from the series' metadata). |
 | `totalRequests` | `number` | Lifetime count of user requests. |
 | `totalUsers` | `number` | Number of registered users. |
 | `activeDownloads` | `number` | Count of active tasks in the download client. |
-| `completed30d` | `number` | Successful imports in the last 30 days. |
-| `failed30d` | `number` | Total failed/error tasks in the last 30 days. |
+| `queue` | `array` | The active downloads, each with `id`, `name`, `progress`, `status`, `clientName` and `size`. |
+| `completed30d` | `number` | Monthly growth: issues added to the library in the last 30 days (scans and downloads). |
+| `failed30d` | `number` | Downloads that failed or were given up (stalled) in the last 30 days. |
+| `envPaths` | `object` | The database URL (password masked) and the backups, cache and logs folders. |
 
 ---

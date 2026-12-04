@@ -107,7 +107,7 @@ export default function ApiGuidePage() {
       <Card className="shadow-sm border-border bg-background">
         <CardHeader>
           <CardTitle className="text-xl">Authentication</CardTitle>
-          <CardDescription>All API requests require an active API Key, which can be generated in the Settings panel.</CardDescription>
+          <CardDescription>All API requests require an API key from Settings → Access &amp; Security. Keys under Profile → Manage API Keys are for reading apps (OPDS, Komga) and get 403 here.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
             <p className="text-sm text-foreground">Authentication can be handled in three ways. Pass your key using one of the following methods:</p>
@@ -159,7 +159,7 @@ export default function ApiGuidePage() {
       <Card className="shadow-sm border-border bg-background">
         <CardHeader>
           <CardTitle className="text-xl flex items-center gap-2"><FileJson className="w-5 h-5 text-primary"/> Endpoint: /api/v1/stats</CardTitle>
-          <CardDescription>Returns real-time health and usage statistics for your Omnibus instance. Methods: <Badge variant="outline" className="text-[10px] font-mono border-primary/30 text-primary">GET</Badge></CardDescription>
+          <CardDescription>Returns real-time health and usage statistics for your Omnibus instance. Methods: <Badge variant="outline" className="text-[10px] font-mono border-primary/30 text-primary">GET</Badge>. The response is <code className="font-mono">{'{ "success": true, "data": { ... } }'}</code>, and the fields below sit under <code className="font-mono">data</code>. The contents of <code className="font-mono">queue</code> and <code className="font-mono">envPaths</code> may change between releases.</CardDescription>
         </CardHeader>
         <CardContent>
             <div className="overflow-x-auto rounded-lg border border-border mb-8">
@@ -175,7 +175,12 @@ export default function ApiGuidePage() {
                         <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">systemHealth</td>
                             <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">string</Badge></td>
-                            <td className="px-4 py-3 text-muted-foreground">Status: <span className="font-semibold text-foreground">Healthy</span>, <span className="font-semibold text-foreground">Update Available</span>, or <span className="font-semibold text-foreground">Degraded</span>.</td>
+                            <td className="px-4 py-3 text-muted-foreground">Status: <span className="font-semibold text-foreground">Healthy</span>, <span className="font-semibold text-foreground">Update Available</span>, or <span className="font-semibold text-foreground">Degraded (Download Client Issue)</span>.</td>
+                        </tr>
+                        <tr className="hover:bg-muted/30 transition-colors">
+                            <td className="px-4 py-3 font-mono font-bold text-foreground">updateAvailable</td>
+                            <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">boolean</Badge></td>
+                            <td className="px-4 py-3 text-muted-foreground">Whether a newer version than <code className="font-mono">currentVersion</code> is on GitHub.</td>
                         </tr>
                         <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">currentVersion</td>
@@ -195,7 +200,7 @@ export default function ApiGuidePage() {
                         <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">totalIssues</td>
                             <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">number</Badge></td>
-                            <td className="px-4 py-3 text-muted-foreground">Total count of comic/manga files indexed.</td>
+                            <td className="px-4 py-3 text-muted-foreground">Number of issues in the library, including ones without a file yet (from the series&apos; metadata).</td>
                         </tr>
                         <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">totalRequests</td>
@@ -213,6 +218,11 @@ export default function ApiGuidePage() {
                             <td className="px-4 py-3 text-muted-foreground">Count of active tasks in the download client.</td>
                         </tr>
                         <tr className="hover:bg-muted/30 transition-colors">
+                            <td className="px-4 py-3 font-mono font-bold text-foreground">queue</td>
+                            <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">array</Badge></td>
+                            <td className="px-4 py-3 text-muted-foreground">The active downloads, each with <code className="font-mono">id</code>, <code className="font-mono">name</code>, <code className="font-mono">progress</code>, <code className="font-mono">status</code>, <code className="font-mono">clientName</code> and <code className="font-mono">size</code>.</td>
+                        </tr>
+                        <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">completed30d</td>
                             <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">number</Badge></td>
                             <td className="px-4 py-3 text-muted-foreground">Monthly growth: issues added to the library in the last 30 days (scans and downloads).</td>
@@ -220,7 +230,12 @@ export default function ApiGuidePage() {
                         <tr className="hover:bg-muted/30 transition-colors">
                             <td className="px-4 py-3 font-mono font-bold text-foreground">failed30d</td>
                             <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">number</Badge></td>
-                            <td className="px-4 py-3 text-muted-foreground">Total failed/error tasks in the last 30 days.</td>
+                            <td className="px-4 py-3 text-muted-foreground">Downloads that failed or were given up (stalled) in the last 30 days.</td>
+                        </tr>
+                        <tr className="hover:bg-muted/30 transition-colors">
+                            <td className="px-4 py-3 font-mono font-bold text-foreground">envPaths</td>
+                            <td className="px-4 py-3"><Badge variant="secondary" className="font-mono text-[10px] bg-muted text-muted-foreground border-border">object</Badge></td>
+                            <td className="px-4 py-3 text-muted-foreground">The database URL (password masked) and the backups, cache and logs folders.</td>
                         </tr>
                     </tbody>
                 </table>

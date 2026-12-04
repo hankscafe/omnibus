@@ -22,6 +22,7 @@ mod metron_client;
 mod engine_config;
 mod discover;
 mod recommendations;
+mod comicvine_refusal;
 mod coverage;
 mod file_added;
 mod monitor;

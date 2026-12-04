@@ -221,11 +221,14 @@ async fn fetch_cv_volume(db: &Db, client: &Client, api_key: &str, metadata_id: &
     match crate::metadata_cache::get(db, "comicvine", &vol_full_url).await {
         Some(hit) => Ok(hit),
         None => {
-            let vol_resp = client.execute(vol_req).await?;
+            let vol_resp = client.execute(vol_req).await.map_err(crate::comicvine_refusal::without_api_key)?;
             crate::api_usage::log(&db.pool, "comicvine", &vol_url).await;
             if is_cv_rate_limited(vol_resp.status()) {
                 mark_flag(db, "cv_rate_limit_time").await;
                 anyhow::bail!("ComicVine rate limited (429/420) on volume fetch");
+            }
+            if crate::comicvine_refusal::is_cv_refusal(vol_resp.status()) {
+                return Err(crate::comicvine_refusal::cv_refusal_error(vol_resp, "volume fetch").await);
             }
             let j: serde_json::Value = vol_resp.json().await?;
             crate::metadata_cache::put(db, "comicvine", &vol_full_url, &j).await;
@@ -1203,11 +1206,14 @@ async fn fetch_comicvine(
         let issue_json: serde_json::Value = match crate::metadata_cache::get(db, "comicvine", &issue_full_url).await {
             Some(hit) => hit,
             None => {
-                let issue_resp = client.execute(issue_req).await?;
+                let issue_resp = client.execute(issue_req).await.map_err(crate::comicvine_refusal::without_api_key)?;
                 crate::api_usage::log(&db.pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
                 if is_cv_rate_limited(issue_resp.status()) {
                     mark_flag(db, "cv_rate_limit_time").await;
                     anyhow::bail!("ComicVine rate limited (429/420) on issues fetch");
+                }
+                if crate::comicvine_refusal::is_cv_refusal(issue_resp.status()) {
+                    return Err(crate::comicvine_refusal::cv_refusal_error(issue_resp, "issues fetch").await);
                 }
                 let j: serde_json::Value = issue_resp.json().await?;
                 crate::metadata_cache::put(db, "comicvine", &issue_full_url, &j).await;

@@ -11,6 +11,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { authFromSettings, metronGet } from '@/lib/metron/client';
 import { createTransmissionRpc } from '@/lib/transmission';
+import { comicVineRefusalMessage } from '@/lib/metadata/comicvine-refusal';
 
 export async function POST(request: Request) {
   let type = 'unknown';
@@ -452,7 +453,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: false, message: 'Unknown test type' });
 
   } catch (error: unknown) {
-    const msg = getErrorMessage(error) || "Connection Failed";
+    // A ComicVine 401/403 says which refusal it was (a bad key, Cloudflare, the bot filter) instead
+    // of "Request failed with status code 403".
+    const refusal = type === 'comicvine' ? comicVineRefusalMessage(error) : null;
+    const msg = refusal || getErrorMessage(error) || "Connection Failed";
     // --- UPDATED: Include the test type in the terminal output ---
     Logger.log(`[Test API] ${type.toUpperCase()} Test Error: ${msg}`, 'error');
     

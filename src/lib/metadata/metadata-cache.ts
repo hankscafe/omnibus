@@ -18,6 +18,7 @@ import { prisma } from '@/lib/db';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 import { logApiUsage } from '@/lib/utils/system-flags';
+import { comicVineRefusalMessage } from '@/lib/metadata/comicvine-refusal';
 
 export const MAX_CACHE_BODY_BYTES = 512 * 1024;
 
@@ -150,7 +151,16 @@ export async function cachedCvGet(url: string, opts?: any, bypassCache = false):
         if (hit !== null) return { data: hit, cached: true };
     }
     // The pooled apiClient (keep-alive agents) — every swept call site gains connection reuse.
-    const res = await apiClient.get(url, opts);
+    let res;
+    try {
+        res = await apiClient.get(url, opts);
+    } catch (e) {
+        // A 401/403 says which refusal it was in the message every caller logs (it read "Request
+        // failed with status code 403"); the error itself, and so its status, is kept.
+        const refusal = comicVineRefusalMessage(e);
+        if (refusal && e instanceof Error) e.message = refusal;
+        throw e;
+    }
     // Coarse endpoint key ('/volume', '/issues', '/search') — the format the existing Node call
     // sites already write, so the health panel's usage JSON doesn't fragment into per-id keys.
     const endpoint = '/' + (new URL(url).pathname.replace(/^\/api\//, '').split('/')[0] || 'unknown');

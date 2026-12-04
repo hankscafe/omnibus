@@ -165,4 +165,30 @@ describe('metadata-cache: cachedCvGet contract', () => {
         expect(mocks.axiosGet).toHaveBeenCalled();
         expect(mocks.cacheUpsert).toHaveBeenCalled(); // fresh body replaces the entry
     });
+
+    // A refusal says why in the error every caller logs, and keeps its status for the callers that
+    // branch on it. It used to read "Request failed with status code 403" everywhere.
+    it('a 403 from Cloudflare names it in the thrown error, which keeps its status', async () => {
+        settings();
+        mocks.cacheFindUnique.mockResolvedValue(null);
+        mocks.axiosGet.mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 403'), {
+            response: { status: 403, headers: { 'cf-mitigated': 'challenge' }, data: '<title>Just a moment...</title>' },
+        }));
+
+        const err = await cachedCvGet(URL_, OPTS).catch((e: unknown) => e);
+
+        expect((err as Error).message).toMatch(/Cloudflare protection is challenging this server's IP address \(HTTP 403\)/);
+        expect((err as { response: { status: number } }).response.status).toBe(403);
+        expect(mocks.logApiUsage).not.toHaveBeenCalled();
+    });
+
+    it('any other failure keeps its own message', async () => {
+        settings();
+        mocks.cacheFindUnique.mockResolvedValue(null);
+        mocks.axiosGet.mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 404'), {
+            response: { status: 404, headers: {}, data: { error: 'Object Not Found' } },
+        }));
+
+        await expect(cachedCvGet(URL_, OPTS)).rejects.toThrow('Request failed with status code 404');
+    });
 });

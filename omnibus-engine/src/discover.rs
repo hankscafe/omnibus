@@ -249,10 +249,15 @@ impl DiscoverConfig {
                     ("field_list", "id,name,issue_number,store_date,cover_date,image,deck,description,volume,person_credits,site_detail_url"),
                 ])
                 .header("User-Agent", "Omnibus/1.0")
-                .send().await?;
+                .send().await.map_err(crate::comicvine_refusal::without_api_key)?;
             api_calls += 1;
             crate::api_usage::log(pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
-            let data: Value = resp.error_for_status()?.json().await?;
+            // A failure names a 401/403 and, unlike reqwest's error_for_status, never carries the
+            // request URL (it holds the api_key).
+            if !resp.status().is_success() {
+                return Err(crate::comicvine_refusal::cv_refusal_error(resp, "Discover issues fetch").await);
+            }
+            let data: Value = resp.json().await?;
 
             let mut items = data.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             if items.is_empty() { break; }

@@ -852,10 +852,13 @@ async fn fetch_comicvine_lane(db: &Db, client: &Client, volume_id: &str) -> anyh
     let vol_json: serde_json::Value = match crate::metadata_cache::get(db, "comicvine", &vol_full_url).await {
         Some(hit) => hit,
         None => {
-            let resp = client.execute(vol_req).await?;
+            let resp = client.execute(vol_req).await.map_err(crate::comicvine_refusal::without_api_key)?;
             crate::api_usage::log(&db.pool, "comicvine", &vol_url).await;
             if is_cv_rate_limited(resp.status()) {
                 anyhow::bail!("ComicVine rate limited (429/420) on the attached volume fetch");
+            }
+            if crate::comicvine_refusal::is_cv_refusal(resp.status()) {
+                return Err(crate::comicvine_refusal::cv_refusal_error(resp, "attached volume fetch").await);
             }
             let j: serde_json::Value = resp.json().await?;
             crate::metadata_cache::put(db, "comicvine", &vol_full_url, &j).await;
@@ -896,10 +899,13 @@ async fn fetch_comicvine_lane(db: &Db, client: &Client, volume_id: &str) -> anyh
         let json: serde_json::Value = match crate::metadata_cache::get(db, "comicvine", &full_url).await {
             Some(hit) => hit,
             None => {
-                let resp = client.execute(req).await?;
+                let resp = client.execute(req).await.map_err(crate::comicvine_refusal::without_api_key)?;
                 crate::api_usage::log(&db.pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
                 if is_cv_rate_limited(resp.status()) {
                     anyhow::bail!("ComicVine rate limited (429/420) on the attached issues fetch");
+                }
+                if crate::comicvine_refusal::is_cv_refusal(resp.status()) {
+                    return Err(crate::comicvine_refusal::cv_refusal_error(resp, "attached issues fetch").await);
                 }
                 let j: serde_json::Value = resp.json().await?;
                 crate::metadata_cache::put(db, "comicvine", &full_url, &j).await;

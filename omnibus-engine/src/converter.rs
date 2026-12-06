@@ -255,6 +255,45 @@ pub(crate) fn temp_sibling(target: &Path, tag: &str) -> PathBuf {
     target.with_file_name(format!(".{}.{}-{}.tmp", short, tag, &token[..12]))
 }
 
+/// The name a file takes when its own is already taken: "<stem> (copy N).<ext>", the same rule as
+/// the upload route and the importer's signature fix-up (src/lib/utils/unique-path.ts). Never a bare
+/// " (N)": the filename parser reads a trailing bare number as the issue number on scene-style names,
+/// and the Smart Matcher numbers /unmatched files with it ("Saga 054 (2018) (Digital) (1)" parses as #1).
+pub(crate) fn copy_name(file_name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
+    let as_path = Path::new(file_name);
+    let mut name = std::ffi::OsString::new();
+    match (as_path.file_stem(), as_path.extension()) {
+        (Some(stem), Some(ext)) => {
+            name.push(stem);
+            name.push(format!(" (copy {}).", n));
+            name.push(ext);
+        }
+        _ => {
+            name.push(file_name);
+            name.push(format!(" (copy {})", n));
+        }
+    }
+    name
+}
+
+/// How many copy numbers are tried before giving up (the file then keeps the name it has) instead
+/// of searching forever.
+const MAX_COPIES: u32 = 9999;
+
+/// Where `file_name` goes in `dir` without replacing anything: its own name when that is free, else
+/// the first free "(copy N)". Anything at a name counts as taken - a file, a folder, a dangling link.
+/// Used by the move into /unmatched and by the magic fix.
+pub(crate) fn unique_dest(dir: &Path, file_name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let taken = |candidate: &Path| fs::symlink_metadata(candidate).is_ok();
+    let own = dir.join(file_name);
+    if !taken(&own) {
+        return Some(own);
+    }
+    (1..=MAX_COPIES)
+        .map(|n| dir.join(copy_name(file_name, n)))
+        .find(|candidate| !taken(candidate))
+}
+
 /// What an in-place rewrite saw of the file it opened (#301): its size and modified time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
@@ -1967,7 +2006,10 @@ fn should_fix_ext(current_ext: &str, true_ext: &str) -> bool {
 }
 
 /// Renames `path` to match its magic-byte container format when the extension lies
-/// (parity with importer.ts fixMagicNumberSync). Best-effort: any failure returns the path unchanged.
+/// (parity with archive-signature.ts fixMagicNumberSync). Never over a file that already has the
+/// corrected name ("X.cbr" that is really a ZIP, beside a real "X.cbz"): fs::rename replaces it on
+/// Linux and Windows alike, so the corrected file takes " (copy N)" instead. Best-effort: any
+/// failure returns the path unchanged.
 fn fix_magic_extension(path: &Path) -> PathBuf {
     let sig = read_file_signature(path);
     let true_ext = match magic_true_ext(&sig) { Some(e) => e, None => return path.to_path_buf() };
@@ -1975,9 +2017,19 @@ fn fix_magic_extension(path: &Path) -> PathBuf {
     if !should_fix_ext(&current_ext, true_ext) {
         return path.to_path_buf();
     }
-    let corrected = path.with_extension(&true_ext[1..]);
+    let corrected_name = path.with_extension(&true_ext[1..]);
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let Some(corrected) = corrected_name.file_name().and_then(|name| unique_dest(dir, name)) else {
+        log::warn!("[Importer] Detected fake extension ({} -> {}) on {:?}, but no free name to correct it to; leaving it as is.",
+            current_ext, true_ext, path.file_name().unwrap_or_default());
+        return path.to_path_buf();
+    };
     log::info!("[Importer] Detected fake extension ({} -> {}) on {:?}! Renaming to match true signature...",
         current_ext, true_ext, path.file_name().unwrap_or_default());
+    if corrected != corrected_name {
+        log::info!("[Importer] {:?} is already there; keeping both - this one is {:?}.",
+            corrected_name.file_name().unwrap_or_default(), corrected.file_name().unwrap_or_default());
+    }
     match fs::rename(path, &corrected) {
         Ok(_) => corrected,
         Err(_) => path.to_path_buf(),
@@ -3207,6 +3259,97 @@ mod tests {
         assert!(written[1].exists());
         assert!(!dest.join("Disguised.cbr").exists());
 
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    // ==== The magic fix never replaces a file: "X.cbr" that is really a ZIP, beside a real "X.cbz",
+    // was renamed over it (fs::rename replaces an existing file on Linux and Windows alike), and a
+    // batch pack holding both names lost one of them in the watched folder. The corrected file takes
+    // " (copy N)" instead - the importer's fixMagicNumberSync rule, and /unmatched's.
+
+    #[test]
+    fn copy_names_keep_the_extension_last_like_the_upload_route() {
+        let name = |s: &str, n: u32| copy_name(std::ffi::OsStr::new(s), n).to_string_lossy().to_string();
+        assert_eq!(name("Saga 054 (2018) (Digital).cbz", 1), "Saga 054 (2018) (Digital) (copy 1).cbz");
+        assert_eq!(name("Batman 001.cbz", 12), "Batman 001 (copy 12).cbz");
+        assert_eq!(name("archive.tar.gz", 1), "archive.tar (copy 1).gz");
+        assert_eq!(name("README", 2), "README (copy 2)");
+        assert_eq!(name(".hidden", 1), ".hidden (copy 1)");
+    }
+
+    fn magic_fix_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("omnibus_magic_fix_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn magic_fix_keeps_the_file_that_already_has_the_corrected_name() {
+        let dir = magic_fix_dir();
+        let disguised = stored_zip(&[("page1.jpg", b"the disguised one")]);
+        fs::write(dir.join("X.cbr"), &disguised).unwrap();
+        fs::write(dir.join("X.cbz"), b"the real one").unwrap();
+
+        let fixed = fix_magic_extension(&dir.join("X.cbr"));
+
+        assert_eq!(fixed, dir.join("X (copy 1).cbz"), "the corrected file sits beside the one already there");
+        assert_eq!(fs::read(dir.join("X.cbz")).unwrap(), b"the real one", "the file already there is untouched");
+        assert_eq!(fs::read(&fixed).unwrap(), disguised);
+        assert!(!dir.join("X.cbr").exists(), "the lying name is gone");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn magic_fix_takes_the_next_free_copy_number() {
+        let dir = magic_fix_dir();
+        let disguised = stored_zip(&[("page1.jpg", b"the disguised one")]);
+        fs::write(dir.join("X.cbr"), &disguised).unwrap();
+        fs::write(dir.join("X.cbz"), b"the first").unwrap();
+        fs::write(dir.join("X (copy 1).cbz"), b"the second").unwrap();
+
+        let fixed = fix_magic_extension(&dir.join("X.cbr"));
+
+        assert_eq!(fixed, dir.join("X (copy 2).cbz"));
+        assert_eq!(fs::read(dir.join("X.cbz")).unwrap(), b"the first");
+        assert_eq!(fs::read(dir.join("X (copy 1).cbz")).unwrap(), b"the second");
+        assert_eq!(fs::read(&fixed).unwrap(), disguised);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn magic_fix_counts_a_folder_at_the_corrected_name_as_taken() {
+        let dir = magic_fix_dir();
+        let disguised = stored_zip(&[("page1.jpg", b"the disguised one")]);
+        fs::write(dir.join("X.cbr"), &disguised).unwrap();
+        fs::create_dir(dir.join("X.cbz")).unwrap();
+
+        let fixed = fix_magic_extension(&dir.join("X.cbr"));
+
+        assert_eq!(fixed, dir.join("X (copy 1).cbz"));
+        assert!(dir.join("X.cbz").is_dir(), "the folder is left alone");
+        assert_eq!(fs::read(&fixed).unwrap(), disguised);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_pack_holding_both_names_keeps_both_comics() {
+        // The real "X.cbz" lands first; "X.cbr" (ZIP bytes) lands under its own free name, then the
+        // magic fix corrects it to "X.cbz" - the name the first one already has.
+        let real = stored_zip(&[("page1.jpg", b"the real one")]);
+        let disguised = stored_zip(&[("page1.jpg", b"the disguised one")]);
+        let pack = stored_zip(&[("X.cbz", real.as_slice()), ("X.cbr", disguised.as_slice())]);
+
+        let work = magic_fix_dir();
+        let pack_path = work.join("batch.zip");
+        fs::write(&pack_path, &pack).unwrap();
+        let dest = work.join("watched");
+
+        let written = extract_nested_archives(&pack_path, &dest).unwrap();
+
+        assert_eq!(written, vec![dest.join("X.cbz"), dest.join("X (copy 1).cbz")]);
+        assert_eq!(fs::read(dest.join("X.cbz")).unwrap(), real, "the real one is not replaced");
+        assert_eq!(fs::read(dest.join("X (copy 1).cbz")).unwrap(), disguised);
+        assert!(!dest.join("X.cbr").exists());
         fs::remove_dir_all(&work).unwrap();
     }
 

@@ -244,9 +244,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: omnibus-engine
-      - name: Install C build deps (unrar / bzip2 / libwebp)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev pkg-config
+      # The C build deps, plus the archive tools the engine image ships: unrar (multiverse) and unar.
+      # The engine's RAR tests need unrar, and OMNIBUS_REQUIRE_UNRAR fails them if it's missing.
+      - name: Install C build deps + RAR tools (unrar, unar)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev pkg-config unrar unar
       - name: Clippy + Test
+        env:
+          OMNIBUS_REQUIRE_UNRAR: "1"
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test

@@ -4111,8 +4111,7 @@ mod tests {
         // NOTHING from ComicInfo at scan (zip-only reader), leaving series.json as the only evidence.
         // Fixture: tests/fixtures/comicinfo_pack.cbr (real RAR: ComicInfo.xml + one page). Skips when
         // unrar isn't on PATH (CI installs it; the Docker image ships it).
-        if std::process::Command::new("unrar").arg("-?").output().is_err() {
-            eprintln!("skipping: unrar not on PATH");
+        if !crate::converter::test_support::unrar_or_skip() {
             return;
         }
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/comicinfo_pack.cbr");

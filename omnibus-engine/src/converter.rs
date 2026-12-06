@@ -346,6 +346,22 @@ pub(crate) fn replace_if_unchanged(tmp: &Path, path: &Path, opened: FileStamp) -
 pub(crate) mod test_support {
     use std::path::Path;
 
+    /// Whether a test that needs the unrar binary can run. Without unrar on PATH the test is
+    /// skipped (a dev machine may not have it), unless OMNIBUS_REQUIRE_UNRAR is set: CI sets it on
+    /// its engine test steps, so a runner that loses unrar fails the test instead. A skip passes
+    /// silently there - cargo test prints a passing test's output only with --nocapture.
+    pub(crate) fn unrar_or_skip() -> bool {
+        if std::process::Command::new("unrar").arg("-?").output().is_ok() {
+            return true;
+        }
+        assert!(
+            std::env::var_os("OMNIBUS_REQUIRE_UNRAR").is_none(),
+            "unrar is not on PATH, and OMNIBUS_REQUIRE_UNRAR says this run must have it"
+        );
+        eprintln!("skipping: unrar not on PATH");
+        false
+    }
+
     /// Runs `f` with `change` applied to the original right before its rewrite is renamed into
     /// place, the moment Standardize's move lands in #301.
     pub(crate) fn changing_mid_rewrite<R>(change: impl Fn(&Path) + 'static, f: impl FnOnce() -> R) -> R {
@@ -2548,7 +2564,7 @@ mod tests {
 
     #[test]
     fn process_archive_converts_a_rar_named_cbz_into_a_real_cbz_under_the_same_name() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
         std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
         let dir = scratch_dir();
         let src = dir.join("Rar Inside.cbz");
@@ -2995,7 +3011,7 @@ mod tests {
 
     #[test]
     fn remove_pages_from_rar_repacks_as_cbz() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
         // OMNIBUS_CACHE_DIR steers extraction temp; default /config/cache doesn't exist on dev boxes.
         std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
 
@@ -3018,7 +3034,7 @@ mod tests {
 
     #[test]
     fn a_cbr_converts_while_the_pool_is_busy() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
         std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
         let dir = scratch_dir();
         let cbr = dir.join("busy_convert.cbr");
@@ -3032,7 +3048,7 @@ mod tests {
 
     #[test]
     fn pages_come_out_of_a_cbr_while_the_pool_is_busy() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
         std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
         let dir = scratch_dir();
         let cbr = dir.join("busy_pages.cbr");
@@ -3359,17 +3375,13 @@ mod tests {
     // disguise → tests the magic fix), and "notes.txt" junk. Skips when unrar isn't on PATH
     // (CI installs it; the Docker image ships it).
 
-    fn unrar_available() -> bool {
-        Command::new("unrar").arg("-?").output().is_ok()
-    }
-
     fn rar_fixture() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested_pack.cbr")
     }
 
     #[test]
     fn rar_pack_nested_archives_are_listed() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
 
         let listed = list_nested_archives(&rar_fixture()).unwrap();
         assert_eq!(listed.len(), 3, "expected the 3 nested comics, got {:?}", listed);
@@ -3391,7 +3403,7 @@ mod tests {
 
     #[test]
     fn rar_pages_list_and_count_in_natural_order() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
 
         let pages = list_image_entries(&reader_rar_fixture()).unwrap();
         assert_eq!(pages, vec!["01.png", "02.png", "10.png"]);
@@ -3405,7 +3417,7 @@ mod tests {
 
     #[test]
     fn rar_page_extraction_by_index_and_entry() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
 
         // OPDS-PSE index addressing: natural-sort position 2 = "10.png".
         let by_index = extract_page_index_webp(&reader_rar_fixture(), 2, 100, 80.0).unwrap();
@@ -3464,7 +3476,7 @@ mod tests {
 
     #[test]
     fn rar_pack_nested_archives_extract_flatten_and_magic_fix() {
-        if !unrar_available() { eprintln!("skipping: unrar not on PATH"); return; }
+        if !test_support::unrar_or_skip() { return; }
 
         let work = std::env::temp_dir().join(format!("omnibus_rar_nested_{}", uuid::Uuid::new_v4()));
         let dest = work.join("watched");

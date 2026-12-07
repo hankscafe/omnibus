@@ -1,7 +1,7 @@
 // The name-anchoring rule (#203). EXACT twin of omnibus-engine/src/attached_volumes.rs
 // attachment_for_filename tests — keep both in step.
 import { describe, it, expect } from 'vitest';
-import { attachmentForFilename } from '@/lib/utils/attachment-name';
+import { attachmentForFilename, requestedIssueRow } from '@/lib/utils/attachment-name';
 
 const SERIES = 'The Amazing Spider-Man';
 const att96 = { id: 'att96', name: "The Amazing Spider-Man '96", kind: 'ANNUAL' };
@@ -48,5 +48,58 @@ describe('attachmentForFilename', () => {
             .toEqual({ id: 'attTpb', kind: 'COLLECTED', number: '1' });
         expect(attachmentForFilename("The Amazing Spider-Man '96 #001.cbz", SERIES, [{ id: 'x', name: null }, { id: 'y', name: '' }, { id: 'z', name: "The Amazing Spider-Man '96", kind: null }]))
             .toEqual({ id: 'z', kind: 'ANNUAL', number: '1' });
+    });
+});
+
+// 15D: a request that says which lane of its series it is for is answered by that lane's row of its
+// number - the search worker's issue year, the Release Date column and the monitor's sweeps, the
+// calendar all read the row through here. One with no lane is read as before (#255).
+describe('requestedIssueRow: the lane a request is for (15D)', () => {
+    const SERIES = 'Batman';
+    const rows = [
+        // The lanes' rows come first, so the run's own lookup can't pass by luck.
+        { id: 'loose', number: '1', isAnnual: true, attachedVolumeId: null, attachedVolume: null },
+        { id: 'a95', number: '1', isAnnual: true, attachedVolumeId: 'av_95', attachedVolume: { name: "Batman '95", kind: 'ANNUAL' } },
+        { id: 'a96', number: '1', isAnnual: true, attachedVolumeId: 'av_96', attachedVolume: { name: "Batman '96", kind: 'ANNUAL' } },
+        { id: 'owls', number: '1', isAnnual: false, attachedVolumeId: 'av_owls', attachedVolume: { name: 'Batman: The Court of Owls', kind: 'COLLECTED' } },
+        { id: 'arkm', number: '1', isAnnual: false, attachedVolumeId: 'av_arkm', attachedVolume: { name: 'Batman: Ark-M', kind: 'SPECIAL' } },
+        { id: 'run', number: '1', isAnnual: false, attachedVolumeId: null, attachedVolume: null },
+    ];
+    const pick = (name: string, lane?: { isAnnual?: boolean | null; attachedVolumeId?: string | null }) =>
+        requestedIssueRow(rows, '1', name, SERIES, lane)?.id;
+
+    it("takes the run's row for a request in the run", () => {
+        expect(pick('Batman #1', { isAnnual: false, attachedVolumeId: null })).toBe('run');
+    });
+
+    it("takes the annual volume's own row, never another annual volume's", () => {
+        expect(pick('Batman Annual #1', { isAnnual: true, attachedVolumeId: 'av_96' })).toBe('a96');
+        expect(pick('Batman Annual #1', { isAnnual: true, attachedVolumeId: 'av_95' })).toBe('a95');
+    });
+
+    it('takes an annual for an annual asked for before it had a volume', () => {
+        expect(pick('Batman Annual #1', { isAnnual: true, attachedVolumeId: null })).toBe('loose');
+    });
+
+    it("takes a trade's own book, by its lane - its request names no number", () => {
+        expect(pick('Batman: The Court of Owls', { isAnnual: false, attachedVolumeId: 'av_owls' })).toBe('owls');
+    });
+
+    it("takes a Special's row by its lane even when the name (a release's title by now) doesn't name it", () => {
+        expect(pick('Batman 001 (2026) (digital)', { isAnnual: false, attachedVolumeId: 'av_arkm' })).toBe('arkm');
+    });
+
+    it("finds no row when the request's lane has none of its number", () => {
+        expect(requestedIssueRow(rows, '2', 'Batman Annual #2', SERIES, { isAnnual: true, attachedVolumeId: 'av_96' })).toBeUndefined();
+        expect(pick('Batman #1', { isAnnual: false, attachedVolumeId: 'av_gone' })).toBeUndefined();
+    });
+
+    it('reads a request with no lane as before: a Special by its name, else the first row of its number that is no Special', () => {
+        expect(pick('Batman: Ark-M #1')).toBe('arkm');
+        expect(pick('Batman #1')).toBe('loose');
+        expect(pick('Batman #1', { isAnnual: null, attachedVolumeId: 'av_96' })).toBe('loose');
+        // A null flag is no lane, whatever row of its number is listed first.
+        const specialFirst = rows.filter(r => r.id === 'arkm' || r.id === 'run');
+        expect(requestedIssueRow(specialFirst, '1', 'Batman #1', SERIES, { isAnnual: null, attachedVolumeId: null })?.id).toBe('run');
     });
 });

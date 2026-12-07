@@ -1021,6 +1021,67 @@ describe('Cron: BullMQ Worker Router', () => {
         expect(mocks.searchAndDownload.mock.calls.map(c => [c[0], c[2]])).toEqual([['req_out', '2026']]);
     });
 
+    // 15D: a request that says its lane waits for that lane's row of its number. An annual volume's #1
+    // is not the run's #1, nor another annual volume's; a trade's request names no number (beta.014),
+    // so its stored one is read.
+    describe("the sweeps read a request's own lane (15D)", () => {
+        type FindArgs = { where?: { status?: unknown }; select?: Record<string, unknown> } | undefined;
+        const queries = () => (mocks.requestFindMany.mock.calls as unknown as [FindArgs][]).map(c => c[0]);
+        /** Phase 3 asks for UNRELEASED, Phase 3c for NOT_FOUND - by name. */
+        const queryFor = (status: string) => queries().find(a => a?.where?.status === status);
+        /** Phase 3b asks for every parked state at once. */
+        const parkedQuery = () => queries().find(a => ((a?.where?.status as { in?: string[] })?.in ?? []).includes('MANUAL_DDL'));
+        const batman = (issues: Record<string, unknown>[]) => mocks.seriesFindMany.mockResolvedValueOnce([
+            { id: 's1', metadataId: 'v1', name: 'Batman', publisher: 'DC Comics', isManga: false, year: 2011, issues },
+        ]);
+        const run1 = (releaseDate: string) => ({ number: '1', releaseDate, isAnnual: false, attachedVolumeId: null, attachedVolume: null });
+        const annual1 = (volume: string, releaseDate: string) =>
+            ({ number: '1', releaseDate, isAnnual: true, attachedVolumeId: volume, attachedVolume: { name: `Batman ${volume}`, kind: 'ANNUAL' } });
+        const owls1 = { number: '1', releaseDate: '2012-05-09', isAnnual: false, attachedVolumeId: 'av_owls', attachedVolume: { name: 'Batman: The Court of Owls', kind: 'COLLECTED' } };
+
+        it("upgrades an annual volume's UNRELEASED request by its own volume's date, never the run's #1", async () => {
+            mocks.requestFindMany
+                .mockResolvedValueOnce([   // Phase 3: two annual volumes' #1, filed under the series' volume
+                    { id: 'req_96', volumeId: 'v1', activeDownloadName: 'Batman Annual #1', issueNumber: '1', isAnnual: true, attachedVolumeId: 'av_96' },
+                    { id: 'req_95', volumeId: 'v1', activeDownloadName: 'Batman Annual #1', issueNumber: '1', isAnnual: true, attachedVolumeId: 'av_95' },
+                ])
+                .mockResolvedValueOnce([]) // Phase 3b
+                .mockResolvedValueOnce([]); // Phase 3c
+            batman([run1('2011-09-21'), annual1('av_96', '2099-01-01'), annual1('av_95', '1995-06-01')]);
+
+            await runMonitor([]);
+
+            expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'req_96' } }));
+            expect(mocks.searchAndDownload.mock.calls.map(c => [c[0], c[2]])).toEqual([['req_95', '1995']]);
+            // Both waiting passes read each request's number and lane.
+            for (const status of ['UNRELEASED', 'NOT_FOUND']) {
+                expect(queryFor(status)?.select).toEqual(expect.objectContaining({ issueNumber: true, isAnnual: true, attachedVolumeId: true }));
+            }
+        });
+
+        it("re-searches a parked request with its own lane's year: an annual volume's, a trade's by its stored number", async () => {
+            mocks.requestFindMany
+                .mockResolvedValueOnce([]) // Phase 3
+                .mockResolvedValueOnce([   // Phase 3b: parked
+                    { id: 'r_96', volumeId: 'v1', activeDownloadName: 'Batman Annual #1', issueNumber: '1', isAnnual: true, attachedVolumeId: 'av_96', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                    { id: 'r_owls', volumeId: 'v1', activeDownloadName: 'Batman: The Court of Owls', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_owls', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                    // The trade's second book: a name with no number would read as #1.
+                    { id: 'r_owls2', volumeId: 'v1', activeDownloadName: 'Batman: The Court of Owls', issueNumber: '2', isAnnual: false, attachedVolumeId: 'av_owls', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                    { id: 'r_run', volumeId: 'v1', activeDownloadName: 'Batman 001-007 (digital)', issueNumber: '1', isAnnual: false, attachedVolumeId: null, status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                ])
+                .mockResolvedValueOnce([]); // Phase 3c
+            batman([annual1('av_95', '1995-06-01'), annual1('av_96', '1996-06-01'), owls1, { ...owls1, number: '2', releaseDate: '2013-03-13' }, run1('2011-09-21')]);
+
+            await runMonitor([]);
+
+            expect(mocks.searchAndDownload.mock.calls.map(c => [c[0], c[2]])).toEqual([['r_96', '1996'], ['r_owls', '2012'], ['r_owls2', '2013'], ['r_run', '2011']]);
+            expect(parkedQuery()?.select).toEqual(expect.objectContaining({ issueNumber: true, isAnnual: true, attachedVolumeId: true }));
+            expect(mocks.seriesFindMany).toHaveBeenCalledWith(expect.objectContaining({
+                select: expect.objectContaining({ name: true, issues: { select: expect.objectContaining({ isAnnual: true, attachedVolumeId: true }) } }),
+            }));
+        });
+    });
+
     // The 5-second gap between searches is kept here, as each search STARTS — not handed out as a
     // delay when it is queued, where no priority could overtake it.
     it('waits for its turn in the 5-second search spacing before asking the engine to search', async () => {
@@ -1178,6 +1239,44 @@ describe('Cron: BullMQ Worker Router', () => {
 
         it("keeps the run's year for the run's own #1", async () => {
             expect(await searchYearFor('Absolute Batman #1')).toBe('2024');
+        });
+    });
+
+    // 15D: the search year of a request that says its lane is its lane's row's - an annual volume's
+    // own year, a trade's (whose name carries no number since beta.014: its stored one is read).
+    describe("the requested issue's year: the lane a request is for (15D)", () => {
+        const searchYearFor = async (req: Record<string, unknown>) => {
+            initWorker();
+            mocks.requestFindUnique.mockResolvedValue({ id: 'req_ln', status: 'PENDING', volumeId: '796', metadataSource: 'COMICVINE', failedLinks: '[]', ...req });
+            mocks.seriesFindFirst.mockResolvedValue({ id: 's1', name: 'Batman', metadataId: '796', metadataSource: 'COMICVINE', year: 2011 });
+            mocks.issueCount.mockResolvedValue(1);
+            mocks.issueFindMany.mockResolvedValue([
+                // The lanes' rows first, so the run's own lookup can't pass by luck.
+                { number: '1', releaseDate: '1995-06-01', isAnnual: true, attachedVolumeId: 'av_95', attachedVolume: { name: "Batman '95", kind: 'ANNUAL' } },
+                { number: '1', releaseDate: '1996-06-01', isAnnual: true, attachedVolumeId: 'av_96', attachedVolume: { name: "Batman '96", kind: 'ANNUAL' } },
+                { number: '1', releaseDate: '2012-05-09', isAnnual: false, attachedVolumeId: 'av_owls', attachedVolume: { name: 'Batman: The Court of Owls', kind: 'COLLECTED' } },
+                { number: '1', releaseDate: '2011-09-21', isAnnual: false, attachedVolumeId: null, attachedVolume: null },
+            ]);
+            mocks.engineFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: false }) });
+            await mocks.workerCb.current({
+                id: 'job_lane_year',
+                data: { type: 'SEARCH_AND_DOWNLOAD', requestId: 'req_ln', name: req.activeDownloadName, year: '2011', isManga: false, skipIndexers: false },
+                updateProgress: vi.fn()
+            });
+            const searchCall = mocks.engineFetch.mock.calls.find((c: any[]) => String(c[0]).includes('/api/automation/search'));
+            return JSON.parse(searchCall![1].body).year;
+        };
+
+        it("asks the engine for an annual volume's own year", async () => {
+            expect(await searchYearFor({ activeDownloadName: 'Batman Annual #1', issueNumber: '1', isAnnual: true, attachedVolumeId: 'av_96' })).toBe('1996');
+        });
+
+        it("asks for a trade's own year, by its stored number - its name has none", async () => {
+            expect(await searchYearFor({ activeDownloadName: 'Batman: The Court of Owls', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_owls' })).toBe('2012');
+        });
+
+        it("keeps the run's year for the run's request, whatever the annuals listed first", async () => {
+            expect(await searchYearFor({ activeDownloadName: 'Batman #1', issueNumber: '1', isAnnual: false, attachedVolumeId: null })).toBe('2011');
         });
     });
 

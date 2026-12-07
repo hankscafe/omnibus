@@ -19,7 +19,7 @@ import { WATCHED_DIR, isInsideLibraryRoot } from '@/lib/utils/paths';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { deleteUsenetSource } from '@/lib/utils/usenet-cleanup';
 import { issueFileName, issuePaddingFromSetting, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
-import { ANNUAL_FILE_PATTERN, SPECIAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
+import { ANNUAL_FILE_PATTERN, SPECIAL_FILE_PATTERN, filePatternForIssue, seriesTokenForIssue } from '@/lib/utils/file-pattern';
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { readZipEntryNames } from '@/lib/utils/archive-pages';
 import { fixMagicNumberSync, signatureComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
@@ -155,6 +155,43 @@ async function attachedVolumeNames(ids: (string | null | undefined)[]): Promise<
     } catch {
         return new Map();
     }
+}
+
+/** One of the series' attached volumes, as the importer files into it. */
+type LaneVolume = { id: string; kind: string; name: string | null; metadataSource: string | null };
+type LaneRow = { number: string; isAnnual?: boolean | null; attachedVolumeId?: string | null };
+
+/**
+ * 15D: the attached volume a download is filed in because its request asked for it - an annual volume's
+ * issue, a Special's or a trade's book (request-lane.ts) - when the file says nothing against that; else
+ * null, and the download is filed by what it says of itself, as before. Against it: a number other than
+ * the request's; a ComicInfo issue id of one of the series' rows outside the lane; another Special, by
+ * its id or its name; an Annual sign, for a Special's or a trade's book. An annual volume needs more - the
+ * file must say it is an annual (an Annual sign, or a name that starts with the volume's own: the #203
+ * name rule), since a plain "#3" is most likely the run's - and a row of its number to fill.
+ */
+function laneToFile(o: {
+    volume: LaneVolume | null;
+    request: { isAnnual?: boolean | null; attachedVolumeId?: string | null };
+    requestedNum: string | null;
+    issueNum: string;
+    idRow: LaneRow | null;
+    annualSign: boolean;
+    specialId: string | null;
+    names: string[];
+    seriesName: string;
+    rows: LaneRow[];
+}): LaneVolume | null {
+    const v = o.volume;
+    if (!v || !o.requestedNum || !isSameIssue(o.requestedNum, o.issueNum)) return null;
+    if (o.idRow && !rowInRequestLane(o.idRow, o.request)) return null;
+    if (o.specialId && o.specialId !== v.id) return null;
+    if (v.kind === 'ANNUAL') {
+        const sign = o.annualSign || o.names.some(n => attachmentForFilename(n, o.seriesName, [v]) !== null);
+        const row = o.rows.some(r => r.attachedVolumeId === v.id && isSameIssue(r.number, o.issueNum));
+        return sign && row ? v : null;
+    }
+    return o.annualSign ? null : v;
 }
 
 // Whether a download's own ComicInfo issue id says it is a DIFFERENT issue than this row: both ids
@@ -949,11 +986,34 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             ? (attachmentForFilename(req.activeDownloadName || '', series?.name || '', specialLanes)
                 ?? attachmentForFilename(rawFileName, series?.name || '', specialLanes))
             : null;
-    const specialLane = specialMatch ? specialLanes.find(a => a.id === specialMatch.id) ?? null : null;
+    const fileSpecialLane = specialMatch ? specialLanes.find(a => a.id === specialMatch.id) ?? null : null;
     const issueNum = xmlMeta?.number || specialMatch?.number || fallbackNum;
     if (!xmlMeta?.number && !specialMatch?.number && !nameNum && requestedNum) {
         Logger.log(`[Importer] ${rawFileName} carries no issue number of its own; filing it as the requested #${requestedNum}.`, 'info');
     }
+
+    // 15D: the request's own lane, when it asked for one of the series' attached volumes - an annual
+    // volume's issue, a Special's or a trade's book - is where the download goes, unless the file says
+    // otherwise (laneToFile). Before, an annual filled the first annual of its number, a Special whose
+    // release title didn't name it and a trade filled the run's issue of their number.
+    const requestVolume = series?.id && req.attachedVolumeId
+        ? (await prisma.attachedVolume.findMany({
+            where: { id: { in: [req.attachedVolumeId] }, seriesId: series.id },
+            select: { id: true, kind: true, name: true, metadataSource: true },
+        }).catch(() => [] as LaneVolume[])).find(v => v.id === req.attachedVolumeId) ?? null
+        : null;
+    const idRow = embeddedIssueId
+        ? seriesRows.find(r => r.metadataId === embeddedIssueId && r.metadataSource === xmlMeta?.metadataSource) ?? null
+        : null;
+    const laneVolume = laneToFile({
+        volume: requestVolume, request: req, requestedNum, issueNum, idRow,
+        annualSign: isAnnualImport, specialId: specialMatch?.id ?? null,
+        names: [req.activeDownloadName || '', rawFileName], seriesName: series?.name || '', rows: seriesRows,
+    });
+    const annualLane = laneVolume?.kind === 'ANNUAL' ? laneVolume : null;
+    const collectedLane = laneVolume?.kind === 'COLLECTED' ? laneVolume : null;
+    const specialLane = laneVolume?.kind === 'SPECIAL' ? laneVolume : fileSpecialLane;
+    const annualName = isAnnualImport || !!annualLane;
 
     // #243: {IssueYear} is THIS issue's year - its release date in the library (the year
     // Standardize writes), else the file's own ComicInfo <Year>, else the series year. A monitored
@@ -961,15 +1021,21 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     // same identity as the dedupe below: number + annual domain.
     let issueReleaseDate: string | null = null;
     if (series?.id) {
-        issueReleaseDate = seriesRows.find(r => (specialLane
-            ? r.attachedVolumeId === specialLane.id
+        const fileLane = specialLane ?? annualLane ?? collectedLane;
+        issueReleaseDate = seriesRows.find(r => (fileLane
+            ? r.attachedVolumeId === fileLane.id
             : ((r.isAnnual ?? false) === isAnnualImport) && !isNonAnnualLaneRow(r))
             && isSameIssue(r.number, issueNum))?.releaseDate ?? null;
     }
-    const filePatToUse = specialLane ? SPECIAL_FILE_PATTERN : isAnnualImport ? ANNUAL_FILE_PATTERN : (isManga ? mangaFilePattern : filePattern);
+    // A trade's book is named the way Standardize names one (file-pattern.ts): the collected pattern, and
+    // a local edition's own name for {Series}.
+    const filePatToUse = collectedLane
+        ? filePatternForIssue({ isCollected: true, filePattern, collectedFilePattern: config.collected_file_naming_pattern || null })
+        : specialLane ? SPECIAL_FILE_PATTERN : annualName ? ANNUAL_FILE_PATTERN : (isManga ? mangaFilePattern : filePattern);
     const newFileName = issueFileName(filePatToUse, {
         ...seriesValues,
         ...(specialLane?.name?.trim() ? { series: specialLane.name.trim() } : {}),
+        ...(collectedLane ? { series: seriesTokenForIssue({ isCollected: true, attachmentSource: collectedLane.metadataSource, attachmentName: collectedLane.name, seriesName: seriesNameFromMeta }) } : {}),
         issueNumber: issueNum,
         releaseDate: issueReleaseDate,
         comicInfoYear: xmlMeta?.issueYear,
@@ -998,10 +1064,30 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
       const allSeriesIssues = series?.id ? await prisma.issue.findMany({ where: { seriesId: series.id } }) : [];
       // A Special's download fills its lane's own row; anything else never takes a Special's row
       // (#255). Not found: a new row, unbound, which the lane's name claim then binds. Nor a
-      // collected edition's book: a run download is never "Vol. 1" of a trade.
-      const sameNumberRow = specialLane
-          ? allSeriesIssues.find(i => i.attachedVolumeId === specialLane.id && isSameIssue(i.number, issueNum))
-          : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !isNonAnnualLaneRow(i) && isSameIssue(i.number, issueNum));
+      // collected edition's book: a run download is never "Vol. 1" of a trade. 15D: a download its
+      // request's lane claims (laneToFile) fills that annual volume's or that trade's own row.
+      const laneVolumeId = (annualLane ?? collectedLane)?.id;
+      const sameNumberRow = laneVolumeId
+          ? allSeriesIssues.find(i => i.attachedVolumeId === laneVolumeId && isSameIssue(i.number, issueNum))
+          : specialLane
+              ? allSeriesIssues.find(i => i.attachedVolumeId === specialLane.id && isSameIssue(i.number, issueNum))
+              : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !isNonAnnualLaneRow(i) && isSameIssue(i.number, issueNum));
+      // A trade's book with no row of its own in the series (an edition kept as its own series, a book
+      // removed since) has nothing to fill: the run's issue of its number is not it. A person attaches it.
+      if (collectedLane && !sameNumberRow) {
+          const downloadAt = unwrappedFrom ?? actualSourceFile;
+          const wanted = laneLabel(req, issueNum, collectedLane.name);
+          const where = series?.name ?? 'the series';
+          Logger.log(`[Importer] Not filing ${path.basename(downloadAt)}: ${wanted} has no entry in ${where} to file it under. The download stays where it is.`, 'warn');
+          await prisma.request.update({
+              where: { id: requestId },
+              data: {
+                  status: 'NEEDS_REVIEW',
+                  statusNote: `${wanted} has no entry in ${where} to file this download under, so it wasn't filed: attach it in the Smart Matcher. It is still at ${downloadAt}.`,
+              },
+          });
+          return false;
+      }
       const rowFileOnDisk = !!sameNumberRow?.filePath && fs.existsSync(sameNumberRow.filePath);
       // Never orphan a file the library has: a row whose file is still on disk is filled by a
       // download that says it is ANOTHER issue (its ComicInfo id, same provider) only at the cost

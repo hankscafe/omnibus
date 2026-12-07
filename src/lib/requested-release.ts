@@ -2,11 +2,17 @@
 // date. The Series Monitor's upgrade sweep (queue.ts, Phase 3) moves a request on by that date, its
 // fresh-release pass (Phase 3c) re-searches a just-released NOT_FOUND one by it, and Request Management
 // shows it, so all three find the row here.
+// 15D: a request that says its lane waits for that lane's row of its number (requestedIssueRow), and
+// its stored number comes before its name - which a download overwrites, and which a collected
+// edition's request no longer carries (" #N" is off a trade's own title since v1.4.12-beta.014).
 import { prisma } from '@/lib/db';
 import { extractIssueNumber } from '@/lib/utils/issue-parser';
 import { requestedIssueRow } from '@/lib/utils/attachment-name';
 
-type WaitingRequest = { id: string; volumeId: string | null; activeDownloadName: string | null };
+type WaitingRequest = {
+    id: string; volumeId: string | null; activeDownloadName: string | null;
+    issueNumber?: string | null; isAnnual?: boolean | null; attachedVolumeId?: string | null;
+};
 
 /** Calendar fix A (beta.040): for this long after its release, a request for an issue no source had yet
  *  (NOT_FOUND) is searched again on every Series Monitor run (queue.ts, Phase 3c). GetComics and the
@@ -28,6 +34,12 @@ export function releasedWithinDays(releaseDate: string | null | undefined, days:
     return released >= since;
 }
 
+/** The issue a waiting request is for: its stored number (#240), else the one its name carries - the
+ *  unified utility, negative-number aware. The monitor's parked sweep reads it the same way. */
+export function waitingIssueNumber(req: { issueNumber?: string | null; activeDownloadName?: string | null }): string {
+    return (req.issueNumber || '').trim() || extractIssueNumber(req.activeDownloadName || '');
+}
+
 export async function requestedIssueRows(requests: WaitingRequest[]) {
     // Only the series these requests name, each issue projected to what the lookup needs - never the
     // whole library nested under every series.
@@ -37,7 +49,7 @@ export async function requestedIssueRows(requests: WaitingRequest[]) {
             where: { OR: [{ metadataId: { in: volumeIds } }, { id: { in: volumeIds } }] },
             select: {
                 id: true, metadataId: true, name: true, publisher: true, isManga: true,
-                issues: { select: { number: true, releaseDate: true, attachedVolumeId: true, attachedVolume: { select: { name: true, kind: true } } } }
+                issues: { select: { number: true, releaseDate: true, isAnnual: true, attachedVolumeId: true, attachedVolume: { select: { name: true, kind: true } } } }
             }
         })
         : [];
@@ -45,13 +57,13 @@ export async function requestedIssueRows(requests: WaitingRequest[]) {
     type Series = (typeof seriesList)[number];
     const found = new Map<string, { series: Series; row: Series['issues'][number] }>();
     for (const req of requests) {
-        // Unified utility (negative-number aware).
-        const number = extractIssueNumber(req.activeDownloadName || '');
+        const number = waitingIssueNumber(req);
         if (isNaN(parseFloat(number))) continue;
         const series = seriesList.find(s => s.metadataId === req.volumeId || s.id === req.volumeId);
         if (!series) continue;
-        // #255: the Special's own row when the request names one (search worker twin).
-        const row = requestedIssueRow(series.issues, number, req.activeDownloadName || '', series.name || '');
+        // #255: the Special's own row when the request names one (search worker twin); 15D: the
+        // request's own lane's row when it says one.
+        const row = requestedIssueRow(series.issues, number, req.activeDownloadName || '', series.name || '', req);
         if (row) found.set(req.id, { series, row });
     }
     return found;

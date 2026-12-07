@@ -15,9 +15,9 @@ import { writeUnlessClosed } from '@/lib/request-guard';
 import packageJson from '../../package.json';
 import { getErrorMessage } from '@/lib/utils/error';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
-import { isSameIssue, extractIssueNumber } from '@/lib/utils/issue-parser';
+import { isSameIssue } from '@/lib/utils/issue-parser';
 import { requestedIssueRow } from '@/lib/utils/attachment-name';
-import { requestedIssueRows, releasedWithinDays, FRESH_RELEASE_DAYS, FRESH_RETRY_HOURS } from '@/lib/requested-release';
+import { requestedIssueRows, waitingIssueNumber, releasedWithinDays, FRESH_RELEASE_DAYS, FRESH_RETRY_HOURS } from '@/lib/requested-release';
 import { issueNumberOf, settleDuplicateOnLink } from '@/lib/request-dedupe';
 import { rowInRequestLane, RUN_LANE } from '@/lib/request-lane';
 import { processPageSweepChunk } from '@/lib/pages/page-sweep';
@@ -277,15 +277,18 @@ export function initWorker() {
                                 }
 
                                 const cleanReqName = (freshReq.activeDownloadName || name).replace(/\.\w+$/, '');
-                                const issueNumMatch = cleanReqName.match(/(?:#|issue\s*#?|ch(?:apter)?\s*\.?)\s*0*(-?\d+(?:\.\d+)?[a-zA-Z]?)/i);
-                                if (issueNumMatch) {
+                                // The stored number (#240) first: a trade's request names none (15D).
+                                const requestedNumber = issueNumberOf({ issueNumber: freshReq.issueNumber, activeDownloadName: cleanReqName });
+                                if (requestedNumber) {
                                     const allSeriesIssues = await prisma.issue.findMany({
                                         where: { seriesId: localSeries.id },
                                         include: { attachedVolume: { select: { name: true, kind: true } } }
                                     });
                                     // #255: a Special's request carries the parent's volume — its "#1" is the
                                     // Special's row, not the run's #1 (whose year would make the search drop it).
-                                    const issueSkeleton = requestedIssueRow(allSeriesIssues, issueNumMatch[1], cleanReqName, localSeries.name || '');
+                                    // 15D: and a request that says its lane - an annual volume's, a trade's - its
+                                    // lane's row.
+                                    const issueSkeleton = requestedIssueRow(allSeriesIssues, requestedNumber, cleanReqName, localSeries.name || '', freshReq);
                                     if (issueSkeleton && issueSkeleton.releaseDate) {
                                         requestedIssueReleaseDate = issueSkeleton.releaseDate;
                                         const parsedIssueYear = issueSkeleton.releaseDate.split('-')[0];
@@ -1090,9 +1093,10 @@ export function initWorker() {
                     // Phase 3 -- UNRELEASED upgrade sweep: a request moves on once its issue's release
                     // date has passed (requested-release.ts finds the issue - the date Request Management
                     // shows). Queried AFTER the candidate loop so this-tick creations/upgrades are reflected.
+                    // 15D: with each request's number and lane, so an annual's waits for its own row.
                     const unreleasedRequests = await prisma.request.findMany({
                         where: { status: 'UNRELEASED' },
-                        select: { id: true, volumeId: true, activeDownloadName: true }
+                        select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, isAnnual: true, attachedVolumeId: true }
                     });
                     const waitingRows = await requestedIssueRows(unreleasedRequests);
                     for (const req of unreleasedRequests) {
@@ -1132,7 +1136,7 @@ export function initWorker() {
                             updatedAt: { lt: awaitingCutoff },
                             OR: [{ snoozedUntil: null }, { snoozedUntil: { lt: nowTs } }]
                         },
-                        select: { id: true, volumeId: true, activeDownloadName: true, status: true, retryCount: true, downloadLink: true }
+                        select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, isAnnual: true, attachedVolumeId: true, status: true, retryCount: true, downloadLink: true }
                     })).filter(r =>
                         r.status !== 'STALLED'
                         || (r.retryCount || 0) >= 3
@@ -1142,16 +1146,21 @@ export function initWorker() {
                     const awaitingSeries = awaitingVolIds.length
                         ? await prisma.series.findMany({
                             where: { OR: [{ metadataId: { in: awaitingVolIds } }, { id: { in: awaitingVolIds } }] },
-                            select: { id: true, metadataId: true, publisher: true, isManga: true, year: true, issues: { select: { number: true, releaseDate: true } } }
+                            select: {
+                                id: true, metadataId: true, name: true, publisher: true, isManga: true, year: true,
+                                issues: { select: { number: true, releaseDate: true, isAnnual: true, attachedVolumeId: true, attachedVolume: { select: { name: true, kind: true } } } }
+                            }
                         })
                         : [];
                     for (const req of parkedRequests) {
                         const s = awaitingSeries.find(x => x.metadataId === req.volumeId || x.id === req.volumeId);
-                        const reqNum = parseFloat(extractIssueNumber(req.activeDownloadName || ""));
                         // Prefer the matched issue's release year for a tighter search; fall back to the series year.
+                        // 15D: the issue is found the way the upgrade sweep finds it (requested-release.ts) - its
+                        // stored number, its lane's row (an annual volume's, a trade's), a Special by its name.
+                        const reqNum = waitingIssueNumber(req);
                         let searchYear = s?.year ? String(s.year) : "";
-                        if (s && !isNaN(reqNum)) {
-                            const skel = s.issues.find((i: any) => parseFloat(i.number) === reqNum);
+                        if (s && !isNaN(parseFloat(reqNum))) {
+                            const skel = requestedIssueRow(s.issues, reqNum, req.activeDownloadName || "", s.name || "", req);
                             if (skel?.releaseDate) searchYear = skel.releaseDate.split('-')[0];
                         }
                         // Reset retryCount so a fresh find gets the cron's full download-retry budget.
@@ -1178,7 +1187,7 @@ export function initWorker() {
                             updatedAt: { lt: freshCutoff, gte: awaitingCutoff },
                             OR: [{ snoozedUntil: null }, { snoozedUntil: { lt: nowTs } }]
                         },
-                        select: { id: true, volumeId: true, activeDownloadName: true }
+                        select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, isAnnual: true, attachedVolumeId: true }
                     });
                     // The issue's own row (Specials included) gives the release date and the search year;
                     // a request with no row in the library, or no date, stays on the slow cadence.

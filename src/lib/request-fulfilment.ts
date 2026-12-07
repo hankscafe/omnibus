@@ -21,6 +21,10 @@
 // provider's id the series stores (Series.cvId / metronId), or by the local id older rows carry. A
 // request with no series id (volumeId "0": a MyAnimeList or AniList import) can't be tied to anything.
 //
+// 15D: a request that says its lane (request-lane.ts) - the run, an annual volume, a trade's or a
+// Special's book - is owned by that lane's own issue, and named after it; its name, which a download
+// overwrites with the release's title, is read only for a request with no lane.
+//
 // 15C: what the rule can't tie, an admin can. A loose file's Accept in the Smart Matcher lists the
 // open requests (pickableRequests) and the match closes the ones the admin ticks along with the rest;
 // a request with no series id is filed under the volume just matched.
@@ -33,6 +37,7 @@ import { isSameIssue } from '@/lib/utils/issue-parser';
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { ownedCoverageBySeries } from '@/lib/coverage-ownership';
 import { issueNumberOf } from '@/lib/request-dedupe';
+import { laneLabel, rowInRequestLane, RUN_LANE } from '@/lib/request-lane';
 import { dropQueuedSearches } from '@/lib/request-search-jobs';
 import { COMPLETABLE_STATUSES, WAITING_STATUSES } from '@/lib/request-status';
 import type { PickableRequestRow } from '@/types/api/admin';
@@ -76,12 +81,14 @@ type SeriesRow = Prisma.SeriesGetPayload<{ select: typeof SERIES_FIELDS }>;
 
 const REQUEST_FIELDS = {
     id: true, userId: true, status: true, volumeId: true, metadataSource: true, issueNumber: true,
+    isAnnual: true, attachedVolumeId: true,
     activeDownloadName: true, imageUrl: true, user: { select: { username: true, email: true } },
 } as const;
 type Candidate = Prisma.RequestGetPayload<{ select: typeof REQUEST_FIELDS }>;
 
-/** `special`: the Special's own volume name, when the request was for one (#255) - it names the alert. */
-type Closing = { req: Candidate; series: SeriesRow; number: string; annual: boolean; special?: string };
+/** `volume`: the attached volume the request was for, by its own name - a Special's (#255), or (15D) the
+ *  lane a request said: an annual volume's, a trade's. It names the alert. */
+type Closing = { req: Candidate; series: SeriesRow; number: string; annual: boolean; volume?: { id: string; name: string } };
 type Via = 'match' | 'monitor';
 
 /** 15C: the requests an admin ticked in the Smart Matcher's picker, who they are, and the volume the
@@ -156,11 +163,13 @@ async function findFulfilled(where: Prisma.RequestWhereInput, statuses: readonly
         select: { seriesId: true, name: true, attachedVolume: { select: { name: true } } },
     });
     const coverage = await ownedCoverageBySeries({ seriesId: { in: seriesIds } });
-    // #255: each series' Specials, by name - a Special's request names the Special, not the series.
-    const specials = await prisma.attachedVolume.findMany({
-        where: { seriesId: { in: seriesIds }, kind: 'SPECIAL' },
+    // Each series' attached volumes: #255, its Specials by name - a Special's request names the Special,
+    // not the series; 15D, the one a request's lane names, by its own name for the alert.
+    const volumes = await prisma.attachedVolume.findMany({
+        where: { seriesId: { in: seriesIds } },
         select: { id: true, seriesId: true, name: true, kind: true },
     });
+    const specials = volumes.filter(a => a.kind === 'SPECIAL');
     const specialsOf = new Map<string, typeof specials>();
     for (const a of specials) specialsOf.set(a.seriesId, [...(specialsOf.get(a.seriesId) ?? []), a]);
 
@@ -189,12 +198,22 @@ async function findFulfilled(where: Prisma.RequestWhereInput, statuses: readonly
         }
         for (const s of seriesRows) {
             if (hit || !seriesAnswers(s, source, req.volumeId)) continue;
+            // 15D: a request that says its lane is owned by that lane's issue: the run's (or an owned
+            // collected edition's reprint of it), an annual volume's, a trade's or a Special's own book.
+            if (typeof req.isAnnual === 'boolean') {
+                const owned = (filesOf.get(s.id) ?? []).some(f => rowInRequestLane(f, req) && isSameIssue(f.number, number))
+                    || (rowInRequestLane(RUN_LANE, req) && (coverage.get(s.id) ?? []).some(n => isSameIssue(n, number)));
+                const lane = volumes.find(a => a.id === req.attachedVolumeId);
+                const laneName = (lane?.name ?? '').trim();
+                if (owned) hit = { req, series: s, number, annual: req.isAnnual, volume: lane && laneName ? { id: lane.id, name: laneName } : undefined };
+                continue;
+            }
             // A request named after one of the series' Specials is owned by that Special's own issue alone.
             const special = attachmentForFilename(name, s.name, specialsOf.get(s.id) ?? []);
             if (special) {
                 const owned = (filesOf.get(s.id) ?? []).some(f => f.attachedVolumeId === special.id && isSameIssue(f.number, number));
                 const specialName = (specials.find(a => a.id === special.id)?.name ?? '').trim();
-                if (owned) hit = { req, series: s, number, annual: false, special: specialName || undefined };
+                if (owned) hit = { req, series: s, number, annual: false, volume: specialName ? { id: special.id, name: specialName } : undefined };
                 continue;
             }
             const kind = requestKind(name, s, collectedNamesOf.get(s.id) ?? []);
@@ -277,9 +296,12 @@ async function closePicked(picked: Picked, closedByRule: Set<string>): Promise<C
     return open;
 }
 
-const labelOf = (c: Closing) => c.special ? `${c.special} #${c.number}` : `${c.annual ? 'Annual ' : ''}#${c.number}`;
-/** "Batman Annual #1", or a Special's own "Absolute Batman: Ark-M #1" (its label already names it). */
-const fullLabelOf = (c: Closing) => c.special ? labelOf(c) : `${c.series.name} ${labelOf(c)}`;
+const labelOf = (c: Closing) => c.volume
+    ? laneLabel({ isAnnual: c.annual, attachedVolumeId: c.volume.id }, c.number, c.volume.name)
+    : `${c.annual ? 'Annual ' : ''}#${c.number}`;
+/** "Batman Annual #1", or a volume's own "Absolute Batman: Ark-M #1", "Batman '96 Annual #1", "Batman: The
+ *  Court of Owls #1" (its label already names it). */
+const fullLabelOf = (c: Closing) => c.volume ? labelOf(c) : `${c.series.name} ${labelOf(c)}`;
 const inOrder = (a: Closing, b: Closing) =>
     a.series.name.localeCompare(b.series.name)
     || Number(a.annual) - Number(b.annual)
@@ -364,8 +386,9 @@ export async function closeRequestsFulfilledBySeries(seriesId: string, picked?: 
  * 15C: what the Smart Matcher's request picker offers on a loose file's Accept - every request still
  * waiting for its issue (COMPLETABLE_STATUSES, as Mark completed), the matched volume's own first (by
  * the keys its series answers to, or the volume's own before it is in the library), and of those the
- * ones for the file's number marked to start ticked. By the number alone: a request stores no lane
- * (15D), so an annual's request reads as the run's issue of its number - the admin unticks it.
+ * ones for the file's number marked to start ticked. By the number alone: the picker doesn't know which
+ * lane of the series the file is in, so an annual's request reads as the run's issue of its number - the
+ * admin unticks it.
  */
 export async function pickableRequests(volume: { metadataSource: string; volumeId: string }, number: string | null): Promise<PickableRequestRow[]> {
     const s = await prisma.series.findUnique({

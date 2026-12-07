@@ -15,6 +15,7 @@
 //   - among several matches the most specific name wins (most tokens, then longest);
 //   - the number is parsed with the attachment's name as the series hint.
 import { describeIssueFromFilename, isSameIssue, stripSeriesPrefix } from '@/lib/utils/issue-parser';
+import { rowInRequestLane, type RequestLane } from '@/lib/request-lane';
 
 export interface AttachmentNameRef { id: string; name?: string | null; kind?: string | null }
 export interface AttachmentFileMatch { id: string; kind: string; number: string }
@@ -43,6 +44,7 @@ export function attachmentForFilename(fileName: string, seriesName: string, atta
 
 export interface LaneIssueRow {
     number: string;
+    isAnnual?: boolean | null;
     attachedVolumeId?: string | null;
     attachedVolume?: { name?: string | null; kind?: string | null } | null;
 }
@@ -54,7 +56,11 @@ export interface LaneIssueRow {
 // The search worker's issue-year lookup and the Series Monitor's UNRELEASED upgrade (queue.ts) both
 // read the requested issue's release date through this; the importer makes the same choice, with
 // the downloaded file's own ComicInfo id first.
-export function requestedIssueRow<T extends LaneIssueRow>(rows: T[], number: string, requestName: string, seriesName: string): T | undefined {
+// 15D: a request that says its lane (request-lane.ts) is answered by that lane's row of its number,
+// whatever its name says - by now a download may have written a release's title over it, and a
+// trade's request names no number at all. One with no lane is read by its name, as above.
+export function requestedIssueRow<T extends LaneIssueRow>(rows: T[], number: string, requestName: string, seriesName: string, lane?: Partial<RequestLane>): T | undefined {
+    if (lane && typeof lane.isAnnual === 'boolean') return rows.find(r => isSameIssue(r.number, number) && rowInRequestLane(r, lane));
     const specials = new Map<string, AttachmentNameRef>();
     for (const r of rows) {
         if (r.attachedVolumeId && r.attachedVolume?.kind === 'SPECIAL') {

@@ -757,7 +757,7 @@ describe('File System: Importer Engine', () => {
     // is, while that request waits for a person instead of reading as done.
     describe('#291: the number a download is filed under', () => {
         const LINK = 'https://getcomics.org/dls/bellatrix';
-        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}) => {
+        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}, opts?: { sourcePathOverride?: string }) => {
             mocks.findUniqueRequest.mockResolvedValueOnce({
                 id: 'req_1', status: 'DOWNLOADING', volumeId: 'cv_123', createdAt: new Date(), ...req,
             });
@@ -770,7 +770,7 @@ describe('File System: Importer Engine', () => {
             mocks.updateManyRequest.mockClear();
             notifierSendAlert.mockClear();
             loggerLog.mockClear();
-            const result = await Importer.importRequest('req_1');
+            const result = await Importer.importRequest('req_1', opts);
             // Every request status this import set, by request id (one update or many).
             const closed: Record<string, { status: string; statusNote?: string }> = {};
             for (const [arg] of mocks.updateRequest.mock.calls as any[]) {
@@ -972,6 +972,181 @@ describe('File System: Importer Engine', () => {
                     req_1: expect.objectContaining({ status: 'COMPLETED' }),
                     req_2: expect.objectContaining({ status: 'NEEDS_REVIEW' }),
                     req_3: expect.objectContaining({ status: 'COMPLETED' }),
+                });
+            });
+
+            // 15D, filing: the request's lane picks the row a download fills when the file says
+            // nothing against it - an annual volume's row over the first annual of its number, a
+            // Special's or a trade's book over the run's issue. A file that says otherwise (its
+            // ComicInfo names another issue, an Annual sign on a trade) is filed as what it is.
+            describe('filing in the lane its request asked for', () => {
+                type Volume = { id: string; kind: string; name: string; metadataSource?: string; seriesId?: string };
+                const laneVolumes = async (volumes: Volume[]) => {
+                    const { prisma } = await import('@/lib/db');
+                    (prisma.attachedVolume.findMany as any).mockImplementation(async (q: any) =>
+                        q?.where?.kind
+                            ? volumes.filter(v => v.kind === q.where.kind)
+                            : volumes.filter(v => (!q?.where?.id?.in || q.where.id.in.includes(v.id))
+                                && (!q?.where?.seriesId || (v.seriesId ?? 'series_1') === q.where.seriesId)).map(v => ({ metadataSource: 'COMICVINE', ...v })));
+                };
+                const libraryRows = async (rows: Record<string, unknown>[]) => {
+                    const { prisma } = await import('@/lib/db');
+                    (prisma.issue.findMany as any).mockResolvedValue(rows);
+                    (prisma.issue.update as any).mockClear();
+                    vi.mocked(fs.copy).mockClear();
+                };
+                const filled = async () => {
+                    const { prisma } = await import('@/lib/db');
+                    return (prisma.issue.update as any).mock.calls.map((c: any[]) => c[0].where.id);
+                };
+                const a08 = { id: 'av_08', kind: 'ANNUAL', name: 'Bellatrix 2008' };
+                const a96 = { id: 'av_96', kind: 'ANNUAL', name: "Bellatrix '96" };
+                const origines = { id: 'av_sp', kind: 'SPECIAL', name: 'Bellatrix Origines' };
+                const tpb = { id: 'av_tpb', kind: 'COLLECTED', name: 'Bellatrix TPB' };
+
+                it('files an annual in the annual volume its request asked for, not the first annual of its number', async () => {
+                    await laneVolumes([a08, a96]);
+                    await libraryRows([row('3', { isAnnual: true, attachedVolumeId: 'av_08' }), row('3', { isAnnual: true, attachedVolumeId: 'av_96' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix Annual 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, annualFile);
+                    expect(await filled()).toEqual(['iss_3_av_96']);
+                    expect(out.numbers).toEqual([]);
+                    expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                    expect(out.alerts).toContain('comic_available');
+                });
+
+                it("files a download named after its request's annual volume as that annual, not the run's issue of its number", async () => {
+                    await laneVolumes([a96]);
+                    await libraryRows([row('3'), row('3', { isAnnual: true, attachedVolumeId: 'av_96', releaseDate: '1996-06-01' })]);
+                    const out = await download({ activeDownloadName: "Bellatrix '96 003.cbz", issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' });
+                    expect(await filled()).toEqual(['iss_3_av_96']);
+                    expect(out.fileName).toBe('Bellatrix Annual #003 (1996).cbz');
+                    expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                });
+
+                it("keeps a download that says nothing of its request's annual in the run, and the request waits", async () => {
+                    await laneVolumes([a96]);
+                    await libraryRows([row('3'), row('3', { isAnnual: true, attachedVolumeId: 'av_96' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' });
+                    expect(await filled()).toEqual(['iss_3_run']);
+                    expect(out.fileName).toBe('Bellatrix #003.cbz');
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it("files a Special's download by its request's lane, though the release's title doesn't name the Special", async () => {
+                    await laneVolumes([origines]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_sp', releaseDate: '2026-02-04' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix 001 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_sp' });
+                    expect(await filled()).toEqual(['iss_1_av_sp']);
+                    expect(out.fileName).toBe('Bellatrix Origines #001 (2026).cbz');
+                    expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                });
+
+                it("files a trade's download in its own book under the collected pattern - never in the run's #1", async () => {
+                    await laneVolumes([tpb]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_tpb', releaseDate: '2026-05-01' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' });
+                    expect(await filled()).toEqual(['iss_1_av_tpb']);
+                    expect(out.fileName).toBe('Bellatrix Vol. 001 (2026).cbz');
+                    expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                });
+
+                it("holds a trade's download for a person when its book has no row in the series, filing nothing", async () => {
+                    await laneVolumes([tpb]);
+                    await libraryRows([row('1')]);
+                    const out = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' });
+                    expect(out.result).toBe(false);
+                    expect(fs.copy).not.toHaveBeenCalled();
+                    expect(await filled()).toEqual([]);
+                    expect(out.numbers).toEqual([]);
+                    expect(out.closed.req_1).toMatchObject({
+                        status: 'NEEDS_REVIEW',
+                        statusNote: expect.stringMatching(/^Bellatrix TPB #1 has no entry in Bellatrix to file this download under, so it wasn't filed: attach it in the Smart Matcher\. It is still at .+\.$/),
+                    });
+                    expect(out.logged('warn', /Bellatrix TPB #1 has no entry in Bellatrix/)).toBe(true);
+                });
+
+                it("files a download its own ComicInfo names as another issue as that issue, whatever its request's lane", async () => {
+                    await laneVolumes([tpb]);
+                    await libraryRows([row('1', { metadataId: '9001', metadataSource: 'COMICVINE' }), row('1', { attachedVolumeId: 'av_tpb' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' },
+                        { metadataIssueId: '9001', metadataSource: 'COMICVINE' });
+                    expect(await filled()).toEqual(['iss_1_run']);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+
+                    // The same id from another provider names nothing here.
+                    await libraryRows([row('1', { metadataId: '9001', metadataSource: 'COMICVINE' }), row('1', { attachedVolumeId: 'av_tpb' })]);
+                    const other = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' },
+                        { metadataIssueId: '9001', metadataSource: 'METRON' });
+                    expect(await filled()).toEqual(['iss_1_av_tpb']);
+                    expect(other.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                });
+
+                it("fills the first annual of its number when its request's annual volume has none, and the request waits", async () => {
+                    await laneVolumes([a08, a96]);
+                    await libraryRows([row('3', { isAnnual: true, attachedVolumeId: 'av_08' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix Annual 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, annualFile);
+                    expect(await filled()).toEqual(['iss_3_av_08']);
+                    expect(out.numbers).toEqual([]);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it("files a download named after another Special as that Special, and the request waits", async () => {
+                    await laneVolumes([origines, { id: 'av_sp2', kind: 'SPECIAL', name: 'Bellatrix Renaissance' }]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_sp' }), row('1', { attachedVolumeId: 'av_sp2' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix Renaissance 001.cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_sp' });
+                    expect(await filled()).toEqual(['iss_1_av_sp2']);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it('files a download of another number by what it is, whatever its request\'s lane', async () => {
+                    await laneVolumes([tpb]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_tpb' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix 005.cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' });
+                    expect(out.result).toBe(true);
+                    expect(await filled()).toEqual([]);
+                    expect(out.numbers).toEqual(['5']);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it("names a local edition's book after the edition, the way Standardize does", async () => {
+                    await laneVolumes([{ ...tpb, metadataSource: 'LOCAL' }]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_tpb', releaseDate: '2026-05-01' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' });
+                    expect(await filled()).toEqual(['iss_1_av_tpb']);
+                    expect(out.fileName).toBe('Bellatrix TPB Vol. 001 (2026).cbz');
+                });
+
+                it("never takes an annual for a trade's or a Special's book", async () => {
+                    await laneVolumes([tpb]);
+                    await libraryRows([row('1'), row('1', { attachedVolumeId: 'av_tpb' })]);
+                    const out = await download({ activeDownloadName: 'Bellatrix Annual 001.cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' }, { number: '1', format: 'Annual' });
+                    expect(await filled()).toEqual([]);
+                    expect(out.numbers).toEqual(['1']);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it("files by what the download says when its request's volume is no longer the series'", async () => {
+                    // Detached and attached to another series since the request was made.
+                    await laneVolumes([{ ...tpb, seriesId: 'series_2' }]);
+                    await libraryRows([row('1')]);
+                    const out = await download({ activeDownloadName: 'Bellatrix v01 (2026) (digital).cbz', issueNumber: '1', isAnnual: false, attachedVolumeId: 'av_tpb' });
+                    expect(out.result).toBe(true);
+                    expect(await filled()).toEqual(['iss_1_run']);
+                    expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW' });
+                });
+
+                it("reads an annual volume's name off the file or off its request's name, either one", async () => {
+                    // An admin's upload has a name of its own; a download's is its request's.
+                    await laneVolumes([a96]);
+                    await libraryRows([row('3'), row('3', { isAnnual: true, attachedVolumeId: 'av_96' })]);
+                    await download({ activeDownloadName: 'Bellatrix 003 (2026) (digital)', issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, {},
+                        { sourcePathOverride: "/downloads/Bellatrix '96 003.cbz" });
+                    expect(await filled()).toEqual(['iss_3_av_96']);
+
+                    await libraryRows([row('3'), row('3', { isAnnual: true, attachedVolumeId: 'av_96' })]);
+                    await download({ activeDownloadName: "Bellatrix '96 003 (1996) (digital)", issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, {},
+                        { sourcePathOverride: '/downloads/Bellatrix 003.cbz' });
+                    expect(await filled()).toEqual(['iss_3_av_96']);
                 });
             });
         });

@@ -23,6 +23,7 @@ type WeekRow = {
     id: string;
     seriesId: string;
     number: string;
+    isAnnual: boolean;
     attachedVolumeId: string | null;
     attachedVolume: { name: string | null; kind: string } | null;
     series: { name: string; metadataId: string | null } | null;
@@ -33,10 +34,12 @@ type WeekRow = {
  * couldn't say whether anything was fetching the issue. The request is found the way the Series Monitor
  * and the search worker find a request's issue: filed under the series' provider id (or its own id when it
  * has none); its number from the stored column first (#240 - a download renames it to the release's title),
- * else from the name; and among the series' rows of this week, the one requestedIssueRow picks (a Special's
- * request finds the Special's row by name, a run's request never lands on a Special). Annual and
- * collected-edition rows answer nothing: their requests are filed under the lane's own volume. Newest
- * request first, so a row shows the most recently updated one. Cancelled requests are left out.
+ * else from the name; and among the series' rows of this week, the one requestedIssueRow picks. 15D: a
+ * request that says its lane (request-lane.ts) - the run, an annual volume, a trade's or a Special's book -
+ * lands on that lane's row, among all the series' rows. One with no lane (made before v1.4.12-beta.014, or
+ * from a door that doesn't know it) is read as before: a Special's request finds the Special's row by name,
+ * a run's request never lands on a Special, and annual-volume and collected-edition rows answer nothing for
+ * it. Newest request first, so a row shows the most recently updated one. Cancelled requests are left out.
  */
 async function requestStatusesFor(rows: WeekRow[]): Promise<Map<string, string>> {
     const statuses = new Map<string, string>();
@@ -52,7 +55,7 @@ async function requestStatusesFor(rows: WeekRow[]): Promise<Map<string, string>>
 
     const requests = await prisma.request.findMany({
         where: { volumeId: { in: [...seriesOfVolume.keys()] }, status: { not: 'CANCELLED' } },
-        select: { volumeId: true, issueNumber: true, activeDownloadName: true, status: true },
+        select: { volumeId: true, issueNumber: true, activeDownloadName: true, status: true, isAnnual: true, attachedVolumeId: true },
         orderBy: { updatedAt: 'desc' },
     });
     for (const req of requests) {
@@ -60,8 +63,9 @@ async function requestStatusesFor(rows: WeekRow[]): Promise<Map<string, string>>
         const number = issueNumberOf(req);
         if (!seriesId || !number) continue;
         const list = bySeries.get(seriesId) ?? [];
-        const ownRows = list.filter(r => !r.attachedVolumeId || r.attachedVolume?.kind === 'SPECIAL');
-        const row = requestedIssueRow(ownRows, number, req.activeDownloadName || '', list[0]?.series?.name || '');
+        const hasLane = typeof req.isAnnual === 'boolean';
+        const rows = hasLane ? list : list.filter(r => !r.attachedVolumeId || r.attachedVolume?.kind === 'SPECIAL');
+        const row = requestedIssueRow(rows, number, req.activeDownloadName || '', list[0]?.series?.name || '', req);
         if (row && !statuses.has(row.id)) statuses.set(row.id, req.status);
     }
     return statuses;

@@ -212,13 +212,55 @@ describe('API Route: GET /api/calendar - the request behind each row', () => {
         expect(await statuses()).toEqual({ run_1: null, ark_1: 'NOT_FOUND' });
     });
 
-    it("leaves annual and collected-edition rows without one: their requests are filed under the lane's volume", async () => {
+    it("leaves annual and collected-edition rows without a request that names no lane", async () => {
         mocks.findManyIssues.mockResolvedValue([
             row({ id: 'ann_1', number: '1', attachedVolumeId: 'av_ann', attachedVolume: { name: 'Batman Annual', kind: 'ANNUAL' } }),
         ]);
         mocks.findManyRequests.mockResolvedValue([request({ issueNumber: '1', activeDownloadName: 'Batman #1', status: 'DOWNLOADING' })]);
 
         expect(await statuses()).toEqual({ ann_1: null });
+    });
+
+    // 15D: a request that says its lane - an annual volume's, a trade's, the run's - lands on that lane's
+    // row of its number: the series page files them all under the series' own volume.
+    describe('the lane a request is for (15D)', () => {
+        const ann = (id: string, volume: string, name: string) =>
+            row({ id, number: '1', isAnnual: true, attachedVolumeId: volume, attachedVolume: { name, kind: 'ANNUAL' } });
+
+        it("puts an annual volume's request on that volume's row, never on the run's or another annual volume's", async () => {
+            mocks.findManyIssues.mockResolvedValue([
+                ann('a95', 'av_95', "Batman '95"), ann('a96', 'av_96', "Batman '96"), row({ id: 'run_1', number: '1', isAnnual: false }),
+            ]);
+            mocks.findManyRequests.mockResolvedValue([
+                request({ issueNumber: '1', activeDownloadName: 'Batman Annual #1', status: 'NOT_FOUND', isAnnual: true, attachedVolumeId: 'av_96' }),
+            ]);
+
+            expect(await statuses()).toEqual({ a95: null, a96: 'NOT_FOUND', run_1: null });
+            expect(mocks.findManyRequests.mock.calls[0][0].select).toEqual(expect.objectContaining({ isAnnual: true, attachedVolumeId: true }));
+        });
+
+        it("puts the run's request on the run's row, never on an annual of its number listed first", async () => {
+            mocks.findManyIssues.mockResolvedValue([
+                row({ id: 'loose_1', number: '1', isAnnual: true }), row({ id: 'run_1', number: '1', isAnnual: false }),
+            ]);
+            mocks.findManyRequests.mockResolvedValue([
+                request({ issueNumber: '1', activeDownloadName: 'Batman #1', status: 'DOWNLOADING', isAnnual: false, attachedVolumeId: null }),
+            ]);
+
+            expect(await statuses()).toEqual({ loose_1: null, run_1: 'DOWNLOADING' });
+        });
+
+        it("puts a trade's request on its own book, by its stored number - its name has none", async () => {
+            mocks.findManyIssues.mockResolvedValue([
+                row({ id: 'run_1', number: '1', isAnnual: false }),
+                row({ id: 'owls_1', number: '1', isAnnual: false, attachedVolumeId: 'av_owls', attachedVolume: { name: 'Batman: The Court of Owls', kind: 'COLLECTED' } }),
+            ]);
+            mocks.findManyRequests.mockResolvedValue([
+                request({ issueNumber: '1', activeDownloadName: 'Batman: The Court of Owls', status: 'MANUAL_DDL', isAnnual: false, attachedVolumeId: 'av_owls' }),
+            ]);
+
+            expect(await statuses()).toEqual({ run_1: null, owls_1: 'MANUAL_DDL' });
+        });
     });
 
     it("tells a non-admin too - it's the library's state, like In Library", async () => {

@@ -302,6 +302,128 @@ describe('closeRequestsFulfilledBySeries (the Smart Matcher)', () => {
         });
     });
 
+    // 15D: a request that says its lane is read by it, not guessed from its name - a name a download
+    // overwrites with the release's title. Before, an annual volume's, a trade's and a Special's
+    // request filed under the series' volume were read by their name alone.
+    describe('the lane a request is for (15D)', () => {
+        const annualVolume = (id: string, name: string) => ({ id, seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: `cv_${id}`, kind: 'ANNUAL', name });
+        const owls = { id: 'av_owls', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: 'cv_owls', kind: 'COLLECTED', name: 'Batman: The Court of Owls' };
+        const arkM = { id: 'av_sp', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '169970', kind: 'SPECIAL', name: 'Batman: Ark-M' };
+        const inLane = (volume: Row) => ({ attachedVolumeId: volume.id, attachedVolume: { kind: volume.kind, name: volume.name } });
+
+        it("closes an annual volume's request on its own volume's issue, named after it - never on the run's #1 or another annual volume's", async () => {
+            const a95 = annualVolume('av_95', "Batman '95");
+            const a96 = annualVolume('av_96', "Batman '96");
+            db.attachedVolumes = [a95, a96];
+            db.requests = [
+                requestRow('req_96', { issueNumber: '1', activeDownloadName: "Batman '96 001 (1996) (digital)", isAnnual: true, attachedVolumeId: 'av_96' }),
+                requestRow('req_95', { issueNumber: '1', activeDownloadName: 'Batman Annual #1', isAnnual: true, attachedVolumeId: 'av_95', ...adam }),
+            ];
+            db.issues = [fileRow('1'), fileRow('1', { isAnnual: true, ...inLane(a96) }), fileRow('1', { isAnnual: true, ...inLane(a95), filePath: null })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_96']);
+            expect(notifierSendAlert).toHaveBeenCalledTimes(1);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: "Batman '96 Annual #1" }));
+            expect(prisma.request.findMany).toHaveBeenCalledWith(expect.objectContaining({
+                select: expect.objectContaining({ isAnnual: true, attachedVolumeId: true }),
+            }));
+        });
+
+        it('closes an annual asked for before it had a volume on any annual of its number', async () => {
+            db.requests = [requestRow('req_annual', { issueNumber: '1', activeDownloadName: 'Batman 001 (2016)', isAnnual: true, attachedVolumeId: null })];
+            db.issues = [fileRow('1', { isAnnual: true, filePath: '/comics/DC Comics/Batman (2016)/Batman Annual #001.cbz' })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_annual']);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman Annual #1' }));
+        });
+
+        it("closes a trade's request once its own book is on disk, named after the edition - never on the run's #1", async () => {
+            db.attachedVolumes = [owls];
+            db.requests = [requestRow('req_trade', { issueNumber: '1', activeDownloadName: 'Batman: The Court of Owls', isAnnual: false, attachedVolumeId: 'av_owls' })];
+            db.issues = [fileRow('1'), fileRow('1', { ...inLane(owls), name: 'Batman: The Court of Owls', filePath: null })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+            expect(prisma.request.updateMany).not.toHaveBeenCalled();
+
+            db.issues = [fileRow('1', { filePath: null }), fileRow('1', { ...inLane(owls), name: 'Batman: The Court of Owls' })];
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_trade']);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman: The Court of Owls #1' }));
+        });
+
+        it("closes a Special's request by its lane though its name (a release's title by now) doesn't name it, and never on the run's #1", async () => {
+            db.attachedVolumes = [arkM];
+            db.requests = [requestRow('req_sp', { issueNumber: '1', activeDownloadName: 'Batman 001 (2026) (Digital)', isAnnual: false, attachedVolumeId: 'av_sp' })];
+            db.issues = [fileRow('1'), fileRow('1', { ...inLane(arkM), filePath: null })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+            expect(prisma.request.updateMany).not.toHaveBeenCalled();
+
+            db.issues = [fileRow('1', { filePath: null }), fileRow('1', inLane(arkM))];
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_sp']);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman: Ark-M #1' }));
+        });
+
+        it("closes the run's request on the run's issue though its name reads like a trade's", async () => {
+            db.attachedVolumes = [owls];
+            db.requests = [requestRow('req_run', { issueNumber: '1', activeDownloadName: 'Batman Vol. 3 #1 (2016)', isAnnual: false, attachedVolumeId: null })];
+            db.issues = [fileRow('1'), fileRow('1', { ...inLane(owls), name: 'Batman: The Court of Owls', filePath: null })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_run']);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman #1' }));
+        });
+
+        it("leaves a request with no lane named after a trade to a person, though the trade's book is on disk", async () => {
+            db.attachedVolumes = [owls];
+            db.requests = [requestRow('req_trade', { issueNumber: '1', activeDownloadName: 'Batman: The Court of Owls' })];
+            db.issues = [fileRow('1', { ...inLane(owls), name: 'Batman: The Court of Owls' })];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(prisma.request.updateMany).not.toHaveBeenCalled();
+        });
+
+        it('names an annual volume with no name of its own after the series', async () => {
+            db.attachedVolumes = [{ ...annualVolume('av_x', ''), name: null }, annualVolume('av_y', '   ')];
+            db.requests = [
+                requestRow('req_x', { issueNumber: '1', activeDownloadName: 'Batman 001 (1995) (digital)', isAnnual: true, attachedVolumeId: 'av_x' }),
+                requestRow('req_y', { issueNumber: '2', activeDownloadName: 'Batman 002 (1996) (digital)', isAnnual: true, attachedVolumeId: 'av_y', ...adam }),
+            ];
+            db.issues = [
+                fileRow('1', { isAnnual: true, attachedVolumeId: 'av_x', attachedVolume: { kind: 'ANNUAL', name: null } }),
+                fileRow('2', { isAnnual: true, attachedVolumeId: 'av_y', attachedVolume: { kind: 'ANNUAL', name: '   ' } }),
+            ];
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_x', 'req_y']);
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman Annual #1' }));
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman Annual #2' }));
+        });
+
+        it("counts an owned collected edition's reprint for the run's request only", async () => {
+            db.attachedVolumes = [annualVolume('av_96', "Batman '96")];
+            db.requests = [
+                requestRow('req_run', { issueNumber: '37', isAnnual: false, attachedVolumeId: null }),
+                requestRow('req_96', { issueNumber: '37', activeDownloadName: "Batman '96 037 (1996) (digital)", isAnnual: true, attachedVolumeId: 'av_96' }),
+            ];
+            db.coverage = new Map([['s_batman', ['37']]]);
+
+            await closeRequestsFulfilledBySeries('s_batman');
+
+            expect(closedIds()).toEqual(['req_run']);
+        });
+    });
+
     it("never closes a request for an attached volume on the run's issue of the same number", async () => {
         db.attachedVolumes = [{ id: 'av_annual', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '5555', kind: 'ANNUAL', name: 'Batman Annual' }];
         db.requests = [requestRow('req_annual', { volumeId: '5555', issueNumber: '1', activeDownloadName: 'Batman Annual #1' })];

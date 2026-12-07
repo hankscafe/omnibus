@@ -20,6 +20,10 @@
 // never by the bare number, which a Metron series and a ComicVine volume can share - by the other
 // provider's id the series stores (Series.cvId / metronId), or by the local id older rows carry. A
 // request with no series id (volumeId "0": a MyAnimeList or AniList import) can't be tied to anything.
+//
+// 15C: what the rule can't tie, an admin can. A loose file's Accept in the Smart Matcher lists the
+// open requests (pickableRequests) and the match closes the ones the admin ticks along with the rest;
+// a request with no series id is filed under the volume just matched.
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { Logger } from '@/lib/logger';
@@ -29,7 +33,9 @@ import { isSameIssue } from '@/lib/utils/issue-parser';
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { ownedCoverageBySeries } from '@/lib/coverage-ownership';
 import { issueNumberOf } from '@/lib/request-dedupe';
+import { dropQueuedSearches } from '@/lib/request-search-jobs';
 import { COMPLETABLE_STATUSES, WAITING_STATUSES } from '@/lib/request-status';
+import type { PickableRequestRow } from '@/types/api/admin';
 
 /** A match closes a request in any state that is still waiting for its issue: all but IMPORTING, whose
  *  pack the watched-folder handoff is settling (import-handoff.ts). */
@@ -78,6 +84,31 @@ type Candidate = Prisma.RequestGetPayload<{ select: typeof REQUEST_FIELDS }>;
 type Closing = { req: Candidate; series: SeriesRow; number: string; annual: boolean; special?: string };
 type Via = 'match' | 'monitor';
 
+/** 15C: the requests an admin ticked in the Smart Matcher's picker, who they are, and the volume the
+ *  match filed the file under. */
+export interface PickedRequests { ids: string[]; by: string; metadataSource: string; volumeId: string }
+type Picked = PickedRequests & { series: SeriesRow };
+
+/** Tied to no series: a MyAnimeList or AniList import, a reading list's manual fallback. */
+const isTitleLevel = (volumeId: string | null | undefined): boolean => !volumeId || volumeId === '0';
+
+/** A (provider, volume id) a request names a series by; no provider: the series' own local id. */
+type SeriesKey = { metadataSource?: string; volumeId: string };
+type SeriesIds = Pick<SeriesRow, 'id' | 'metadataId' | 'metadataSource' | 'cvId' | 'metronId'> & { attachedVolumes: { metadataSource: string; volumeId: string }[] };
+
+/** Every key a request may name the series by: its own provider id, the other provider's id it
+ *  stores, its local id (older rows), its attached volumes'. */
+function keysOf(s: SeriesIds): SeriesKey[] {
+    const keys: SeriesKey[] = [{ volumeId: s.id }];
+    if (s.metadataId) keys.push({ metadataSource: s.metadataSource, volumeId: s.metadataId });
+    if (s.cvId != null) keys.push({ metadataSource: 'COMICVINE', volumeId: String(s.cvId) });
+    if (s.metronId != null) keys.push({ metadataSource: 'METRON', volumeId: String(s.metronId) });
+    for (const a of s.attachedVolumes) keys.push({ metadataSource: a.metadataSource, volumeId: a.volumeId });
+    return keys;
+}
+
+const SERIES_WITH_VOLUMES = { ...SERIES_FIELDS, attachedVolumes: { select: { metadataSource: true, volumeId: true } } } as const;
+
 /** Does a series answer to a request made for (source, volumeId)? */
 function seriesAnswers(s: SeriesRow, source: string, volumeId: string): boolean {
     return (s.metadataSource === source && s.metadataId === volumeId)
@@ -86,13 +117,13 @@ function seriesAnswers(s: SeriesRow, source: string, volumeId: string): boolean 
         || s.id === volumeId;
 }
 
-/** Close the requests in `where` (and in `statuses`) whose issue is in the library; returns how many. */
-async function closeFulfilled(where: Prisma.RequestWhereInput, statuses: readonly string[], via: Via): Promise<number> {
+/** The requests in `where` (and in `statuses`) whose issue is in the library. */
+async function findFulfilled(where: Prisma.RequestWhereInput, statuses: readonly string[]): Promise<Closing[]> {
     const candidates = (await prisma.request.findMany({
         where: { AND: [where, { status: { in: [...statuses] } }] },
         select: REQUEST_FIELDS,
     })).filter(r => r.volumeId && r.volumeId !== '0' && issueNumberOf(r));
-    if (candidates.length === 0) return 0;
+    if (candidates.length === 0) return [];
 
     const ids = [...new Set(candidates.map(r => r.volumeId))];
     const numericIds = ids.filter(id => /^\d+$/.test(id)).map(Number);
@@ -111,7 +142,7 @@ async function closeFulfilled(where: Prisma.RequestWhereInput, statuses: readonl
         select: { id: true, seriesId: true, metadataSource: true, volumeId: true, kind: true, series: { select: SERIES_FIELDS } },
     });
     const seriesIds = [...new Set([...seriesRows.map(s => s.id), ...attachments.map(a => a.seriesId)])];
-    if (seriesIds.length === 0) return 0;
+    if (seriesIds.length === 0) return [];
 
     // Every file of those series ('' is no file either), the names of their collected books (to tell a
     // trade's request from an issue's), and what their owned collected books reprint.
@@ -177,22 +208,72 @@ async function closeFulfilled(where: Prisma.RequestWhereInput, statuses: readonl
         }
         if (hit) closing.push(hit);
     }
-    if (closing.length === 0) return 0;
+    return closing;
+}
 
-    // Un-notified, so the "available" bell fires - the importer closes its requests the same way. The
-    // status guard keeps a request that moved on since it was read (a cancel, an import) as it is.
-    await prisma.request.updateMany({
-        where: { id: { in: closing.map(c => c.req.id) }, status: { in: [...statuses] } },
-        data: { status: 'COMPLETED', progress: 100, notified: false },
+/** Close the requests in `where` (and in `statuses`) whose issue is in the library, and the ones an
+ *  admin picked (15C); returns how many. */
+async function closeFulfilled(where: Prisma.RequestWhereInput, statuses: readonly string[], via: Via, picked?: Picked): Promise<number> {
+    const closing = await findFulfilled(where, statuses);
+    if (closing.length > 0) {
+        // Un-notified, so the "available" bell fires - the importer closes its requests the same way. The
+        // status guard keeps a request that moved on since it was read (a cancel, an import) as it is.
+        await prisma.request.updateMany({
+            where: { id: { in: closing.map(c => c.req.id) }, status: { in: [...statuses] } },
+            data: { status: 'COMPLETED', progress: 100, notified: false },
+        });
+        const names = closing.map(fullLabelOf);
+        Logger.log(
+            `[Requests] ${via === 'match' ? 'The match' : 'The Series Monitor'} closed ${closing.length} request(s) whose issue is in the library: ` +
+            `${names.slice(0, 10).join(', ')}${names.length > 10 ? ` and ${names.length - 10} more` : ''}.`,
+            'info'
+        );
+    }
+    const chosen = picked ? await closePicked(picked, new Set(closing.map(c => c.req.id))) : [];
+    if (closing.length + chosen.length === 0) return 0;
+    announce(closing, via, chosen, picked?.series);
+    return closing.length + chosen.length;
+}
+
+/**
+ * 15C: the requests the admin ticked in the Smart Matcher's picker close with the match - their word
+ * is the evidence, as with Mark completed - of those still waiting for their issue (COMPLETABLE_STATUSES).
+ * One with no series id (volumeId "0") is filed under the volume just matched, so it reads as that
+ * series' request from now on. One the rule closed already is the rule's (its requester is told once).
+ */
+async function closePicked(picked: Picked, closedByRule: Set<string>): Promise<Candidate[]> {
+    const ids = picked.ids.filter(id => !closedByRule.has(id));
+    if (ids.length === 0) return [];
+    const open = await prisma.request.findMany({
+        where: { id: { in: ids }, status: { in: [...COMPLETABLE_STATUSES] } },
+        select: REQUEST_FIELDS,
     });
-    const names = closing.map(fullLabelOf);
+    if (open.length === 0) return [];
+
+    // Un-notified, so the "available" bell fires; the status guard keeps a request that moved on since
+    // it was read as it is.
+    const closed = { status: 'COMPLETED', progress: 100, notified: false, statusNote: `Matched in the Smart Matcher by ${picked.by}` };
+    const stillOpen = { status: { in: [...COMPLETABLE_STATUSES] } };
+    const filed = open.filter(r => !isTitleLevel(r.volumeId)).map(r => r.id);
+    const titleLevel = open.filter(r => isTitleLevel(r.volumeId)).map(r => r.id);
+    if (filed.length > 0) {
+        await prisma.request.updateMany({ where: { id: { in: filed }, ...stillOpen }, data: closed });
+    }
+    if (titleLevel.length > 0) {
+        await prisma.request.updateMany({
+            where: { id: { in: titleLevel }, ...stillOpen },
+            data: { ...closed, volumeId: picked.volumeId, metadataSource: picked.metadataSource },
+        });
+    }
+    const names = open.map(r => r.activeDownloadName || r.id);
     Logger.log(
-        `[Requests] ${via === 'match' ? 'The match' : 'The Series Monitor'} closed ${closing.length} request(s) whose issue is in the library: ` +
+        `[Requests] ${picked.by} closed ${open.length} request(s) with a Smart Matcher match: ` +
         `${names.slice(0, 10).join(', ')}${names.length > 10 ? ` and ${names.length - 10} more` : ''}.`,
         'info'
     );
-    announce(closing, via);
-    return closing.length;
+    // Not awaited: the requests are closed (request-search-jobs.ts).
+    void dropQueuedSearches(open);
+    return open;
 }
 
 const labelOf = (c: Closing) => c.special ? `${c.special} #${c.number}` : `${c.annual ? 'Annual ' : ''}#${c.number}`;
@@ -211,12 +292,16 @@ const inOrder = (a: Closing, b: Closing) =>
  * finish (one stuck request would hold the alert forever). Never awaited, so an unreachable webhook or
  * mail server can't fail or slow the close.
  */
-function announce(closing: Closing[], via: Via): void {
+function announce(closing: Closing[], via: Via, picked: Candidate[] = [], series?: SeriesRow): void {
     const byUser = new Map<string, Closing[]>();
     for (const c of closing) byUser.set(c.req.userId, [...(byUser.get(c.req.userId) ?? []), c]);
+    const pickedBy = new Map<string, Candidate[]>();
+    for (const r of picked) pickedBy.set(r.userId, [...(pickedBy.get(r.userId) ?? []), r]);
     const lead = via === 'match' ? 'Matched in the Smart Matcher - ' : '';
 
-    for (const items of byUser.values()) {
+    for (const [userId, items] of byUser) {
+        // Told below, with the requests the admin picked for them.
+        if (pickedBy.has(userId)) continue;
         items.sort(inOrder);
         const first = items[0];
         const single = new Set(items.map(c => c.series.id)).size === 1 ? first.series : null;
@@ -232,6 +317,16 @@ function announce(closing: Closing[], via: Via): void {
             description = `${lead}${listOf(names)} are in your library and ready to read.`;
         }
         sendAvailableAlert(first.req, title, description, single);
+    }
+
+    // 15C: a requester whose requests the admin picked hears once, every request by its name - the
+    // rule's by its issue ("Batman #37"), a pick by its own (one may name no issue: "Naruto").
+    for (const [userId, chosen] of pickedBy) {
+        const found = (byUser.get(userId) ?? []).sort(inOrder);
+        const names = [...new Set([...found.map(fullLabelOf), ...chosen.map(r => r.activeDownloadName || 'Your request')])];
+        const title = names.length === 1 ? names[0] : `${names.length} Requested Issues Available!`;
+        const description = `${lead}${listOf(names)} ${names.length === 1 ? 'is' : 'are'} in your library and ready to read.`;
+        sendAvailableAlert(found[0]?.req ?? chosen[0], title, description, found[0]?.series ?? series);
     }
 }
 
@@ -256,19 +351,49 @@ function sendAvailableAlert(req: Candidate, title: string, description: string, 
 }
 
 /** The Smart Matcher: close every request the series it just matched answers to whose issue is now in
- *  the library - its own provider id, its stored cross-provider ids, its local id, its attached volumes. */
-export async function closeRequestsFulfilledBySeries(seriesId: string): Promise<number> {
-    const s = await prisma.series.findUnique({
-        where: { id: seriesId },
-        select: { id: true, metadataId: true, metadataSource: true, cvId: true, metronId: true, attachedVolumes: { select: { metadataSource: true, volumeId: true } } },
-    });
+ *  the library - its own provider id, its stored cross-provider ids, its local id, its attached volumes -
+ *  and the ones the admin picked (15C). */
+export async function closeRequestsFulfilledBySeries(seriesId: string, picked?: PickedRequests): Promise<number> {
+    const s = await prisma.series.findUnique({ where: { id: seriesId }, select: SERIES_WITH_VOLUMES });
     if (!s) return 0;
-    const answersTo: Prisma.RequestWhereInput[] = [{ volumeId: s.id }];
-    if (s.metadataId) answersTo.push({ metadataSource: s.metadataSource, volumeId: s.metadataId });
-    if (s.cvId != null) answersTo.push({ metadataSource: 'COMICVINE', volumeId: String(s.cvId) });
-    if (s.metronId != null) answersTo.push({ metadataSource: 'METRON', volumeId: String(s.metronId) });
-    for (const a of s.attachedVolumes) answersTo.push({ metadataSource: a.metadataSource, volumeId: a.volumeId });
-    return closeFulfilled({ OR: answersTo }, CLOSE_ON_MATCH_STATUSES, 'match');
+    return closeFulfilled({ OR: keysOf(s) }, CLOSE_ON_MATCH_STATUSES, 'match', picked && { ...picked, series: s });
+}
+
+/**
+ * 15C: what the Smart Matcher's request picker offers on a loose file's Accept - every request still
+ * waiting for its issue (COMPLETABLE_STATUSES, as Mark completed), the matched volume's own first (by
+ * the keys its series answers to, or the volume's own before it is in the library), and of those the
+ * ones for the file's number marked to start ticked. By the number alone: a request stores no lane
+ * (15D), so an annual's request reads as the run's issue of its number - the admin unticks it.
+ */
+export async function pickableRequests(volume: { metadataSource: string; volumeId: string }, number: string | null): Promise<PickableRequestRow[]> {
+    const s = await prisma.series.findUnique({
+        where: { metadataSource_metadataId: { metadataSource: volume.metadataSource, metadataId: volume.volumeId } },
+        select: SERIES_WITH_VOLUMES,
+    });
+    const keys: SeriesKey[] = s ? keysOf(s) : [volume];
+    const open = await prisma.request.findMany({
+        where: { status: { in: [...COMPLETABLE_STATUSES] } },
+        select: REQUEST_FIELDS,
+        orderBy: { createdAt: 'desc' },
+    });
+    const rows = open.map((r): PickableRequestRow => {
+        const titleLevel = isTitleLevel(r.volumeId);
+        const forSeries = !titleLevel && keys.some(k => k.volumeId === r.volumeId && (k.metadataSource === undefined || k.metadataSource === r.metadataSource));
+        const own = issueNumberOf(r);
+        return {
+            id: r.id,
+            name: r.activeDownloadName || 'Untitled request',
+            status: r.status,
+            userName: r.user?.username || 'System',
+            issueNumber: own,
+            titleLevel,
+            forSeries,
+            numberMatches: forSeries && !!number && !!own && isSameIssue(own, number),
+        };
+    });
+    // The volume's own first; each part newest first, as read.
+    return [...rows.filter(r => r.forSeries), ...rows.filter(r => !r.forSeries)];
 }
 
 /** The Series Monitor: close every parked request whose issue is in the library, before it re-searches any. */

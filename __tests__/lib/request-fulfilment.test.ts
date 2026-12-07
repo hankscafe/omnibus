@@ -6,7 +6,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { notifierSendAlert } from '../helpers/setup-global';
 import { prisma } from '@/lib/db';
-import { requestKind, closeRequestsFulfilledBySeries, closeFulfilledParkedRequests, markRequestsCompleted } from '@/lib/request-fulfilment';
+import { requestKind, closeRequestsFulfilledBySeries, closeFulfilledParkedRequests, markRequestsCompleted, pickableRequests } from '@/lib/request-fulfilment';
+import { dropQueuedSearches } from '@/lib/request-search-jobs';
 
 type Row = Record<string, unknown>;
 
@@ -56,8 +57,9 @@ vi.mock('@/lib/db', () => ({
         },
         series: {
             findMany: vi.fn(async ({ where }: { where?: Row }) => db.series.filter(s => matches(s, where))),
-            findUnique: vi.fn(async ({ where }: { where: { id: string } }) => {
-                const s = db.series.find(x => x.id === where.id);
+            findUnique: vi.fn(async ({ where }: { where: { id?: string; metadataSource_metadataId?: { metadataSource: string; metadataId: string } } }) => {
+                const key = where.metadataSource_metadataId;
+                const s = db.series.find(x => key ? x.metadataSource === key.metadataSource && x.metadataId === key.metadataId : x.id === where.id);
                 return s ? { ...s, attachedVolumes: db.attachedVolumes.filter(a => a.seriesId === s.id) } : null;
             }),
         },
@@ -74,6 +76,10 @@ vi.mock('@/lib/db', () => ({
 vi.mock('@/lib/coverage-ownership', () => ({
     ownedCoverageBySeries: vi.fn(async () => db.coverage),
 }));
+
+// Which searches leave the queue, and how, is the helper's business (admin-requests-route.test.ts
+// drives it through Mark completed).
+vi.mock('@/lib/request-search-jobs', () => ({ dropQueuedSearches: vi.fn(async () => {}) }));
 
 const nicolas = { userId: 'u_nicolas', user: { username: 'nicolas', email: 'n@example.test' } };
 const adam = { userId: 'u_adam', user: { username: 'adam', email: 'a@example.test' } };
@@ -507,5 +513,211 @@ describe('markRequestsCompleted (Request Management)', () => {
 
         expect(await markRequestsCompleted(['req_COMPLETED'], { notify: true, by: 'adam' })).toEqual({ completed: [], skipped: ['req_COMPLETED'] });
         expect(prisma.request.updateMany).not.toHaveBeenCalled();
+    });
+});
+
+// 15C: the Smart Matcher's request picker. The rule closes what it can tie to the matched series; the
+// admin ticks what it can't - a MyAnimeList import with no series id, a request filed under the other
+// provider's volume, a trade - and the match closes those too, in the admin's name. Their word is the
+// evidence, as with Mark completed; the requester is told once, whichever way their requests closed.
+describe('closeRequestsFulfilledBySeries with the requests the admin picked (15C)', () => {
+    const picked = (...ids: string[]) => ({ ids, by: 'adam', metadataSource: 'COMICVINE', volumeId: '1234' });
+    const OPEN = ['NOT_FOUND', 'AWAITING_RELEASE', 'STALLED', 'UNRELEASED', 'PENDING_APPROVAL', 'PENDING', 'MANUAL_DDL', 'NEEDS_REVIEW', 'FAILED', 'ERROR'];
+
+    it("closes a picked request the rule can't tie to the series, in the admin's name", async () => {
+        db.requests = [requestRow('req_owls', { volumeId: '999', issueNumber: '1', activeDownloadName: 'Batman: The Court of Owls' })];
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_owls'))).toBe(1);
+
+        expect(db.requests[0]).toMatchObject({
+            status: 'COMPLETED', progress: 100, notified: false, statusNote: 'Matched in the Smart Matcher by adam',
+            // Filed under a volume of its own: it keeps it.
+            volumeId: '999', metadataSource: 'COMICVINE',
+        });
+    });
+
+    it('files a picked request with no series id under the volume just matched', async () => {
+        db.requests = [
+            requestRow('req_naruto', { volumeId: '0', metadataSource: 'METRON', issueNumber: null, activeDownloadName: 'Naruto' }),
+            requestRow('req_blank', { volumeId: '', issueNumber: null, activeDownloadName: 'Bleach' }),
+        ];
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_naruto', 'req_blank'))).toBe(2);
+
+        for (const r of db.requests) {
+            expect(r).toMatchObject({ status: 'COMPLETED', progress: 100, notified: false, volumeId: '1234', metadataSource: 'COMICVINE', statusNote: 'Matched in the Smart Matcher by adam' });
+        }
+    });
+
+    it('closes a picked request in every state still waiting for its issue, never a running download, an import or a closed one', async () => {
+        const all = [...OPEN, 'DOWNLOADING', 'IMPORTING', 'IMPORTED', 'COMPLETED', 'CANCELLED'];
+        db.requests = all.map(status => requestRow(`req_${status}`, { status, volumeId: '0', issueNumber: null, activeDownloadName: `Title ${status}` }));
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked(...all.map(s => `req_${s}`), 'req_gone'))).toBe(OPEN.length);
+
+        for (const status of all) {
+            const r = db.requests.find(x => x.id === `req_${status}`)!;
+            if (OPEN.includes(status)) expect(r).toMatchObject({ status: 'COMPLETED', volumeId: '1234' });
+            else expect(r).toMatchObject({ status, volumeId: '0' });
+        }
+    });
+
+    it('leaves a picked request that moved on after it was read as it is', async () => {
+        db.requests = [requestRow('req_naruto', { status: 'DOWNLOADING', volumeId: '0', issueNumber: null })];
+        // The rule's own read finds nothing; the picks' read still sees it waiting.
+        vi.mocked(prisma.request.findMany)
+            .mockResolvedValueOnce([] as never)
+            .mockResolvedValueOnce([requestRow('req_naruto', { volumeId: '0', issueNumber: null })] as never);
+
+        await closeRequestsFulfilledBySeries('s_batman', picked('req_naruto'));
+
+        expect(db.requests[0]).toMatchObject({ status: 'DOWNLOADING', volumeId: '0' });
+    });
+
+    it('tells the requester once about a request the rule closed and the admin picked too', async () => {
+        db.requests = [requestRow('req_37')];
+        db.issues = [fileRow('37')];
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_37'))).toBe(1);
+
+        expect(notifierSendAlert).toHaveBeenCalledTimes(1);
+        expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman #37' }));
+    });
+
+    it("counts a request the rule closed once, even when the picks' read still sees it waiting", async () => {
+        db.requests = [requestRow('req_37')];
+        db.issues = [fileRow('37')];
+        // The rule's own read as usual; the picks' read a moment behind its write.
+        vi.mocked(prisma.request.findMany)
+            .mockImplementationOnce((async ({ where }: { where?: Row }) => db.requests.filter(r => matches(r, where))) as never)
+            .mockResolvedValueOnce([requestRow('req_37')] as never);
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_37'))).toBe(1);
+
+        expect(notifierSendAlert).toHaveBeenCalledTimes(1);
+        expect(db.requests[0].statusNote).toBeUndefined();
+    });
+
+    it('tells each requester once, naming what the rule closed and what the admin picked', async () => {
+        db.requests = [
+            requestRow('req_37'),
+            requestRow('req_naruto', { volumeId: '0', issueNumber: null, activeDownloadName: 'Naruto' }),
+            requestRow('req_owls', { volumeId: '999', issueNumber: '1', activeDownloadName: 'Batman: The Court of Owls', ...adam }),
+        ];
+        db.issues = [fileRow('37')];
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_naruto', 'req_owls'))).toBe(3);
+
+        expect(notifierSendAlert).toHaveBeenCalledTimes(2);
+        expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({
+            user: 'nicolas',
+            title: '2 Requested Issues Available!',
+            description: 'Matched in the Smart Matcher - Batman #37, Naruto are in your library and ready to read.',
+        }));
+        expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({
+            user: 'adam',
+            email: 'a@example.test',
+            title: 'Batman: The Court of Owls',
+            description: 'Matched in the Smart Matcher - Batman: The Court of Owls is in your library and ready to read.',
+            publisher: 'DC Comics',
+            year: '2016',
+        }));
+    });
+
+    // The search worker never reads a request's status: a closed request's queued search would still
+    // run and download the issue (Mark completed drops them the same way).
+    it("takes the closed picks' queued searches off the queue", async () => {
+        db.requests = [
+            requestRow('req_naruto', { status: 'PENDING', volumeId: '0', issueNumber: null, activeDownloadName: 'Naruto' }),
+            requestRow('req_bleach', { status: 'DOWNLOADING', volumeId: '0', issueNumber: null, activeDownloadName: 'Bleach' }),
+        ];
+
+        await closeRequestsFulfilledBySeries('s_batman', picked('req_naruto', 'req_bleach'));
+
+        expect(dropQueuedSearches).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(dropQueuedSearches).mock.calls[0][0].map(r => r.id)).toEqual(['req_naruto']);
+    });
+
+    it('does nothing for picks that are no longer open', async () => {
+        db.requests = [requestRow('req_done', { status: 'COMPLETED', volumeId: '0' })];
+
+        expect(await closeRequestsFulfilledBySeries('s_batman', picked('req_done'))).toBe(0);
+
+        expect(prisma.request.updateMany).not.toHaveBeenCalled();
+        expect(notifierSendAlert).not.toHaveBeenCalled();
+        expect(dropQueuedSearches).not.toHaveBeenCalled();
+    });
+});
+
+describe("pickableRequests (the Smart Matcher's request picker, 15C)", () => {
+    const VOLUME = { metadataSource: 'COMICVINE', volumeId: '1234' };
+
+    it('lists every request still waiting for its issue, never a running download, an import or a closed one', async () => {
+        db.requests = ['NOT_FOUND', 'AWAITING_RELEASE', 'STALLED', 'UNRELEASED', 'PENDING_APPROVAL', 'PENDING', 'MANUAL_DDL', 'NEEDS_REVIEW', 'FAILED', 'ERROR',
+            'DOWNLOADING', 'IMPORTING', 'IMPORTED', 'COMPLETED', 'CANCELLED'].map(status => requestRow(`req_${status}`, { status, volumeId: '777' }));
+
+        const rows = await pickableRequests(VOLUME, '37');
+
+        expect(rows.map(r => r.status).sort()).toEqual(['AWAITING_RELEASE', 'ERROR', 'FAILED', 'MANUAL_DDL', 'NEEDS_REVIEW', 'NOT_FOUND', 'PENDING', 'PENDING_APPROVAL', 'STALLED', 'UNRELEASED']);
+        expect(rows[0]).toEqual({
+            id: rows[0].id, name: 'Batman #37', status: rows[0].status, userName: 'nicolas', issueNumber: '37',
+            titleLevel: false, forSeries: false, numberMatches: false,
+        });
+    });
+
+    it("puts the matched volume's own requests first: made for its id, the other provider's id it stores, or its local id", async () => {
+        db.series = [seriesRow({ metronId: 555 })];
+        db.attachedVolumes = [{ id: 'att_annual', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '8888', kind: 'ANNUAL' }];
+        db.requests = [
+            requestRow('req_other', { volumeId: '4321' }),
+            requestRow('req_cv', { volumeId: '1234' }),
+            requestRow('req_metron', { volumeId: '555', metadataSource: 'METRON' }),
+            requestRow('req_shared_id', { volumeId: '1234', metadataSource: 'METRON' }),
+            requestRow('req_local', { volumeId: 's_batman' }),
+            requestRow('req_annual', { volumeId: '8888', activeDownloadName: 'Batman Annual #1', issueNumber: '1' }),
+        ];
+
+        const rows = await pickableRequests(VOLUME, null);
+
+        const forSeries = rows.filter(r => r.forSeries).map(r => r.id).sort();
+        expect(forSeries).toEqual(['req_annual', 'req_cv', 'req_local', 'req_metron']);
+        expect(rows.slice(0, 4).every(r => r.forSeries)).toBe(true);
+        expect(rows.find(r => r.id === 'req_shared_id')?.forSeries).toBe(false);
+    });
+
+    it("knows a volume's requests before the volume is in the library", async () => {
+        db.series = [];
+        db.requests = [requestRow('req_cv', { volumeId: '1234' }), requestRow('req_metron', { volumeId: '1234', metadataSource: 'METRON' })];
+
+        const rows = await pickableRequests(VOLUME, '37');
+
+        expect(rows.find(r => r.id === 'req_cv')).toMatchObject({ forSeries: true, numberMatches: true });
+        expect(rows.find(r => r.id === 'req_metron')).toMatchObject({ forSeries: false, numberMatches: false });
+    });
+
+    it("marks the volume's requests for the file's number, by the number they stored or their name - never another volume's", async () => {
+        db.requests = [
+            requestRow('req_37', { issueNumber: '37' }),
+            requestRow('req_037_name', { issueNumber: null, activeDownloadName: 'Batman #037' }),
+            requestRow('req_38', { issueNumber: '38', activeDownloadName: 'Batman #38' }),
+            requestRow('req_elsewhere_37', { volumeId: '4321', issueNumber: '37' }),
+        ];
+
+        const rows = await pickableRequests(VOLUME, '37');
+
+        expect(rows.filter(r => r.numberMatches).map(r => r.id).sort()).toEqual(['req_037_name', 'req_37']);
+        expect((await pickableRequests(VOLUME, null)).some(r => r.numberMatches)).toBe(false);
+    });
+
+    it('marks a request with no series id as title-level, and names a request that has no name', async () => {
+        db.requests = [
+            requestRow('req_naruto', { volumeId: '0', issueNumber: null, activeDownloadName: 'Naruto' }),
+            requestRow('req_unnamed', { volumeId: '', issueNumber: null, activeDownloadName: null, userId: 'u_gone', user: null }),
+        ];
+
+        const rows = await pickableRequests(VOLUME, '1');
+
+        expect(rows.find(r => r.id === 'req_naruto')).toMatchObject({ name: 'Naruto', titleLevel: true, forSeries: false, numberMatches: false, issueNumber: null });
+        expect(rows.find(r => r.id === 'req_unnamed')).toMatchObject({ name: 'Untitled request', titleLevel: true, userName: 'System' });
     });
 });

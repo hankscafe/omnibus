@@ -28,7 +28,7 @@ export interface ActiveDownloadsReply {
     error?: string;
 }
 
-// --- GET /api/admin/requests[?activeOnly=true] -----------------------------------------------------
+// --- GET /api/admin/requests[?activeOnly=true[&includeWaiting=true]] ----------------------------------
 
 /** One request, as Request Management and the dashboard see it (everyone's, with the requester). */
 export interface AdminRequestRow {
@@ -55,6 +55,30 @@ export interface AdminRequestRow {
 }
 
 export type AdminRequest = Jsonified<AdminRequestRow>;
+
+// --- GET /api/admin/requests/open?metadataSource=&volumeId=&number= (15C) ---------------------------
+
+/** One request the Smart Matcher's picker can close with a match: still waiting for its issue. */
+export interface PickableRequestRow {
+    id: string;
+    /** The request's own name; 'Untitled request' when it has none. */
+    name: string;
+    status: string;
+    /** The requester; 'System' when the user is gone. */
+    userName: string;
+    issueNumber: string | null;
+    /** Tied to no series (volumeId "0": a MyAnimeList or AniList import): the match files it under its volume. */
+    titleLevel: boolean;
+    /** Made for the matched volume: its id, the other provider's id its series stores, or the series' own id. */
+    forSeries: boolean;
+    /** One of the volume's, for the file's issue number: ticked to start with. */
+    numberMatches: boolean;
+}
+
+export interface PickableRequestsReply {
+    requests?: PickableRequestRow[];
+    error?: string;
+}
 
 // --- GET /api/admin/health -------------------------------------------------------------------------
 

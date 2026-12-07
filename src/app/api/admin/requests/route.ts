@@ -9,18 +9,25 @@ import { COMIC_EXT_REGEX } from '@/lib/utils/formats';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { markRequestsCompleted } from '@/lib/request-fulfilment';
+import { dropQueuedSearches } from '@/lib/request-search-jobs';
+import { WAITING_STATUSES } from '@/lib/request-status';
 import { requestedIssueRows } from '@/lib/requested-release';
 import type { AdminRequestRow } from '@/types/api/admin';
 
 export const dynamic = 'force-dynamic';
 
+const ACTIVE_STATUSES = ['PENDING', 'PENDING_APPROVAL', 'MANUAL_DDL', 'DOWNLOADING', 'STALLED', 'FAILED', 'ERROR', 'NEEDS_REVIEW'];
+
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const activeOnly = searchParams.get('activeOnly') === 'true';
+    // 15C: the Admin Hub's "Link to request..." also offers the requests parked waiting for their issue,
+    // which a finished download is often the answer to. Its queues filter by status themselves.
+    const includeWaiting = searchParams.get('includeWaiting') === 'true';
 
     const whereClause = activeOnly ? {
-        status: { in: ['PENDING', 'PENDING_APPROVAL', 'MANUAL_DDL', 'DOWNLOADING', 'STALLED', 'FAILED', 'ERROR', 'NEEDS_REVIEW'] }
+        status: { in: includeWaiting ? [...ACTIVE_STATUSES, 'UNRELEASED', ...WAITING_STATUSES] : ACTIVE_STATUSES }
     } : {};
 
     const requests = await prisma.request.findMany({
@@ -76,21 +83,6 @@ export async function GET(request: Request) {
   } catch (error: unknown) {
     Logger.log(`[Requests API] Fetch Error: ${getErrorMessage(error)}`, 'error');
     return NextResponse.json({ error: "Fetch Failed" }, { status: 500 }); 
-  }
-}
-
-// The search worker never checks a request's status, so a closed request's queued search would still
-// run - and download the issue. One already running can't be removed (it is locked).
-async function dropQueuedSearches(closed: { id: string; activeDownloadName: string | null }[]): Promise<void> {
-  try {
-    const { omnibusQueue } = await import('@/lib/queue');
-    await Promise.all(closed.map(r =>
-      omnibusQueue.getJob(`SEARCH_${r.id}`)
-        .then(job => job?.remove())
-        .catch(e => Logger.log(`[Requests API] Couldn't take the queued search of "${r.activeDownloadName || r.id}" off the queue: ${getErrorMessage(e)}`, 'warn'))
-    ));
-  } catch (e) {
-    Logger.log(`[Requests API] Couldn't reach the queue to drop completed requests' searches: ${getErrorMessage(e)}`, 'warn');
   }
 }
 

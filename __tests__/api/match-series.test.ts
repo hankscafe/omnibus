@@ -7,6 +7,7 @@ import { makePostJson } from '../helpers/request';
 import { pinPlatform } from '../helpers/platform';
 import { Logger } from '@/lib/logger';
 import { omnibusQueue } from '@/lib/queue';
+import { getServerSession } from 'next-auth/next';
 
 // 1. Hoist the mocks
 const mocks = vi.hoisted(() => ({
@@ -1009,6 +1010,33 @@ describe('API Route: Smart Matcher (/api/library/match-series)', () => {
             const res = await POST(matchReq());
 
             expect((await res.json()).requestsClosed).toBe(2);
+        });
+
+        // 15C: the requests the admin ticked in the Smart Matcher's picker close with the match, in
+        // their name; one with no series id is filed under the volume just matched.
+        const pickReq = (requestIds: unknown) => createReq({
+            oldFolderPath: '/unmatched/Batman', metadataId: '4050-1234', metadataSource: 'METRON',
+            name: 'Batman', year: 2016, publisher: 'DC Comics', requestIds,
+        });
+
+        it('closes the requests the admin picked too, in their name, with the volume it matched', async () => {
+            vi.mocked(getServerSession).mockResolvedValueOnce({ user: { id: 'admin_1', name: 'adam', role: 'ADMIN' } } as never);
+
+            const res = await POST(pickReq(['req_1', 'req_2']));
+
+            expect(res.status).toBe(200);
+            expect(mocks.closeFulfilled).toHaveBeenCalledTimes(1);
+            expect(mocks.closeFulfilled).toHaveBeenCalledWith('series_123', { ids: ['req_1', 'req_2'], by: 'adam', metadataSource: 'METRON', volumeId: '4050-1234' });
+        });
+
+        it('keeps only the request ids it can use, once each', async () => {
+            await POST(pickReq(['req_1', 7, '', null, { id: 'x' }, 'req_1', 'req_2']));
+            expect(mocks.closeFulfilled).toHaveBeenLastCalledWith('series_123', expect.objectContaining({ ids: ['req_1', 'req_2'], by: 'an admin' }));
+
+            for (const junk of ['req_1', [], [3, ''], null]) {
+                await POST(pickReq(junk));
+                expect(mocks.closeFulfilled).toHaveBeenLastCalledWith('series_123');
+            }
         });
     });
 

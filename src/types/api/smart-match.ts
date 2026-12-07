@@ -109,7 +109,7 @@ export interface MatchSeriesOk {
     newPath: string;
     metadataId: string;
     conflicts: number;
-    /** Open requests the match closed (plain accepts). */
+    /** Open requests the match closed: those it fulfils and those the admin picked (15C; an attach too). */
     requestsClosed?: number;
     /** #293: the issue the file matched already has its own file on disk, so this copy wasn't filed
      *  (a loose file went back to the awaiting-match folder). Counted in `conflicts` too. */

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
     findFirstIssue: vi.fn(), createIssue: vi.fn(), updateIssue: vi.fn(),
     safeRelocateFolder: vi.fn(), moveFileSafe: vi.fn(),
     folderOwner: vi.fn(), suggestFreeFolderName: vi.fn(), attachAsCollected: vi.fn(),
+    closeFulfilled: vi.fn(),
 }));
 
 vi.mock('next-auth/next', () => ({ getServerSession: vi.fn().mockResolvedValue({ user: { id: 'admin_1', role: 'ADMIN' } }) }));
@@ -46,6 +47,8 @@ vi.mock('@/lib/utils/safe-fs', () => ({
 vi.mock('@/lib/match-collision', () => ({
     folderOwner: mocks.folderOwner, suggestFreeFolderName: mocks.suggestFreeFolderName, attachAsCollected: mocks.attachAsCollected,
 }));
+// Which requests a match closes is request-fulfilment.ts's business (tested there).
+vi.mock('@/lib/request-fulfilment', () => ({ closeRequestsFulfilledBySeries: mocks.closeFulfilled }));
 
 const createReq = makePostJson('http://localhost/api/library/match-series');
 const OWNER = { id: 's1', name: 'Saga', year: 2012, publisher: 'Image', metadataSource: 'COMICVINE', metadataId: '49976', folderPath: '/comics/Image/Saga (2012)', isManga: false };
@@ -71,6 +74,7 @@ describe('match-series — folder collision guard', () => {
         mocks.folderOwner.mockResolvedValue(null);
         mocks.suggestFreeFolderName.mockResolvedValue('Saga (2012) (2)');
         mocks.attachAsCollected.mockResolvedValue({ attachmentId: 'attX', moved: 1, absorbed: 1, claimed: 0, skeletonsReplaced: 1, conflicts: 0 });
+        mocks.closeFulfilled.mockResolvedValue(0);
     });
 
     it('refuses to give two series one folder: 409, who owns it, a free name to offer — and nothing written', async () => {
@@ -147,6 +151,34 @@ describe('match-series — folder collision guard', () => {
         const res = await POST(createReq(tpbMatch({ collision: { mode: 'attach' } })));
         expect(res.status).toBe(502);
         expect((await res.json()).error).toMatch(/engine is unreachable/);
+        expect(mocks.closeFulfilled).not.toHaveBeenCalled();
+    });
+
+    // 15C: the collected edition is now in the owner's library, so the requests it fulfils close as a
+    // plain match's do (the rule asks for the owner, whose attached volumes it answers for), with the
+    // ones the admin picked; the toast says how many.
+    it('closes the requests the attach fulfils, and the ones the admin picked, and says how many', async () => {
+        mocks.folderOwner.mockResolvedValue(OWNER);
+        mocks.closeFulfilled.mockResolvedValueOnce(2);
+
+        const res = await POST(createReq(tpbMatch({ collision: { mode: 'attach' } })));
+
+        expect(res.status).toBe(200);
+        expect(mocks.closeFulfilled).toHaveBeenCalledWith('s1');
+        expect((await res.json()).requestsClosed).toBe(2);
+
+        await POST(createReq(tpbMatch({ collision: { mode: 'attach' }, requestIds: ['req_saga_tpb'] })));
+        expect(mocks.closeFulfilled).toHaveBeenLastCalledWith('s1', { ids: ['req_saga_tpb'], by: 'an admin', metadataSource: 'COMICVINE', volumeId: '55555' });
+    });
+
+    it('never fails the attach when closing its requests does', async () => {
+        mocks.folderOwner.mockResolvedValue(OWNER);
+        mocks.closeFulfilled.mockRejectedValueOnce(new Error('database is locked'));
+
+        const res = await POST(createReq(tpbMatch({ collision: { mode: 'attach' } })));
+
+        expect(res.status).toBe(200);
+        expect((await res.json()).requestsClosed).toBe(0);
     });
 });
 

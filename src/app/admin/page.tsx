@@ -27,6 +27,10 @@ import { InteractiveSearchModal } from "@/components/interactive-search-modal"
 import { ManualUploadDialog } from "@/components/manual-upload-dialog"
 import { MetronLimitsRow } from "@/components/metron-limits-row"
 import type { ActiveDownloadRow, AdminRequest, HealthReport, UpdateCheckReply } from "@/types/api/admin"
+import { WAITING_STATUSES, requestStatusLabel } from "@/lib/request-status"
+
+// 15C: the requests "Link to request..." offers besides the active ones - parked waiting for their issue.
+const LINKABLE_WAITING: readonly string[] = ['UNRELEASED', ...WAITING_STATUSES];
 
 // Skeleton for individual Stat Cards
 function StatSkeleton() {
@@ -228,7 +232,8 @@ export default function AdminPage() {
 
   const fetchRequests = async () => {
     try {
-      const res = await fetch('/api/admin/requests?activeOnly=true'); 
+      // 15C: the waiting requests too, for "Link to request..."; the queues below filter by status.
+      const res = await fetch('/api/admin/requests?activeOnly=true&includeWaiting=true');
       if (res.ok) setRequests(await res.json());
     } finally { setReqsLoading(false); }
   };
@@ -1127,7 +1132,8 @@ const mappedRequests = requests.map(req => {
                                         <option value="">Link to request...</option>
                                         {requests.map(r => (
                                             <option key={r.id} value={r.id}>
-                                                {r.seriesName} ({r.userName})
+                                                {/* 15C: a request parked waiting for its issue says so. */}
+                                                {r.seriesName} ({r.userName}){LINKABLE_WAITING.includes(r.status) ? ` - ${requestStatusLabel(r.status)}` : ''}
                                             </option>
                                         ))}
                                     </select>

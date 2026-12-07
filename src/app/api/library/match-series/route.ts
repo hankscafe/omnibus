@@ -102,6 +102,15 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
+    // 15C: the open requests the admin ticked in the Smart Matcher's picker close with the match, in
+    // their name (request-fulfilment.ts checks each is still open). Ids alone, once each.
+    const requestIds: string[] = Array.isArray(req.requestIds)
+        ? [...new Set((req.requestIds as unknown[]).filter((id): id is string => typeof id === 'string' && id.length > 0))]
+        : [];
+    const closeRequests = (seriesId: string): Promise<number> => requestIds.length > 0
+        ? closeRequestsFulfilledBySeries(seriesId, { ids: requestIds, by: session?.user?.name || 'an admin', metadataSource: targetSource, volumeId: targetMetaId })
+        : closeRequestsFulfilledBySeries(seriesId);
+
     Logger.log(`[Match Series Debug] Starting manual match. ID: ${targetMetaId} | Source: ${targetSource} | Path: ${oldFolderPath}`, 'debug');
 
     const libraries = await prisma.library.findMany();
@@ -320,12 +329,20 @@ export async function POST(request: Request) {
         if (attached.conflicts > 0) {
             Logger.log(`[Match Series] Attached "${realName}" to ${owner.name} with ${attached.conflicts} file(s) left in place (name already taken).`, 'warn');
         }
+        // 15C: the collected edition's books are in the library now, under the owner (whose attached
+        // volumes the rule answers for), so the requests they fulfil close as a plain match's do.
+        let requestsClosed = 0;
+        try {
+            requestsClosed = await closeRequests(owner.id);
+        } catch (e) {
+            Logger.log(`[Match Series] Couldn't close the requests this attach fulfilled: ${getErrorMessage(e)}`, 'warn');
+        }
         revalidateTag('library'); revalidatePath('/library'); revalidatePath('/library/series');
         return NextResponse.json({
             success: true, newPath: owner.folderPath, metadataId: targetMetaId,
             attachedTo: { id: owner.id, name: owner.name, folderPath: owner.folderPath },
             attachmentId: attached.attachmentId, moved: attached.moved, absorbed: attached.absorbed, claimed: attached.claimed,
-            skeletonsReplaced: attached.skeletonsReplaced, conflicts: attached.conflicts,
+            skeletonsReplaced: attached.skeletonsReplaced, conflicts: attached.conflicts, requestsClosed,
         } satisfies MatchSeriesOk);
     }
     if (owner) {
@@ -831,8 +848,9 @@ export async function POST(request: Request) {
         // The match is what finally puts a requested issue on disk, so it closes the requests that
         // were waiting for it (#240 review: the NEEDS_REVIEW one a review asked for, found by the
         // number it stored rather than a pack title). beta.009: in every waiting state, made against
-        // either provider, and the alert rings once per requester - request-fulfilment.ts.
-        if (existingRecord?.id) requestsClosed = await closeRequestsFulfilledBySeries(existingRecord.id);
+        // either provider, and the alert rings once per requester - request-fulfilment.ts. 15C: with the
+        // ones the admin picked.
+        if (existingRecord?.id) requestsClosed = await closeRequests(existingRecord.id);
     } catch (e) {
         Logger.log(`[Match Series] Couldn't close the requests this match fulfilled: ${getErrorMessage(e)}`, 'warn');
     }

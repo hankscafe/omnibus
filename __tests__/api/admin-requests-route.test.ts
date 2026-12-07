@@ -94,6 +94,29 @@ describe('GET /api/admin/requests', () => {
 
         expect(rows[0].releaseDate).toBe('2027-01-06');
     });
+
+    // The Admin Hub's queues read the active list; 15C: its "Link to request..." dropdown also offers
+    // the requests parked waiting for their issue, which a finished download is often the answer to.
+    const ACTIVE = ['PENDING', 'PENDING_APPROVAL', 'MANUAL_DDL', 'DOWNLOADING', 'STALLED', 'FAILED', 'ERROR', 'NEEDS_REVIEW'];
+    const statusesAskedFor = () => (vi.mocked(prisma.request.findMany).mock.calls.at(-1)?.[0] as { where: { status?: { in: string[] } } }).where.status?.in;
+
+    it('lists the active requests alone when asked for those', async () => {
+        await GET(new Request('http://localhost/api/admin/requests?activeOnly=true'));
+
+        expect([...statusesAskedFor()!].sort()).toEqual([...ACTIVE].sort());
+    });
+
+    it('adds the requests waiting for their issue when asked to', async () => {
+        await GET(new Request('http://localhost/api/admin/requests?activeOnly=true&includeWaiting=true'));
+
+        expect([...statusesAskedFor()!].sort()).toEqual([...ACTIVE, 'UNRELEASED', 'NOT_FOUND', 'AWAITING_RELEASE'].sort());
+    });
+
+    it('lists every request when asked for no subset', async () => {
+        await GET(new Request('http://localhost/api/admin/requests?includeWaiting=true'));
+
+        expect(statusesAskedFor()).toBeUndefined();
+    });
 });
 
 describe('PATCH /api/admin/requests (Mark completed)', () => {

@@ -20,6 +20,7 @@ import { extractIssueNumber } from "@/lib/utils/issue-parser"
 import { buildManualSuggestion, buildKeepCarry, cleanProviderId, findIssueIdByNumber, resolveIssueIdByNumber, acceptableForBulk, seriesQueryFromName, scoreSearchResult, pickSuggestion, closedRequestsNote, realSuggestion, matchedIssueLine, type ManualSuggestion, type MatchSuggestion, type SuggestionState } from "@/lib/utils/smart-match-search"
 import SmartMatchMetadataDialog, { type SmartMatchOverride, type SmartMatchSeed, buildFolderPreview, shouldEmbedIssueCover, COMIC_INFO_DEFAULT_KEYS } from "@/components/smart-match-metadata-dialog"
 import { FolderCollisionDialog, type FolderCollision, type CollisionResolution } from "@/components/folder-collision-dialog"
+import { RequestPickerDialog, pickerHasCandidates } from "@/components/request-picker-dialog"
 import { AttachLocalCollectedDialog } from "@/components/attach-local-collected-dialog"
 import { BookMarked } from "lucide-react"
 import SmartMatchBoundIssue from "@/components/smart-match-bound-issue"
@@ -31,6 +32,7 @@ import type { SearchReply, SearchResult } from '@/types/api/search';
 import type { IssueCoversReply, IssueDetailsReply, VolumeIssueStub } from '@/types/api/issue-details';
 import type { ArchivePreviewInfo, BulkMatchReply, BulkMatchResult, MatchSeriesFailure, MatchSeriesOk, PrefillReply, SweepInfo, UnmatchedItem } from '@/types/api/smart-match';
 import type { MatchPrefill } from '@/lib/utils/match-prefill';
+import type { PickableRequestRow, PickableRequestsReply } from '@/types/api/admin';
 
 /** What the metadata editor opens with: the item's suggestion, plus what its "Refresh from number"
  *  and "fill from provider" need. */
@@ -126,7 +128,10 @@ export default function SmartMatchPage() {
     const [processingId, setProcessingId] = useState<string | null>(null);
     // A match whose folder another series already owns (409 from match-series): the admin chooses
     // attach-as-collected or a folder name of its own, and the accept is re-sent with that choice.
-    const [collisionPrompt, setCollisionPrompt] = useState<{ series: UnmatchedItem; suggestion: MatchSuggestion; collision: FolderCollision } | null>(null);
+    // requestIds: the requests picked for this Accept (15C), sent again with the admin's answer.
+    const [collisionPrompt, setCollisionPrompt] = useState<{ series: UnmatchedItem; suggestion: MatchSuggestion; collision: FolderCollision; requestIds?: string[] } | null>(null);
+    // 15C: a loose file's Accept waiting on which open requests it closes.
+    const [requestPicker, setRequestPicker] = useState<{ series: UnmatchedItem; suggestion: MatchSuggestion; requests: PickableRequestRow[] } | null>(null);
     const [collisionBusy, setCollisionBusy] = useState(false);
     // A trade the provider has no volume for: attach it to a series of yours by name, as a LOCAL collected edition.
     const [localAttachItem, setLocalAttachItem] = useState<UnmatchedItem | null>(null);
@@ -593,7 +598,7 @@ export default function SmartMatchPage() {
         };
     };
 
-    const handleAcceptMatch = async (series: UnmatchedItem, suggestion: MatchSuggestion, opts?: { resolution?: CollisionResolution; promptOnCollision?: boolean }) => {
+    const handleAcceptMatch = async (series: UnmatchedItem, suggestion: MatchSuggestion, opts?: { resolution?: CollisionResolution; promptOnCollision?: boolean; requestIds?: string[] }) => {
         setProcessingId(series.id);
         try {
             Logger.log(`[Smart Match Debug] Accepting match for "${series.name}". Linking to ${suggestion.metadataSource || 'COMICVINE'} ID: ${suggestion.id}`, 'debug');
@@ -601,7 +606,11 @@ export default function SmartMatchPage() {
             const res = await fetch('/api/library/match-series', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ...(await buildMatchPayload(series, suggestion)), ...(opts?.resolution ? { collision: opts.resolution } : {}) })
+                body: JSON.stringify({
+                    ...(await buildMatchPayload(series, suggestion)),
+                    ...(opts?.resolution ? { collision: opts.resolution } : {}),
+                    ...(opts?.requestIds?.length ? { requestIds: opts.requestIds } : {}),
+                })
             });
 
             if (res.ok) {
@@ -617,7 +626,7 @@ export default function SmartMatchPage() {
                     // The collision's usual answer: the volume went UNDER the series that owns the folder.
                     toast({
                         title: "Added as a collected edition",
-                        description: `${suggestion.name} now sits under ${result.attachedTo.name} — ${result.moved} file(s) moved into its folder${result.conflicts > 0 ? `, ${result.conflicts} left in place (name already taken)` : ''}.`,
+                        description: `${suggestion.name} now sits under ${result.attachedTo.name} — ${result.moved} file(s) moved into its folder${result.conflicts > 0 ? `, ${result.conflicts} left in place (name already taken)` : ''}.${closedRequestsNote(result.requestsClosed)}`,
                         variant: result.conflicts > 0 ? "destructive" : undefined,
                     });
                 } else if (result.conflicts > 0) {
@@ -632,7 +641,7 @@ export default function SmartMatchPage() {
                 // The folder another series owns: ask, unless this is a bulk pass (then it's a failure
                 // the summary names, and the row stays for a single accept).
                 if (res.status === 409 && err.collision && opts?.promptOnCollision !== false) {
-                    setCollisionPrompt({ series, suggestion, collision: err.collision });
+                    setCollisionPrompt({ series, suggestion, collision: err.collision, requestIds: opts?.requestIds });
                     return false;
                 }
                 toast({ title: "Match Failed", description: err.error, variant: "destructive" });
@@ -644,6 +653,28 @@ export default function SmartMatchPage() {
         } finally {
             setProcessingId(null);
         }
+    };
+
+    // 15C: a loose file's own Accept first asks which open requests the file fulfils, when the matched
+    // volume has one or a request tied to no series is open (request-picker-dialog.tsx). Otherwise, or
+    // when the list can't be read, it matches at once as before - and the match still closes what it
+    // fulfils on its own. A folder's Accept, Accept Selected and Accept All never ask.
+    const handleAcceptClick = async (series: UnmatchedItem, suggestion: MatchSuggestion) => {
+        if (!series.isRawFile) return handleAcceptMatch(series, suggestion);
+        setProcessingId(series.id);
+        let requests: PickableRequestRow[] = [];
+        try {
+            const params = new URLSearchParams({ metadataSource: suggestion.metadataSource || 'COMICVINE', volumeId: String(suggestion.id) });
+            // The number the card shows as the file's issue.
+            const number = issueOverrides[series.id]?.issueNumber || extractIssueNumber(series.name);
+            if (number) params.set('number', number);
+            const res = await fetch(`/api/admin/requests/open?${params}`);
+            const data: PickableRequestsReply = await res.json().catch(() => ({}));
+            if (res.ok && Array.isArray(data.requests)) requests = data.requests;
+        } catch { /* unreadable: match as before */ }
+        if (!pickerHasCandidates(requests)) return handleAcceptMatch(series, suggestion);
+        setProcessingId(null);
+        setRequestPicker({ series, suggestion, requests });
     };
 
     const handleBulkAccept = async () => {
@@ -1438,7 +1469,7 @@ export default function SmartMatchPage() {
                                         className="flex-1 md:flex-none bg-green-600 hover:bg-green-700 text-white font-bold disabled:opacity-50 border-0"
                                         disabled={!suggestion || suggestion === 'NOT_FOUND' || suggestion === 'ERROR' || isSelectionMode}
                                         // Disabled unless the row has a real suggestion.
-                                        onClick={(e) => { e.stopPropagation(); handleAcceptMatch(series, suggestion as MatchSuggestion); }}
+                                        onClick={(e) => { e.stopPropagation(); handleAcceptClick(series, suggestion as MatchSuggestion); }}
                                     >
                                         <Check className="w-5 h-5 md:mr-2" /> <span className="hidden md:inline">Accept</span>
                                     </Button>
@@ -1979,13 +2010,28 @@ export default function SmartMatchPage() {
                     if (!collisionPrompt) return;
                     setCollisionBusy(true);
                     try {
-                        const ok = await handleAcceptMatch(collisionPrompt.series, collisionPrompt.suggestion, { resolution, promptOnCollision: false });
+                        const ok = await handleAcceptMatch(collisionPrompt.series, collisionPrompt.suggestion, { resolution, promptOnCollision: false, requestIds: collisionPrompt.requestIds });
                         if (ok) setCollisionPrompt(null);
                     } finally {
                         setCollisionBusy(false);
                     }
                 }}
             />
+
+            {/* REQUEST PICKER (15C) — a loose file's Accept: which open requests the match closes. */}
+            {requestPicker && (
+                <RequestPickerDialog
+                    seriesName={requestPicker.suggestion.name}
+                    fileName={requestPicker.series.name}
+                    requests={requestPicker.requests}
+                    onCancel={() => setRequestPicker(null)}
+                    onAccept={(requestIds) => {
+                        const { series, suggestion } = requestPicker;
+                        setRequestPicker(null);
+                        void handleAcceptMatch(series, suggestion, { requestIds });
+                    }}
+                />
+            )}
 
             {/* LOCAL COLLECTED EDITION — a trade the provider has no volume for, attached to a series by name. */}
             <AttachLocalCollectedDialog

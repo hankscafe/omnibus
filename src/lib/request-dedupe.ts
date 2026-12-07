@@ -17,6 +17,7 @@ import { prisma } from '@/lib/db';
 import { Logger } from '@/lib/logger';
 import { isSameIssue } from '@/lib/utils/issue-parser';
 import { ownedCoverageBySeries } from '@/lib/coverage-ownership';
+import { rowInRequestLane, RUN_LANE } from '@/lib/request-lane';
 
 // The statuses that mean "this request still owns its link": a sibling in one of them is a genuine
 // wait-for-it duplicate. DOWNLOADING is the in-flight one; IMPORTING is the pack handed to the
@@ -89,11 +90,17 @@ export function verdictForLinkSiblings(siblingStatuses: string[], issueOwned: bo
  * Is this issue already in the library? Same ownership question the request routes ask before
  * creating a request at all (a file-backed run issue of the series, or one reprinted by an owned
  * collected edition), answered for a (volume, issue number) pair instead of an in-memory set.
+ *
+ * 15D: in the lane the request is for (request-lane.ts) - an annual's request is never in the
+ * library by the run's issue of its number, and a collected edition reprints the run's issues
+ * only. A request with no lane is answered by its number, in any lane, as before.
  */
 export async function issueIsInLibrary(opts: {
   volumeId?: string | null;
   metadataSource?: string | null;
   issueNumber?: string | null;
+  isAnnual?: boolean | null;
+  attachedVolumeId?: string | null;
 }): Promise<boolean> {
   const volumeId = opts.volumeId;
   const issueNumber = (opts.issueNumber || '').trim();
@@ -111,10 +118,13 @@ export async function issueIsInLibrary(opts: {
 
   const files = await prisma.issue.findMany({
     where: { seriesId: series.id, filePath: { not: null } },
-    select: { number: true }
+    select: { number: true, isAnnual: true, attachedVolumeId: true }
   });
-  const covered = (await ownedCoverageBySeries({ seriesId: series.id })).get(series.id) || [];
-  return [...files.map(f => f.number), ...covered].some(n => isSameIssue(n, issueNumber));
+  const inLane = files.filter(f => rowInRequestLane(f, opts)).map(f => f.number);
+  const covered = rowInRequestLane(RUN_LANE, opts)
+    ? (await ownedCoverageBySeries({ seriesId: series.id })).get(series.id) || []
+    : [];
+  return [...inLane, ...covered].some(n => isSameIssue(n, issueNumber));
 }
 
 /**
@@ -144,11 +154,11 @@ export async function settleDuplicateOnLink(link: string | null | undefined, req
 
   const req = await prisma.request.findUnique({
     where: { id: requestId },
-    select: { volumeId: true, metadataSource: true, issueNumber: true, activeDownloadName: true, userId: true }
+    select: { volumeId: true, metadataSource: true, issueNumber: true, activeDownloadName: true, userId: true, isAnnual: true, attachedVolumeId: true }
   });
   const issueNumber = req ? issueNumberOf(req) : null;
   const owned = issueNumber
-    ? await issueIsInLibrary({ volumeId: req?.volumeId, metadataSource: req?.metadataSource, issueNumber })
+    ? await issueIsInLibrary({ volumeId: req?.volumeId, metadataSource: req?.metadataSource, issueNumber, isAnnual: req?.isAnnual, attachedVolumeId: req?.attachedVolumeId })
     : false;
 
   const verdict = verdictForLinkSiblings(siblings.map(s => s.status), owned);

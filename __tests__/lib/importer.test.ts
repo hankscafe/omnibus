@@ -890,6 +890,91 @@ describe('File System: Importer Engine', () => {
             expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
             expect(out.alerts).not.toContain('comic_available');
         });
+
+        // 15D: a request that says which lane it is for - the run, an annual, a trade's or a
+        // Special's book - is done only by a download filed in that lane. Before, "Annual #3" closed
+        // on the run's #3 and the run's #3 on an annual, while the issue asked for stayed missing.
+        describe('the lane a request is for (15D)', () => {
+            const row = (number: string, over: Record<string, unknown> = {}) => ({
+                id: `iss_${number}_${over.attachedVolumeId ?? 'run'}`, seriesId: 'series_1', number, releaseDate: null, isAnnual: false,
+                filePath: null, status: 'WANTED', name: null, description: null, writers: null, artists: null, characters: null,
+                attachedVolumeId: null, ...over,
+            });
+            const volumesNamed = async (names: Record<string, string>) => {
+                const { prisma } = await import('@/lib/db');
+                (prisma.attachedVolume.findMany as any).mockImplementation(async (q: any) =>
+                    q?.where?.kind ? [] : Object.entries(names).filter(([id]) => !q?.where?.id?.in || q.where.id.in.includes(id)).map(([id, name]) => ({ id, name })));
+            };
+            const annualFile = { number: '3', format: 'Annual' };
+            afterEach(async () => {
+                const { prisma } = await import('@/lib/db');
+                (prisma.attachedVolume.findMany as any).mockReset().mockResolvedValue([]);
+            });
+
+            it("holds an annual's request for a person when the download is the run's issue of its number", async () => {
+                const out = await download({ activeDownloadName: 'Bellatrix 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: null });
+                expect(out.numbers).toEqual(['3']);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+                expect(out.closed.req_1.statusNote).toMatch(
+                    /^The download was #3, not the Annual #3 this request asked for, so it was filed as #3 \((\d+_)?Bellatrix #003\.cbz\) and Annual #3 is still missing\.$/);
+                expect(out.alerts).toEqual(['import_needs_review']);
+                expect(out.logged('warn', /Bellatrix #003\.cbz: the download was #3, but request req_1 asked for Annual #3 - holding it for review/)).toBe(true);
+            });
+
+            it("holds the run's request when the download is an annual", async () => {
+                const out = await download({ activeDownloadName: 'Bellatrix 003.cbz', issueNumber: '3', isAnnual: false, attachedVolumeId: null }, annualFile);
+                expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW', statusNote: expect.stringMatching(/^The download was Annual #3, not the #3 this request asked for/) });
+                expect(out.alerts).not.toContain('comic_available');
+            });
+
+            it("closes an annual's request on an annual of its number", async () => {
+                const out = await download({ activeDownloadName: 'Bellatrix Annual 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: null }, annualFile);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                expect(out.alerts).toContain('comic_available');
+            });
+
+            it("closes a request for an annual volume's issue only when the download fills that volume's row", async () => {
+                const { prisma } = await import('@/lib/db');
+                await volumesNamed({ av_96: "Bellatrix '96", av_08: 'Bellatrix 2008' });
+                (prisma.issue.findMany as any).mockResolvedValue([row('3', { isAnnual: true, attachedVolumeId: 'av_96' })]);
+                const hit = await download({ activeDownloadName: "Bellatrix '96 Annual 003.cbz", issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, annualFile);
+                expect(hit.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+
+                (prisma.issue.findMany as any).mockResolvedValue([row('3', { isAnnual: true, attachedVolumeId: 'av_08' })]);
+                const miss = await download({ activeDownloadName: "Bellatrix '96 Annual 003.cbz", issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, annualFile);
+                expect(miss.closed.req_1).toMatchObject({
+                    status: 'NEEDS_REVIEW',
+                    statusNote: expect.stringMatching(/^The download was Bellatrix 2008 Annual #3, not the Bellatrix '96 Annual #3 this request asked for, so it was filed as Bellatrix 2008 Annual #3 \(.+\) and Bellatrix '96 Annual #3 is still missing\.$/),
+                });
+            });
+
+            it("names a volume with no name by its lane alone", async () => {
+                const { prisma } = await import('@/lib/db');
+                await volumesNamed({ av_96: "Bellatrix '96" });
+                (prisma.issue.findMany as any).mockResolvedValue([row('3', { isAnnual: true, attachedVolumeId: 'av_08' })]);
+                const out = await download({ activeDownloadName: 'Bellatrix Annual 003.cbz', issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' }, annualFile);
+                expect(out.closed.req_1).toMatchObject({ status: 'NEEDS_REVIEW', statusNote: expect.stringMatching(/^The download was Annual #3, not the Bellatrix '96 Annual #3 this request/) });
+            });
+
+            it('closes a request with no lane on its number alone, as before', async () => {
+                const out = await download({ activeDownloadName: 'Bellatrix 003.cbz', issueNumber: '3' }, annualFile);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+            });
+
+            it('closes each request on a shared link by its own lane', async () => {
+                await onLink([
+                    { id: 'req_1', issueNumber: '3', activeDownloadName: 'Bellatrix 003.cbz', isAnnual: false, attachedVolumeId: null },
+                    { id: 'req_2', issueNumber: '3', activeDownloadName: 'Bellatrix Annual #3', isAnnual: true, attachedVolumeId: null },
+                    { id: 'req_3', issueNumber: '3', activeDownloadName: 'Bellatrix #3' },
+                ]);
+                const out = await download({ activeDownloadName: 'Bellatrix 003.cbz', issueNumber: '3', downloadLink: LINK, isAnnual: false, attachedVolumeId: null });
+                expect(out.closed).toEqual({
+                    req_1: expect.objectContaining({ status: 'COMPLETED' }),
+                    req_2: expect.objectContaining({ status: 'NEEDS_REVIEW' }),
+                    req_3: expect.objectContaining({ status: 'COMPLETED' }),
+                });
+            });
+        });
     });
 
     // A series row whose folderPath isn't strictly inside a library - a library root itself, or a

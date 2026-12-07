@@ -106,6 +106,16 @@ model Request {
   // (and requests that aren't for one issue: a whole-title reading-list import, a manual pack link)
   // have none, and every reader falls back to the name parse for them.
   issueNumber        String?
+  // 15D: WHICH of the series' lanes the issue is in - the two fields an Issue row has. A series page
+  // lists the run, its annuals (each annual volume its own lane, #203), its collected editions and
+  // its Specials (#255), and one number is in several of them; a request filed under the series'
+  // volume with "1" used to be taken for the run's #1 by the monitor, the importer and every "is it
+  // in the library" check. isAnnual null = no lane: a request from before 15D, or from a door that
+  // doesn't know one (Discover, a reading list, the calendar) - read by its number alone, as before.
+  // attachedVolumeId is the AttachedVolume's id with no relation on purpose: the backup doesn't carry
+  // AttachedVolume, and a volume detached later must not take its requests with it.
+  isAnnual           Boolean?
+  attachedVolumeId   String?
   failedLinks        String? @default("[]")
   // Set when an admin dismisses/snoozes the System Health warning for this request. Snoozed items are
   // excluded from health flagging and from the AWAITING_RELEASE retry sweep until this timestamp passes.

@@ -57,6 +57,8 @@ describe('/library/issues — requesting from the Missing Issues view', () => {
         expect(requests[0]).toEqual({
             type: 'issue', cvId: '42821', name: 'Batman #12: The Court of Owls', year: '2016',
             publisher: 'DC Comics', image: '/api/library/cover?path=x', issueNumber: '12', metadataSource: 'COMICVINE',
+            // 15D: the lane it is for - here the run.
+            isAnnual: false, attachedVolumeId: null,
         });
         // The button turns into a receipt and can't fire twice.
         const done = await screen.findByRole('button', { name: 'Request Batman #12' });
@@ -76,6 +78,31 @@ describe('/library/issues — requesting from the Missing Issues view', () => {
 
         await waitFor(() => expect(requests).toHaveLength(2));
         expect(requests.map(r => r.name).sort()).toEqual(['Batman Annual #1', 'Volume 01']);
+    });
+
+    // 15D: the request says which lane of the series it is for, the same way the series page does.
+    it('files each issue in its own lane', async () => {
+        setup([
+            wanted('run', { number: '2' }),
+            wanted('ann', { number: '1', isAnnual: true, attachedVolumeId: 'av_96' }),
+            wanted('tpb', { number: '1', name: 'Volume 01', isCollected: true, collectionName: 'From the Ashes', seriesName: 'X-Men', attachedVolumeId: 'av_ashes' }),
+            wanted('sp', { number: '3', isSpecial: true, specialName: 'Ark-M', seriesName: 'Absolute Batman' }),
+        ]);
+        render(<LibraryIssuesPage />);
+
+        for (const name of ['Request Batman #2', 'Request Batman #1', 'Request X-Men #1', 'Request Absolute Batman #3']) {
+            fireEvent.click(await screen.findByRole('button', { name }));
+        }
+
+        await waitFor(() => expect(requests).toHaveLength(4));
+        const lanes = Object.fromEntries(requests.map(r => [r.name, 'isAnnual' in r ? { isAnnual: r.isAnnual, attachedVolumeId: r.attachedVolumeId } : 'none']));
+        expect(lanes).toEqual({
+            'Batman #2': { isAnnual: false, attachedVolumeId: null },
+            'Batman Annual #1': { isAnnual: true, attachedVolumeId: 'av_96' },
+            'Volume 01': { isAnnual: false, attachedVolumeId: 'av_ashes' },
+            // A Special that can't name its volume files no lane.
+            'Ark-M #3': 'none',
+        });
     });
 
     it('offers Request only where the API says a request can resolve, and only to users who may', async () => {

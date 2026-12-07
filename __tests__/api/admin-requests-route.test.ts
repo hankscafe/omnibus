@@ -160,8 +160,8 @@ describe('PATCH /api/admin/requests (Mark completed)', () => {
         expect(mocks.markRequestsCompleted).toHaveBeenLastCalledWith(['r1'], { notify: false, by: 'adam' });
     });
 
-    // The search worker never checks a request's status, so a closed request's queued search would
-    // still run - and download the issue.
+    // Housekeeping: the search worker skips a closed request's search when its job starts (queue.ts),
+    // so this only keeps the queue to what is still wanted.
     it('takes the queued search of every request it closed off the queue', async () => {
         mocks.getJob.mockImplementation(async (id: string) => id === 'SEARCH_r2' ? null : { id, remove: mocks.removeJob });
 

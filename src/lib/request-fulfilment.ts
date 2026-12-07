@@ -109,8 +109,9 @@ function keysOf(s: SeriesIds): SeriesKey[] {
 
 const SERIES_WITH_VOLUMES = { ...SERIES_FIELDS, attachedVolumes: { select: { metadataSource: true, volumeId: true } } } as const;
 
-/** Does a series answer to a request made for (source, volumeId)? */
-function seriesAnswers(s: SeriesRow, source: string, volumeId: string): boolean {
+/** Does a series answer to a request made for (source, volumeId)? Its own provider id, the other
+ *  provider's id it stores, or its local id - never the bare number another provider can share. */
+export function seriesAnswers(s: Pick<SeriesRow, 'id' | 'metadataId' | 'metadataSource' | 'cvId' | 'metronId'>, source: string, volumeId: string): boolean {
     return (s.metadataSource === source && s.metadataId === volumeId)
         || (source === 'COMICVINE' && s.cvId != null && String(s.cvId) === volumeId)
         || (source === 'METRON' && s.metronId != null && String(s.metronId) === volumeId)

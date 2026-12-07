@@ -177,6 +177,9 @@ type ImportingRequest = {
   volumeId: string;
   metadataSource: string;
   issueNumber: string | null;
+  // 15D: the lane of the series it is for (request-lane.ts); null on a request with none.
+  isAnnual?: boolean | null;
+  attachedVolumeId?: string | null;
   activeDownloadName: string | null;
   imageUrl: string | null;
   downloadLink?: string | null;
@@ -266,7 +269,9 @@ async function closeImportingRequest(req: ImportingRequest, tally: HandoffTally)
     ? await issueIsInLibrary({
         volumeId: req.volumeId,
         metadataSource: req.metadataSource,
-        issueNumber
+        issueNumber,
+        isAnnual: req.isAnnual,
+        attachedVolumeId: req.attachedVolumeId
       })
     : tally.imported > 0;
 
@@ -358,6 +363,8 @@ export async function reconcileImportHandoffs(
       volumeId: true,
       metadataSource: true,
       issueNumber: true,
+      isAnnual: true,
+      attachedVolumeId: true,
       activeDownloadName: true,
       imageUrl: true,
       downloadLink: true,
@@ -417,6 +424,8 @@ export async function reconcileImportHandoffs(
       volumeId: true,
       metadataSource: true,
       issueNumber: true,
+      isAnnual: true,
+      attachedVolumeId: true,
       activeDownloadName: true,
       imageUrl: true,
       updatedAt: true,
@@ -431,7 +440,9 @@ export async function reconcileImportHandoffs(
     const owned = await issueIsInLibrary({
       volumeId: req.volumeId,
       metadataSource: req.metadataSource,
-      issueNumber
+      issueNumber,
+      isAnnual: req.isAnnual,
+      attachedVolumeId: req.attachedVolumeId
     });
     if (!owned) continue;
     await closeAsCompleted(req, { imported: 0, unmatched: 0, reason: 'recheck' });

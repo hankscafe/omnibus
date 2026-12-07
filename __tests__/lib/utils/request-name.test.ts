@@ -1,7 +1,7 @@
 // The one composite both request doors file under. These pin the series page's historical
 // behaviour (extracted verbatim) so the Missing Issues view can never file a different string.
 import { describe, it, expect } from 'vitest';
-import { requestNameFor } from '@/lib/utils/request-name';
+import { requestNameFor, requestLaneFor } from '@/lib/utils/request-name';
 
 describe('requestNameFor', () => {
     it('files a plain issue as "Series #N"', () => {
@@ -54,5 +54,35 @@ describe('requestNameFor', () => {
         // Collected outranks annual: the attachment's kind is the explicit decision about the file.
         expect(requestNameFor({ seriesName: 'X-Men', number: '1', parsedNum: 1, isCollected: true, isAnnual: true, name: 'The Book' }).composite)
             .toBe('The Book');
+    });
+});
+
+// 15D: the lane a request is for rides along with its name, from the same helper, so both doors
+// file it the same way. A row that can't say which volume it belongs to files no lane at all -
+// never the run's, which would be a wrong answer instead of no answer.
+describe('requestLaneFor', () => {
+    it("files a run issue in the run", () => {
+        expect(requestLaneFor({ isAnnual: false, attachedVolumeId: null })).toEqual({ isAnnual: false, attachedVolumeId: null });
+        expect(requestLaneFor({})).toEqual({ isAnnual: false, attachedVolumeId: null });
+    });
+
+    it("files an annual under its annual volume, or as an annual with none", () => {
+        expect(requestLaneFor({ isAnnual: true, attachedVolumeId: 'av_96' })).toEqual({ isAnnual: true, attachedVolumeId: 'av_96' });
+        expect(requestLaneFor({ isAnnual: true, attachedVolumeId: null })).toEqual({ isAnnual: true, attachedVolumeId: null });
+    });
+
+    it("files a collected edition's book under its edition, kept as its own series or not", () => {
+        expect(requestLaneFor({ isCollected: true, attachedVolumeId: 'av_owls', collectionId: 'av_owls' })).toEqual({ isAnnual: false, attachedVolumeId: 'av_owls' });
+        // #239: a book of an edition kept as its own series has no lane row in the parent; its edition is its shelf's id.
+        expect(requestLaneFor({ isCollected: true, attachedVolumeId: null, collectionId: 'av_owls' })).toEqual({ isAnnual: false, attachedVolumeId: 'av_owls' });
+    });
+
+    it("files a Special's book under its Special", () => {
+        expect(requestLaneFor({ isSpecial: true, attachedVolumeId: 'av_arkm' })).toEqual({ isAnnual: false, attachedVolumeId: 'av_arkm' });
+    });
+
+    it("files no lane for a collected book or a Special that can't name its volume", () => {
+        expect(requestLaneFor({ isCollected: true, attachedVolumeId: null, collectionId: null })).toBeNull();
+        expect(requestLaneFor({ isSpecial: true, attachedVolumeId: null })).toBeNull();
     });
 });

@@ -22,8 +22,31 @@ import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import { followSeries, followSeriesByCatalogId } from '@/lib/follows';
 import { seriesFolderSegments } from '@/lib/utils/naming';
 import type { RequestRow } from '@/types/api/request';
+import { seriesAnswers } from '@/lib/request-fulfilment';
+import type { RequestLane } from '@/lib/request-lane';
 
 export const dynamic = 'force-dynamic';
+
+/**
+ * 15D: the lane of the series a single issue's request is for (request-lane.ts), from what the page
+ * sent - kept only for an attached volume of the series the request is filed under, whose own kind
+ * then says whether it is an annual (the page's word doesn't). A volume of another series, or one
+ * gone since the page loaded, files no lane: the request is read by its number, as before.
+ */
+async function laneFromBody(body: Record<string, unknown>, metadataSource: string, volumeId: string): Promise<RequestLane & { collected: boolean }> {
+  const none = { isAnnual: null, attachedVolumeId: null, collected: false };
+  const volume = typeof body.attachedVolumeId === 'string' && body.attachedVolumeId ? body.attachedVolumeId : null;
+  if (!volume) return typeof body.isAnnual === 'boolean' ? { isAnnual: body.isAnnual, attachedVolumeId: null, collected: false } : none;
+  const attached = await prisma.attachedVolume.findUnique({
+    where: { id: volume },
+    select: { id: true, kind: true, series: { select: { id: true, metadataId: true, metadataSource: true, cvId: true, metronId: true } } },
+  });
+  if (!attached || !seriesAnswers(attached.series, metadataSource, volumeId)) {
+    Logger.log(`[Request] The page asked for attached volume ${volume}, which is not a volume of series ${metadataSource} ${volumeId}; the request is filed without its lane.`, 'warn');
+    return none;
+  }
+  return { isAnnual: attached.kind === 'ANNUAL', attachedVolumeId: attached.id, collected: attached.kind === 'COLLECTED' };
+}
 
 export async function GET(request: NextRequest) {
   const token = await getToken({ req: request });
@@ -461,7 +484,12 @@ export async function POST(request: NextRequest) {
       });
 
     } else {
-      const searchName = type === 'issue' && body.issueNumber && !name.includes(`#${body.issueNumber}`)
+      const lane = type === 'issue'
+        ? await laneFromBody(body, metadataSource, resolvedCvId.toString())
+        : { isAnnual: null, attachedVolumeId: null, collected: false };
+      // A collected edition is searched for by its own title (#203 COLLECTED, request-name.ts): its
+      // book's number tacked on would hunt for a single issue that isn't the book.
+      const searchName = type === 'issue' && body.issueNumber && !lane.collected && !name.includes(`#${body.issueNumber}`)
         ? `${name} #${body.issueNumber}` : name;
 
       if (body.issueNumber && (!image || image.includes('placeholder') || image.includes('default'))) {
@@ -476,6 +504,7 @@ export async function POST(request: NextRequest) {
         data: {
           userId: userId, volumeId: resolvedCvId.toString(), metadataSource: metadataSource,
           status: issueStatus, issueNumber: type === 'issue' && body.issueNumber ? String(body.issueNumber) : null,
+          isAnnual: lane.isAnnual, attachedVolumeId: lane.attachedVolumeId,
           activeDownloadName: searchName, imageUrl: image,
           downloadLink: skipIndexers && issueStatus === 'PENDING_APPROVAL' ? 'DIRECT_GETCOMICS' : null
         }

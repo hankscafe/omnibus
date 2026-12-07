@@ -151,6 +151,8 @@ export async function GET(request: Request) {
                 // #255: a Special is requested under its own volume's name, never as the run's "#N".
                 isSpecial: i.attachedVolume?.kind === 'SPECIAL',
                 specialName: i.attachedVolume?.kind === 'SPECIAL' ? (i.attachedVolume?.name ?? null) : null,
+                // 15D: the lane a request from this row is for (request-name.ts requestLaneFor).
+                attachedVolumeId: i.attachedVolumeId ?? null,
                 seriesMetadataId,
                 metadataSource: i.series?.metadataSource || 'COMICVINE',
                 requestable,

@@ -624,8 +624,8 @@ describe('closeRequestsFulfilledBySeries with the requests the admin picked (15C
         }));
     });
 
-    // The search worker never reads a request's status: a closed request's queued search would still
-    // run and download the issue (Mark completed drops them the same way).
+    // Housekeeping, as Mark completed does: the search worker skips a closed request's search when
+    // its job starts (queue.ts), so this only keeps the queue to what is still wanted.
     it("takes the closed picks' queued searches off the queue", async () => {
         db.requests = [
             requestRow('req_naruto', { status: 'PENDING', volumeId: '0', issueNumber: null, activeDownloadName: 'Naruto' }),

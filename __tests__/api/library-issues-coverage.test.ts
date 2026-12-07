@@ -73,3 +73,23 @@ describe('GET /api/library/issues — a Special', () => {
         ]);
     });
 });
+
+// 15D: a request from this view says which lane of the series it is for, as the series page's do.
+describe('GET /api/library/issues — the lane a row is in', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mocks.seriesFindMany.mockResolvedValue([]);
+    });
+
+    it('says which attached volume each row belongs to', async () => {
+        mocks.issueFindMany.mockResolvedValueOnce([
+            wanted('a1', '1', { isAnnual: true, attachedVolumeId: 'av_96', attachedVolume: { kind: 'ANNUAL', name: "Batman '96" } }),
+            wanted('i1', '1'),
+        ]).mockResolvedValueOnce([]);
+        const body = await (await GET(new Request('http://localhost/api/library/issues?status=WANTED&limit=10'))).json();
+        expect(body.issues.map((i: any) => [i.id, i.isAnnual, i.attachedVolumeId])).toEqual([
+            ['a1', true, 'av_96'],
+            ['i1', false, null],
+        ]);
+    });
+});

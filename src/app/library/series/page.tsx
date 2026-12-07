@@ -37,7 +37,7 @@ import { FolderCollisionDialog, type FolderCollision, type CollisionResolution }
 import { CoverageField } from "@/components/coverage-field"
 import { CollectedReadButton, CollectedProgressBadge } from "@/components/collected-read-button"
 import { CoveredIssuesSection } from "@/components/covered-issues-section"
-import { requestNameFor } from "@/lib/utils/request-name"
+import { requestNameFor, requestLaneFor } from "@/lib/utils/request-name"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
 import { dialogBookTypePayload, dialogChoice } from "@/lib/book-type"
 import { RefreshMetadataButton } from "@/components/refresh-metadata-button"
@@ -624,6 +624,8 @@ function SeriesContent() {
             name: issue.name, isAnnual: issue.isAnnual, isCollected: issue.isCollected, collectionName: issue.collectionName,
             isSpecial: issue.isSpecial, specialName: issue.specialName,
         });
+        // 15D: which of the series' lanes this row is in, so a request for Annual #1 is never the run's #1.
+        const lane = requestLaneFor(issue);
 
         setRequestingIds(prev => new Set(prev).add(issue.id));
         try {
@@ -638,7 +640,8 @@ function SeriesContent() {
                   publisher: seriesInfo.publisher || "Unknown",
                   image: issue.coverUrl || seriesInfo.cover,
                   issueNumber: reqNum || undefined,
-                  metadataSource: seriesInfo.metadataSource
+                  metadataSource: seriesInfo.metadataSource,
+                  ...(lane ?? {}),
               })
           });
           if (res.ok) {

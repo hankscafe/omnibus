@@ -222,6 +222,39 @@ describe('reconcileImportHandoffs', () => {
         });
     });
 
+    // 15D: the library is asked for the issue in the lane the request is for - an annual's request
+    // is never done because the run's issue of its number is on disk.
+    describe('the lane a request is for (15D)', () => {
+        const readsLane = (status: string) =>
+            expect(mocks.requestFindMany).toHaveBeenCalledWith(expect.objectContaining({
+                where: expect.objectContaining({ status }),
+                select: expect.objectContaining({ isAnnual: true, attachedVolumeId: true }),
+            }));
+
+        it('asks for the issue in the lane of a request whose batch settled', async () => {
+            requestsAt([importingRequest({ isAnnual: true, attachedVolumeId: 'av_96' })]);
+            mocks.handoffFindMany.mockResolvedValue([{ outcome: 'IMPORTED' }]);
+
+            await expect(reconcileImportHandoffs()).resolves.toEqual({ completed: 0, review: 1, waiting: 0 });
+
+            expect(mocks.issueIsInLibrary).toHaveBeenCalledWith({
+                volumeId: '101', metadataSource: 'COMICVINE', issueNumber: '37', isAnnual: true, attachedVolumeId: 'av_96'
+            });
+            readsLane('IMPORTING');
+        });
+
+        it('re-checks a reviewed request in its own lane', async () => {
+            requestsAt([reviewedRequest({ isAnnual: false, attachedVolumeId: null })]);
+
+            await reconcileImportHandoffs();
+
+            expect(mocks.issueIsInLibrary).toHaveBeenCalledWith({
+                volumeId: '101', metadataSource: 'COMICVINE', issueNumber: '37', isAnnual: false, attachedVolumeId: null
+            });
+            readsLane('NEEDS_REVIEW');
+        });
+    });
+
     // #240 PR B (review, hankscafe): NEEDS_REVIEW is a verdict about a moment, not forever. The
     // window between "routed" and "imported" is minutes to hours, and a pack imported by another
     // route than the Smart Matcher lands later still — so every cycle re-asks the library.

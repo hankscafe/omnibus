@@ -1,9 +1,10 @@
 // src/lib/request-search-jobs.ts
 //
-// The search worker never checks a request's status, so a closed request's queued search would still
-// run - and download the issue. Whatever closes a request by hand takes its queued search off the
-// queue: Request Management's Mark completed (beta.010) and the Smart Matcher's request picker (15C).
-// One already running can't be removed (it is locked).
+// Whatever closes a request by hand takes its queued search off the queue: Request Management's Mark
+// completed (beta.010) and the Smart Matcher's request picker (15C). Housekeeping, not a guard: the
+// search worker skips a request that is no longer PENDING when its job starts, and drops a result
+// for one closed while it searched (queue.ts, v1.4.10-beta.011), so a search left behind only costs
+// a database read. One already running can't be removed (it is locked).
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 

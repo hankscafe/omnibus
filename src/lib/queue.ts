@@ -19,6 +19,7 @@ import { isSameIssue, extractIssueNumber } from '@/lib/utils/issue-parser';
 import { requestedIssueRow } from '@/lib/utils/attachment-name';
 import { requestedIssueRows, releasedWithinDays, FRESH_RELEASE_DAYS, FRESH_RETRY_HOURS } from '@/lib/requested-release';
 import { issueNumberOf, settleDuplicateOnLink } from '@/lib/request-dedupe';
+import { rowInRequestLane, RUN_LANE } from '@/lib/request-lane';
 import { processPageSweepChunk } from '@/lib/pages/page-sweep';
 import { SCHEDULE_SEED_KEY, newScheduleSeed, scheduleOffsetMs } from '@/lib/schedule-jitter';
 import { SCHEDULE_KEYS, scheduleValue } from '@/lib/schedule-defaults';
@@ -1017,7 +1018,7 @@ export function initWorker() {
                     const existingReqs: any[] = candidateVolumeIds.length
                         ? await prisma.request.findMany({
                             where: { volumeId: { in: candidateVolumeIds } },
-                            select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, status: true }
+                            select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, status: true, isAnnual: true, attachedVolumeId: true }
                         })
                         : [];
 
@@ -1031,8 +1032,11 @@ export function initWorker() {
                         // for — the monitor then queued a fresh request and the same pack came down again.
                         // Rows that predate the column (and requests that aren't for one issue: a
                         // reading-list title import, a manual pack link) fall back to the name parse.
+                        // 15D: and the lane - a candidate is one of the run's issues, so a request for
+                        // an annual, a trade's book or a Special's of the same number (request-lane.ts)
+                        // is not its request. One with no lane is read by its number, as before.
                         const alreadyReq = existingReqs.find(r => {
-                            if (r.volumeId !== c.volume_id) return false;
+                            if (r.volumeId !== c.volume_id || !rowInRequestLane(RUN_LANE, r)) return false;
                             const reqNum = issueNumberOf(r);
                             return reqNum ? isSameIssue(reqNum, c.issue_number) : false;
                         });
@@ -1068,6 +1072,9 @@ export function initWorker() {
                                     // #240: the issue this request is for, kept alongside the search name the
                                     // download will overwrite with the release's own title.
                                     issueNumber: c.issue_number != null ? String(c.issue_number) : null,
+                                    // 15D: in the run, where every candidate is.
+                                    isAnnual: RUN_LANE.isAnnual,
+                                    attachedVolumeId: RUN_LANE.attachedVolumeId,
                                     activeDownloadName: c.search_name,
                                     imageUrl: c.image_url || null
                                 }

@@ -120,6 +120,82 @@ describe('issueIsInLibrary', () => {
     });
 });
 
+// 15D: one number can be in several lanes of a series - the run's #1, Annual #1, a trade's Vol. 1,
+// a Special's #1. A request that says which lane it is for is in the library only by a file of
+// that lane; one with no lane is read by its number, as before.
+describe('issueIsInLibrary: the lane a request is for (15D)', () => {
+    const library = (files: Record<string, unknown>[], covers?: string) =>
+        mocks.issueFindMany.mockImplementation(async (args: { where?: { coversIssues?: unknown } }) =>
+            args?.where?.coversIssues ? (covers ? [{ seriesId: 's1', coversIssues: covers }] : []) : files);
+    const ask = (lane: Record<string, unknown>) =>
+        issueIsInLibrary({ volumeId: '101', metadataSource: 'COMICVINE', issueNumber: '1', ...lane });
+    const run = { isAnnual: false, attachedVolumeId: null };
+
+    beforeEach(() => {
+        mocks.seriesFindFirst.mockResolvedValue({ id: 's1' });
+    });
+
+    it("never answers an annual's request with the run's issue, nor the run's with an annual", async () => {
+        library([{ number: '1', isAnnual: false, attachedVolumeId: null }]);
+        await expect(ask(run)).resolves.toBe(true);
+        await expect(ask({ isAnnual: true, attachedVolumeId: 'av_96' })).resolves.toBe(false);
+        await expect(ask({ isAnnual: true, attachedVolumeId: null })).resolves.toBe(false);
+
+        library([{ number: '1', isAnnual: true, attachedVolumeId: 'av_96' }]);
+        await expect(ask(run)).resolves.toBe(false);
+        await expect(ask({ isAnnual: true, attachedVolumeId: 'av_96' })).resolves.toBe(true);
+        await expect(ask({ isAnnual: true, attachedVolumeId: 'av_08' })).resolves.toBe(false);
+    });
+
+    it("answers a collected edition's or a Special's request with that volume's own book only", async () => {
+        library([{ number: '1', isAnnual: false, attachedVolumeId: null }, { number: '1', isAnnual: false, attachedVolumeId: 'av_arkm' }]);
+        await expect(ask({ isAnnual: false, attachedVolumeId: 'av_arkm' })).resolves.toBe(true);
+        await expect(ask({ isAnnual: false, attachedVolumeId: 'av_owls' })).resolves.toBe(false);
+    });
+
+    it("counts an owned collected edition's reprint for the run's issue only", async () => {
+        library([], '1-6');
+        await expect(ask(run)).resolves.toBe(true);
+        await expect(ask({})).resolves.toBe(true);
+        await expect(ask({ isAnnual: true, attachedVolumeId: null })).resolves.toBe(false);
+        await expect(ask({ isAnnual: false, attachedVolumeId: 'av_owls' })).resolves.toBe(false);
+    });
+
+    it('reads a request with no lane by its number, in any lane, as before', async () => {
+        library([{ number: '1', isAnnual: true, attachedVolumeId: 'av_96' }]);
+        await expect(ask({})).resolves.toBe(true);
+        await expect(ask({ isAnnual: null, attachedVolumeId: null })).resolves.toBe(true);
+    });
+
+    it("reads each file's lane", async () => {
+        library([]);
+        await ask(run);
+        expect(mocks.issueFindMany).toHaveBeenCalledWith(expect.objectContaining({
+            where: { seriesId: 's1', filePath: { not: null } },
+            select: expect.objectContaining({ number: true, isAnnual: true, attachedVolumeId: true }),
+        }));
+    });
+});
+
+describe('settleDuplicateOnLink: the lane a request is for (15D)', () => {
+    it("never settles an annual's request as done on the run's issue of its number", async () => {
+        mocks.requestFindMany.mockResolvedValue([{ id: 'req_lead', status: 'COMPLETED', userId: 'u1' }]);
+        mocks.requestFindUnique.mockResolvedValue({
+            volumeId: '101', metadataSource: 'COMICVINE', issueNumber: '1', activeDownloadName: 'X-Men Annual #1', userId: 'u1',
+            isAnnual: true, attachedVolumeId: null,
+        });
+        mocks.seriesFindFirst.mockResolvedValue({ id: 's1' });
+        mocks.issueFindMany.mockResolvedValue([{ number: '1', isAnnual: false, attachedVolumeId: null }]);
+
+        await expect(settleDuplicateOnLink('https://host/pack.cbz', 'req_new')).resolves.toEqual({
+            action: 'settle', status: 'NEEDS_REVIEW', reason: 'unmatched'
+        });
+        expect(mocks.requestFindUnique).toHaveBeenCalledWith(expect.objectContaining({
+            select: expect.objectContaining({ isAnnual: true, attachedVolumeId: true }),
+        }));
+    });
+});
+
 describe('settleDuplicateOnLink', () => {
     beforeEach(() => {
         mocks.requestFindMany.mockResolvedValue([]);

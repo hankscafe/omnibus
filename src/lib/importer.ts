@@ -11,6 +11,7 @@ import { detectManga } from './manga-detector';
 import AdmZip from 'adm-zip';
 import { isSameIssue, extractIssueNumber, issueNumberFromFilename, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 import { issueNumberOf } from '@/lib/request-dedupe';
+import { rowInRequestLane, laneLabel } from '@/lib/request-lane';
 import { STOP_WORDS } from '@/lib/utils/search-terms';
 import { COMIC_EXTENSIONS, COMIC_EXT_REGEX, IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { sanitizeFilename as sanitize } from '@/lib/utils/sanitize';
@@ -141,6 +142,19 @@ async function repointSeriesFiles(seriesId: string, from: string, to: string): P
 // may fill an annual lane's row; the run's downloads never take one of these.
 function isNonAnnualLaneRow(row: { attachedVolumeId?: string | null; isAnnual?: boolean | null }): boolean {
     return !!row.attachedVolumeId && !row.isAnnual;
+}
+
+// 15D: the names of the attached volumes a held request's note names ("Batman '96 Annual #3"); none
+// when they can't be read - the note then names the lane alone.
+async function attachedVolumeNames(ids: (string | null | undefined)[]): Promise<Map<string, string | null>> {
+    const wanted = [...new Set(ids.filter((id): id is string => !!id))];
+    if (wanted.length === 0) return new Map();
+    try {
+        const volumes = await prisma.attachedVolume.findMany({ where: { id: { in: wanted } }, select: { id: true, name: true } });
+        return new Map(volumes.map(v => [v.id, v.name]));
+    } catch {
+        return new Map();
+    }
 }
 
 // Whether a download's own ComicInfo issue id says it is a DIFFERENT issue than this row: both ids
@@ -1250,6 +1264,12 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           Logger.log(`[Importer] Metadata sync queue failed: ${getErrorMessage(syncErr)}`, "warn");
       }
 
+      // 15D: the lane of the row the file went to - the same-number row it filled, else the new one
+      // (a Special's, which its lane's name claim binds, is its lane's). Unused when keptOtherFile.
+      const filed = sameNumberRow
+          ? { isAnnual: sameNumberRow.isAnnual, attachedVolumeId: sameNumberRow.attachedVolumeId }
+          : { isAnnual, attachedVolumeId: specialLane?.id ?? null };
+
       // Safely clear the queue for anything sharing the link (Except missing match placeholders)
         if (keptOtherFile) {
             // Not done: what came down is another issue by its own ComicInfo. A person decides.
@@ -1265,17 +1285,23 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             // #291: what shares this download's link shared the download, but only a request for
             // the issue it turned out to be is done (or one that names no number). A request for
             // another number waits for a person: its issue is still missing.
+            // 15D: and only in the lane it asked for (request-lane.ts) - a request for Annual #3 isn't
+            // done by the run's #3, nor the run's by an annual. A request with no lane: its number.
             const sharing = req.downloadLink && req.downloadLink !== "PENDING_MATCH"
                 ? await prisma.request.findMany({ where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' }, include: { user: true } })
                 : [req];
+            let volumeNames: Map<string, string | null> | null = null;
             for (const r of sharing) {
                 const asked = issueNumberOf(r);
-                if (!asked || isSameIssue(asked, issueNum)) {
+                if (!asked || (isSameIssue(asked, issueNum) && rowInRequestLane(filed, r))) {
                     await prisma.request.update({ where: { id: r.id }, data: { status: 'COMPLETED', progress: 100, notified: false } });
                     continue;
                 }
-                const note = `The download was #${issueNum}, not the #${asked} this request asked for, so it was filed as #${issueNum} (${fileName}) and #${asked} is still missing.`;
-                Logger.log(`[Importer] ${fileName}: the download was #${issueNum}, but request ${r.id} asked for #${asked} - holding it for review.`, 'warn');
+                volumeNames ??= await attachedVolumeNames([filed.attachedVolumeId, ...sharing.map(x => x.attachedVolumeId)]);
+                const got = laneLabel(filed, issueNum, volumeNames.get(filed.attachedVolumeId ?? ''));
+                const want = laneLabel(r, asked, volumeNames.get(r.attachedVolumeId ?? ''));
+                const note = `The download was ${got}, not the ${want} this request asked for, so it was filed as ${got} (${fileName}) and ${want} is still missing.`;
+                Logger.log(`[Importer] ${fileName}: the download was ${got}, but request ${r.id} asked for ${want} - holding it for review.`, 'warn');
                 await prisma.request.update({ where: { id: r.id }, data: { status: 'NEEDS_REVIEW', statusNote: note } });
                 await SystemNotifier.sendAlert('import_needs_review', {
                     title: r.activeDownloadName || `Issue #${asked}`,
@@ -1307,8 +1333,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           } catch (ignoreErr) { }
       }
 
-      // A request held for review (#291) isn't "available" either.
-      let shouldNotify = !keptOtherFile && (!requestedNum || isSameIssue(requestedNum, issueNum));
+      // A request held for review (#291, 15D) isn't "available" either.
+      let shouldNotify = !keptOtherFile && (!requestedNum || (isSameIssue(requestedNum, issueNum) && rowInRequestLane(filed, req)));
       let notificationTitle = req.activeDownloadName || series?.name || "Unknown Comic";
       let notificationDesc = series?.description;
 

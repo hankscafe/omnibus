@@ -6,7 +6,7 @@ import Link from "next/link"
 import { useRouter, usePathname, useSearchParams } from "next/navigation"
 import { useSession } from "next-auth/react"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
-import { requestNameFor } from "@/lib/utils/request-name"
+import { requestNameFor, requestLaneFor } from "@/lib/utils/request-name"
 import { normalizeFractionNumbers } from "@/lib/utils/issue-parser"
 import { filtersFromParams, paramsFromFilters, ISSUE_SORT_DEFAULT, type IssueFilters } from "@/lib/utils/issue-filters"
 import { coveredByLabel, type CoveredBy } from "@/components/covered-issues-section"
@@ -39,6 +39,9 @@ interface IssueRow {
   collectionName?: string | null;
   isSpecial?: boolean;
   specialName?: string | null;
+  // 15D: the attached volume the row belongs to (an annual's, a trade's, a Special's), for the
+  // request's lane.
+  attachedVolumeId?: string | null;
   seriesMetadataId?: string | null;
   metadataSource?: string;
   requestable?: boolean;
@@ -221,6 +224,8 @@ function LibraryIssuesInner() {
       name: row.name, isAnnual: row.isAnnual, isCollected: row.isCollected, collectionName: row.collectionName,
       isSpecial: row.isSpecial, specialName: row.specialName,
     });
+    // 15D: the lane the row is in, as the series page sends it.
+    const lane = requestLaneFor(row);
     setRequestingIds(prev => new Set(prev).add(row.id));
     try {
       const res = await fetch('/api/request', {
@@ -235,6 +240,7 @@ function LibraryIssuesInner() {
           image: row.cover,
           issueNumber: reqNum || undefined,
           metadataSource: row.metadataSource || 'COMICVINE',
+          ...(lane ?? {}),
         }),
       });
       if (res.ok) {

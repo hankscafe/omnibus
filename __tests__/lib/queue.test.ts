@@ -714,6 +714,69 @@ describe('Cron: BullMQ Worker Router', () => {
         }));
     });
 
+    // 15D: the monitor's candidates are the run's issues. A request for an annual, a trade's book or
+    // a Special's #1 is filed under the series' volume with the same number - and used to stand in
+    // for the run's #1: no request for the run's own issue, and an unreleased annual's request
+    // "upgraded" and searched under the run's name.
+    describe('the lane a request is for (15D)', () => {
+        const batman1 = {
+            volume_id: 'v1', metadata_source: 'COMICVINE', search_name: 'Batman #1', issue_number: '1',
+            issue_year: '2016', is_released: true, has_date: true, publisher: 'DC Comics', is_manga: false, image_url: null,
+        };
+        const asked = (rows: Record<string, unknown>[]) =>
+            mocks.requestFindMany.mockImplementation(async (args: { where?: { volumeId?: { in?: string[] } } }) =>
+                args.where?.volumeId?.in ? rows.map(r => ({ volumeId: 'v1', issueNumber: '1', ...r })) : []);
+
+        it("never takes another lane's request for the run's issue", async () => {
+            asked([
+                { id: 'req_annual', activeDownloadName: 'Batman Annual #1', status: 'UNRELEASED', isAnnual: true, attachedVolumeId: 'av_96' },
+                { id: 'req_loose_annual', activeDownloadName: 'Batman Annual #1', status: 'NOT_FOUND', isAnnual: true, attachedVolumeId: null },
+                { id: 'req_trade', activeDownloadName: 'Batman: The Court of Owls', status: 'NOT_FOUND', isAnnual: false, attachedVolumeId: 'av_owls' },
+            ]);
+
+            await runMonitor([batman1]);
+
+            expect(mocks.requestCreate).toHaveBeenCalledTimes(1);
+            expect(mocks.requestCreate).toHaveBeenCalledWith(expect.objectContaining({
+                data: expect.objectContaining({ issueNumber: '1', activeDownloadName: 'Batman #1', status: 'PENDING' })
+            }));
+            expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'req_annual' } }));
+            expect(mocks.searchAndDownload).toHaveBeenCalledTimes(1);
+            expect(mocks.searchAndDownload).toHaveBeenCalledWith('new_req', 'Batman #1', '2016', 'DC Comics', false, false, expect.anything());
+            expect(mocks.requestFindMany).toHaveBeenCalledWith(expect.objectContaining({
+                where: { volumeId: { in: ['v1'] } },
+                select: expect.objectContaining({ isAnnual: true, attachedVolumeId: true }),
+            }));
+        });
+
+        it("takes the run's own request for the run's issue", async () => {
+            asked([{ id: 'req_run', activeDownloadName: 'Batman #1', status: 'UNRELEASED', isAnnual: false, attachedVolumeId: null }]);
+
+            await runMonitor([batman1]);
+
+            expect(mocks.requestCreate).not.toHaveBeenCalled();
+            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'req_run' }, data: { status: 'PENDING' } });
+        });
+
+        it('reads a request with no lane by its number, as before', async () => {
+            asked([{ id: 'req_old', activeDownloadName: 'Batman Annual #1', status: 'COMPLETED' }]);
+
+            await runMonitor([batman1]);
+
+            expect(mocks.requestCreate).not.toHaveBeenCalled();
+        });
+
+        it('files the requests it makes in the run', async () => {
+            asked([]);
+
+            await runMonitor([batman1]);
+
+            expect(mocks.requestCreate).toHaveBeenCalledWith(expect.objectContaining({
+                data: expect.objectContaining({ isAnnual: false, attachedVolumeId: null })
+            }));
+        });
+    });
+
     it('re-searches parked MANUAL_DDL and dead STALLED requests on the awaiting cadence, leaving live retries to the cron', async () => {
         // No candidates → the first request.findMany call is the UNRELEASED sweep, the second is
         // the parked/dead sweep (this is the one under test).

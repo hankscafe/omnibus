@@ -2,10 +2,7 @@ use anyhow::Result;
 use crate::db::Db;
 use serde::Deserialize;
 use sqlx::Row;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use zip::ZipArchive;
 use tokio::task::JoinSet;
 use regex::Regex;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -276,6 +273,9 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
     // PHASE 1: PARALLEL FILE I/O & CONVERSION
     // ==========================================
     let cfg = crate::engine_config::EngineConfig::load(&db.pool).await;
+    // Auto-Convert CBR/RAR to CBZ (Settings → Library & Files), read once per sweep. Off, a RAR or 7z
+    // is filed as it is and read natively, like the importer does.
+    let auto_convert = crate::converter::auto_convert_settings(&db.pool).await.is_some();
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(cfg.convert_workers));
     let mut join_set = JoinSet::new();
 
@@ -287,13 +287,17 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 let mut working_path = path.clone();
                 let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
 
-                // #276: a .cbz that is really a RAR or 7z converts like a .cb7, under its own name,
-                // so its ComicInfo.xml can be read and the library gets a real .cbz.
+                // #276: a .cbz that is really a RAR or 7z converts like a .cb7, under its own name, so
+                // the library gets a real .cbz. A file that isn't converted keeps its ComicInfo.xml
+                // all the same: it is read from the RAR or 7z below.
                 if ext == "cbr" || ext == "rar" || ext == "cb7" || crate::converter::disguised_archive_kind(&path).is_some() {
-                    if let Ok(new_path) = crate::converter::convert_cbr_to_cbz(&path) {
-                        working_path = new_path;
+                    if !auto_convert {
+                        log::info!("[Watched Sync] Auto-Convert is off - keeping {:?} as it is (read natively).", path.file_name().unwrap_or_default());
                     } else {
-                        log::error!("Failed to convert CBR during import: {:?}", path);
+                        match crate::converter::convert_cbr_to_cbz(&path) {
+                            Ok(new_path) => working_path = new_path,
+                            Err(e) => log::warn!("[Watched Sync] Could not convert {:?} to .cbz ({e}) - filing it as it is.", path.file_name().unwrap_or_default()),
+                        }
                     }
                 }
 
@@ -581,11 +585,14 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
 
             let _ = std::fs::create_dir_all(&dest_folder);
 
-            // Converted archives (cbr/rar/cb7) and zip/cbz all normalize to .cbz; an .epub is left as
-            // .epub so a renamed EPUB isn't mislabeled as a comic archive.
+            // The file's first bytes, not its name, give its extension (parity with the importer's
+            // fixMagicNumberSync): a zip is filed as .cbz, a RAR left as it is (Auto-Convert off, or a
+            // failed conversion) as .cbr and a 7z as .cb7 - never under a .cbz name, which every
+            // ComicInfo.xml write would fail on (#276). An .epub is left as .epub so a renamed EPUB
+            // isn't mislabeled as a comic archive.
             let dest_ext = match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
                 Some("epub") => "epub",
-                _ => "cbz",
+                _ => crate::converter::signature_comic_ext(&path).unwrap_or("cbz"),
             };
             let final_dest = dest_folder.join(format!("{}.{}", new_filename, dest_ext));
 
@@ -681,9 +688,10 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 let release_date = crate::scanner::compose_release_date(info.year, info.month, info.day);
                 let file_path_str = final_dest.to_string_lossy().to_string();
 
-                // pageCount feeds OPDS-PSE (pse:count); 0 for a not-yet-converted RAR.
+                // pageCount feeds OPDS-PSE (pse:count), counted from the file as it was filed: zip,
+                // RAR or 7z.
                 let count_path = final_dest.clone();
-                let page_count = tokio::task::spawn_blocking(move || crate::converter::count_zip_pages(&count_path))
+                let page_count = tokio::task::spawn_blocking(move || crate::converter::count_archive_pages(&count_path))
                     .await.ok().flatten().unwrap_or(0);
 
                 // Dedupe: an existing issue with the same number - in the same annual domain (#203),
@@ -860,24 +868,12 @@ async fn record_handoff(db: &Db, watched_dir: &str, handoff_path: &Path, outcome
     }
 }
 
+/// ComicInfo.xml of a watched-folder file, read the scanner's way: zip, RAR and 7z alike, found by
+/// the file's first bytes, so a RAR or 7z left as it is (Auto-Convert off, or a failed conversion)
+/// still files into its series. Bare ampersands are sanitized so a "Cloak & Dagger"-style tag doesn't
+/// fail the parse and needlessly route the file to /unmatched.
 fn extract_comicinfo(path: &Path) -> Option<ComicInfo> {
-    let file = File::open(path).ok()?;
-    let mut archive = ZipArchive::new(file).ok()?;
-    
-    for i in 0..archive.len() {
-        if let Ok(mut file) = archive.by_index(i) {
-            if file.name().is_ok_and(|n| n.eq_ignore_ascii_case("comicinfo.xml")) {
-                let mut xml_content = String::new();
-                if file.read_to_string(&mut xml_content).is_ok() {
-                    // Sanitize bare ampersands so a "Cloak & Dagger"-style tag doesn't fail parse and
-                    // needlessly route the file to /unmatched (parity with scanner.rs + Node extractor).
-                    let xml_content = crate::scanner::sanitize_xml_ampersands(&xml_content);
-                    return quick_xml::de::from_str(&xml_content).ok();
-                }
-            }
-        }
-    }
-    None
+    quick_xml::de::from_str(&crate::scanner::comic_info_xml(path)?).ok()
 }
 
 /// The release date of the series' row for this issue, if the library already has one - same
@@ -2067,6 +2063,133 @@ mod handoff_tests {
         assert!(crate::converter::is_zip_archive(Path::new(&filed)), "filed as a real .cbz: {rows:?}");
         assert!(names_in(&unmatched).is_empty(), "{:?}", names_in(&unmatched));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Auto-Convert CBR/RAR to CBZ turned off (Settings → Library & Files).
+    async fn auto_convert_off(db: &Db) {
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('cbr_conversion_enabled', 'false')"#)
+            .execute(&db.pool).await.unwrap();
+    }
+
+    /// A 7z comic for the watched folder: two pages and a ComicInfo.xml naming Worlds Finest and the
+    /// given number. Returns the archive's bytes.
+    fn drop_7z(watched: &Path, name: &str, number: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<?xml version="1.0"?><ComicInfo><Series>Worlds Finest</Series><Number>{number}</Number><Year>2022</Year><Publisher>DC Comics</Publisher><ComicVineVolumeId>141907</ComicVineVolumeId></ComicInfo>"#
+        );
+        let path = crate::converter::test_support::make_7z(watched, name, &[
+            ("01.jpg", &[0xFF, 0xD8, 0xFF, 0xE0]),
+            ("02.jpg", &[0xFF, 0xD8, 0xFF, 0xE1]),
+            ("ComicInfo.xml", xml.as_bytes()),
+        ]);
+        std::fs::read(path).unwrap()
+    }
+
+    /// The file and page count of the issue row with this number.
+    async fn filed_row(db: &Db, number: &str) -> (String, i64) {
+        let (file, pages): (Option<String>, i64) =
+            sqlx::query_as(r#"SELECT "filePath", CAST("pageCount" AS INTEGER) FROM "Issue" WHERE number = $1"#)
+                .bind(number).fetch_one(&db.pool).await.unwrap();
+        (file.unwrap_or_default(), pages)
+    }
+
+    fn file_name_of(file: &str) -> String {
+        Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_string()
+    }
+
+    // Auto-Convert off: the watched folder leaves a 7z as it is. Its ComicInfo.xml is read straight
+    // from the archive, and it is filed under its own extension with its real page count.
+    #[tokio::test]
+    async fn with_auto_convert_off_a_dropped_cb7_is_filed_as_it_is() {
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("off_cb7").await;
+        auto_convert_off(&db).await;
+        let bytes = drop_7z(&watched, "Worlds Finest 004.cb7", "4");
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+
+        let (filed, pages) = filed_row(&db, "4").await;
+        assert_eq!(file_name_of(&filed), "Worlds Finest #004.cb7", "filed under its own extension");
+        assert_eq!(std::fs::read(&filed).unwrap(), bytes, "the archive is untouched");
+        assert_eq!(pages, 2);
+        assert!(names_in(&unmatched).is_empty(), "{:?}", names_in(&unmatched));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #276's disguise with Auto-Convert off: a 7z named .cbz is filed as the .cb7 it is - never under
+    // a .cbz name, which every ComicInfo.xml write would fail on.
+    #[tokio::test]
+    async fn with_auto_convert_off_a_cbz_that_is_really_a_7z_is_filed_as_a_cb7() {
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("off_disguised").await;
+        auto_convert_off(&db).await;
+        let bytes = drop_7z(&watched, "Worlds Finest 005.cbz", "5");
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+
+        let (filed, pages) = filed_row(&db, "5").await;
+        assert_eq!(file_name_of(&filed), "Worlds Finest #005.cb7", "filed under its real extension");
+        assert_eq!(std::fs::read(&filed).unwrap(), bytes, "the archive is untouched");
+        assert_eq!(pages, 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Auto-Convert on, but the conversion is refused (a .cbz of that name is already beside the .cb7):
+    // the .cb7 is still read and filed as it is, instead of being parked for want of a ComicInfo.xml.
+    #[tokio::test]
+    async fn a_cb7_whose_conversion_is_refused_is_still_filed_as_it_is() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("refused").await;
+        let bytes = drop_7z(&watched, "Worlds Finest 006.cb7", "6");
+        drop_comic(&watched, "Worlds Finest 006.cbz", "7", "the zip beside it");
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (2, 0));
+
+        let (filed, pages) = filed_row(&db, "6").await;
+        assert_eq!(file_name_of(&filed), "Worlds Finest #006.cb7");
+        assert_eq!(std::fs::read(&filed).unwrap(), bytes);
+        assert_eq!(pages, 2);
+        assert!(names_in(&unmatched).is_empty(), "{:?}", names_in(&unmatched));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Auto-Convert off with a RAR: the .cbr stays a RAR. The fixture's ComicInfo.xml has no volume id,
+    // so the file is parked in /unmatched - as the .cbr it is, not a converted .cbz.
+    #[tokio::test]
+    async fn with_auto_convert_off_a_dropped_cbr_stays_a_rar() {
+        if !crate::converter::test_support::unrar_or_skip() {
+            return;
+        }
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("off_cbr").await;
+        auto_convert_off(&db).await;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/comicinfo_pack.cbr");
+        std::fs::copy(&fixture, watched.join("Wolverine 003.cbr")).unwrap();
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (0, 1));
+
+        assert_eq!(names_in(&unmatched), vec!["Wolverine 003.cbr".to_string()]);
+        assert_eq!(std::fs::read(unmatched.join("Wolverine 003.cbr")).unwrap(), std::fs::read(&fixture).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The watched folder reads ComicInfo.xml from every archive the engine reads, not only a zip.
+    // The fixtures hold the same ComicInfo.xml as a 7z and as a RAR.
+    fn assert_wolverine(info: Option<ComicInfo>) {
+        let info = info.expect("ComicInfo.xml is read");
+        assert_eq!(info.series.as_deref(), Some("Wolverine"));
+        assert_eq!(info.number.as_deref(), Some("3"));
+        assert_eq!(info.web.as_deref(), Some("https://comicvine.gamespot.com/wolverine-3/4000-1071543/"));
+    }
+
+    #[test]
+    fn comicinfo_is_read_from_a_7z() {
+        assert_wolverine(extract_comicinfo(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/comicinfo_pack.cb7")));
+    }
+
+    #[test]
+    fn comicinfo_is_read_from_a_rar() {
+        if !crate::converter::test_support::unrar_or_skip() {
+            return;
+        }
+        assert_wolverine(extract_comicinfo(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/comicinfo_pack.cbr")));
     }
 
     // The same copy under the name the library's file already has used to replace that file.

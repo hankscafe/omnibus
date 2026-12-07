@@ -149,16 +149,29 @@ async fn count_pages_blocking(file: &str) -> i32 {
 /// #177) lists + prints the entry via unrar, so CBR-only tagged libraries contribute ComicInfo
 /// evidence at scan time too instead of relying solely on series.json.
 fn parse_comic_info(path: &Path) -> Option<ScanComicInfo> {
-    // Signature-dispatch (extensions lie): "Rar!" -> unrar; 7z magic -> native 7z; else zip.
+    quick_xml::de::from_str(&comic_info_xml(path)?).ok()
+}
+
+/// The ComicInfo.xml text of a comic archive, ready to parse: bare ampersands sanitized, BOM
+/// dropped. Signature-dispatch (extensions lie): "Rar!" -> unrar; 7z magic -> native 7z; else zip.
+/// The watched folder reads with it too, so a RAR or 7z it leaves as it is (Auto-Convert off, or a
+/// failed conversion) still files into its series.
+pub(crate) fn comic_info_xml(path: &Path) -> Option<String> {
     let mut sig = [0u8; 6];
     let n = File::open(path).and_then(|mut f| f.read(&mut sig)).unwrap_or(0);
-    if n >= 4 && sig[..4] == [0x52, 0x61, 0x72, 0x21] {
-        return parse_comic_info_rar(path);
-    }
-    if n >= 6 && sig[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
-        return parse_comic_info_7z(path);
-    }
+    let xml = if n >= 4 && sig[..4] == [0x52, 0x61, 0x72, 0x21] {
+        String::from_utf8_lossy(&comic_info_bytes_rar(path)?).into_owned()
+    } else if n >= 6 && sig[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        // 7z (.cb7): straight out of the archive with the pure-Rust decoder (no CLI).
+        String::from_utf8_lossy(&crate::converter::sevenz_read_by_basename(path, "comicinfo.xml")?).into_owned()
+    } else {
+        comic_info_text_zip(path)?
+    };
+    // Sanitize bare ampersands without breaking real entities (parity with metadata-extractor.ts:34).
+    Some(sanitize_xml_ampersands(&xml).trim_start_matches('\u{feff}').to_string())
+}
 
+fn comic_info_text_zip(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(file).ok()?;
 
@@ -167,9 +180,7 @@ fn parse_comic_info(path: &Path) -> Option<ScanComicInfo> {
             if entry.name().is_ok_and(|n| n.eq_ignore_ascii_case("comicinfo.xml")) {
                 let mut xml = String::new();
                 if entry.read_to_string(&mut xml).is_ok() {
-                    // Sanitize bare ampersands without breaking real entities (parity with metadata-extractor.ts:34).
-                    let xml = sanitize_xml_ampersands(&xml);
-                    return quick_xml::de::from_str(xml.trim_start_matches('\u{feff}')).ok();
+                    return Some(xml);
                 }
             }
         }
@@ -178,9 +189,9 @@ fn parse_comic_info(path: &Path) -> Option<ScanComicInfo> {
 }
 
 /// RAR branch: find the ComicInfo entry case-insensitively via `unrar lb`, then print it to stdout
-/// with `unrar p`. Any missing binary / listing / parse failure is a None — the scan proceeds on
-/// the folder's other evidence (series.json, folder name).
-fn parse_comic_info_rar(path: &Path) -> Option<ScanComicInfo> {
+/// with `unrar p`. Any missing binary / listing failure is a None — the scan proceeds on the
+/// folder's other evidence (series.json, folder name).
+fn comic_info_bytes_rar(path: &Path) -> Option<Vec<u8>> {
     let list = std::process::Command::new("unrar")
         .args(["lb", "-p-"])
         .arg(path)
@@ -197,22 +208,7 @@ fn parse_comic_info_rar(path: &Path) -> Option<ScanComicInfo> {
         .arg(&entry)
         .output()
         .ok()?;
-    if out.stdout.is_empty() {
-        return None;
-    }
-    let xml = String::from_utf8_lossy(&out.stdout).to_string();
-    let xml = sanitize_xml_ampersands(&xml);
-    quick_xml::de::from_str(xml.trim_start_matches('\u{feff}')).ok()
-}
-
-/// 7z (.cb7) branch: pull ComicInfo.xml straight out of the archive with the pure-Rust decoder
-/// (no CLI). Same sanitize + parse tail as the zip/RAR paths; any failure is a None so the scan
-/// falls back to the folder's other evidence.
-fn parse_comic_info_7z(path: &Path) -> Option<ScanComicInfo> {
-    let bytes = crate::converter::sevenz_read_by_basename(path, "comicinfo.xml")?;
-    let xml = String::from_utf8_lossy(&bytes).to_string();
-    let xml = sanitize_xml_ampersands(&xml);
-    quick_xml::de::from_str(xml.trim_start_matches('\u{feff}')).ok()
+    (!out.stdout.is_empty()).then_some(out.stdout)
 }
 
 /// Replaces `&` that is not the start of a valid XML entity with `&amp;`.

@@ -2013,6 +2013,12 @@ fn magic_true_ext(sig: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// The comic extension ("cbz", "cbr" or "cb7") a file's first bytes say it has, or None when they
+/// are none of the three.
+pub(crate) fn signature_comic_ext(path: &Path) -> Option<&'static str> {
+    magic_true_ext(&read_file_signature(path)).map(|ext| &ext[1..])
+}
+
 /// Whether a fake extension should be corrected — flips between the zip and rar families, and
 /// (#276) takes a 7z out of a zip name; never touches anything else (parity with
 /// archive-signature.ts correctedComicExt).

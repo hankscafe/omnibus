@@ -1,7 +1,7 @@
 // __tests__/lib/utils/issue-parser.test.ts
 // Removed X of Y testing since hasn't been implemented yet
 import { describe, it, expect } from 'vitest';
-import { extractIssueNumber, describeIssueFromFilename, isSameIssue, parseIssueRange, normalizeFractionNumbers, annualByFormatOnly, mainRunHoldsIssueId, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
+import { extractIssueNumber, issueNumberFromFilename, describeIssueFromFilename, isSameIssue, parseIssueRange, normalizeFractionNumbers, annualByFormatOnly, mainRunHoldsIssueId, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 
 describe('Utility: Issue Number Parser', () => {
     describe('isSameIssue()', () => {
@@ -278,5 +278,30 @@ describe('#292: cover counts and bare "NN of MM"', () => {
         ['Series 02\u00a0of 03.cbz', '3'],
     ])('%s reads as #%s (parity: scanner.rs issue_number_ignores_cover_counts_292)', (name, num) => {
         expect(extractIssueNumber(name)).toBe(num);
+    });
+});
+
+// #291: "Bellatrix.T03.2025.cbz" carries no number the parser reads (T = tome). The descriptor
+// still reads it as #1 for its many callers; the importer asks for the number OR null, so that
+// it can file the download under the request's own number instead of that default.
+describe('#291: a file name that carries no issue number', () => {
+    it.each([
+        ['Bellatrix.T03.2025.cbz', null],
+        ['Batman 005.cbz', '5'],
+        ['Batman #1.cbz', '1'],
+        ['Batman 001 (2016).cbz', '1'],
+        ['Batman Annual 002.cbz', '2'],
+    ])('issueNumberFromFilename(%s) = %s', (name, num) => {
+        expect(issueNumberFromFilename(name)).toBe(num);
+    });
+
+    it('takes the series hint like the descriptor does', () => {
+        expect(issueNumberFromFilename('Bellatrix 004.cbz', 'Bellatrix')).toBe('4');
+        expect(issueNumberFromFilename('Bellatrix T03 (2025).cbz', 'Bellatrix')).toBeNull();
+    });
+
+    it('leaves the descriptor and extractIssueNumber reading it as #1', () => {
+        expect(describeIssueFromFilename('Bellatrix.T03.2025.cbz')).toEqual({ number: '1', isAnnual: false });
+        expect(extractIssueNumber('Bellatrix.T03.2025.cbz')).toBe('1');
     });
 });

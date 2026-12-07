@@ -750,6 +750,148 @@ describe('File System: Importer Engine', () => {
         });
     });
 
+    // #291 (Bellatrix.T03.2025.cbz): a file whose name carries no number the parser reads was
+    // filed as #1, so the next issue that came down the same way collided with it. The download
+    // files under one number - its ComicInfo <Number>, else its name's, else the request's - and
+    // a download that turns out to be another issue than the one asked for is filed as what it
+    // is, while that request waits for a person instead of reading as done.
+    describe('#291: the number a download is filed under', () => {
+        const LINK = 'https://getcomics.org/dls/bellatrix';
+        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}) => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: 'cv_123', createdAt: new Date(), ...req,
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce(comicInfo);
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Bellatrix', publisher: 'Delcourt', year: 2025, libraryId: 'lib_1', isManga: false,
+            });
+            mocks.createIssue.mockClear();
+            mocks.updateRequest.mockClear();
+            mocks.updateManyRequest.mockClear();
+            notifierSendAlert.mockClear();
+            loggerLog.mockClear();
+            const result = await Importer.importRequest('req_1');
+            // Every request status this import set, by request id (one update or many).
+            const closed: Record<string, { status: string; statusNote?: string }> = {};
+            for (const [arg] of mocks.updateRequest.mock.calls as any[]) {
+                if (arg.data?.status) closed[arg.where.id] = arg.data;
+            }
+            for (const [arg] of mocks.updateManyRequest.mock.calls as any[]) {
+                if (arg.data?.status) for (const id of arg.where?.id?.in ?? ['<by link>']) closed[id] = arg.data;
+            }
+            return {
+                result,
+                fileName: path.basename(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1]).replace(/\\/g, '/')).replace(/^\d+_/, ''),
+                numbers: mocks.createIssue.mock.calls.map((c: any[]) => c[0].data.number),
+                closed,
+                alerts: notifierSendAlert.mock.calls.map((c: any[]) => c[0]),
+                logged: (level: string, re: RegExp) => loggerLog.mock.calls.some((c: any[]) => c[1] === level && re.test(String(c[0]))),
+            };
+        };
+        const onLink = async (requests: Record<string, unknown>[]) => {
+            const { prisma } = await import('@/lib/db');
+            (prisma.request.findMany as any).mockImplementation(async (q: any) =>
+                q?.where?.downloadLink === LINK ? requests.map(r => ({ status: 'DOWNLOADING', downloadLink: LINK, ...r })) : []);
+        };
+        afterEach(async () => {
+            const { prisma } = await import('@/lib/db');
+            (prisma.request.findMany as any).mockReset().mockResolvedValue([]);
+            (prisma.issue.findMany as any).mockResolvedValue([]);
+        });
+
+        it("takes {IssueYear} from the row of the number it files under", async () => {
+            mocks.findManySettings.mockResolvedValue([
+                { key: 'download_path', value: '/downloads' },
+                { key: 'folder_naming_pattern', value: '{Publisher}/{Series} ({Year})' },
+                { key: 'file_naming_pattern', value: '{Series} #{Issue} ({IssueYear})' },
+            ]);
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([['1', '2025-01-15'], ['3', '2026-03-01']].map(([number, releaseDate]) => ({
+                id: `iss_${number}`, seriesId: 'series_1', number, releaseDate, isAnnual: false, filePath: null, status: 'WANTED',
+                name: null, description: null, writers: null, artists: null, characters: null, attachedVolumeId: null,
+            })));
+            const out = await download({ activeDownloadName: 'Bellatrix.T03.2025.cbz', issueNumber: '3' });
+            expect(out.fileName).toBe('Bellatrix #003 (2026).cbz');
+        });
+
+        it("runs the #271 annual guard on the number it files under", async () => {
+            // <Format>Annual with run issue #3's id but no <Number>: that's run #3, not an annual.
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([{
+                id: 'iss_3', seriesId: 'series_1', number: '3', releaseDate: null, isAnnual: false, filePath: null, status: 'WANTED',
+                name: null, description: null, writers: null, artists: null, characters: null, attachedVolumeId: null,
+                metadataId: '9003', metadataSource: 'COMICVINE', matchState: 'MATCHED',
+            }]);
+            const out = await download({ activeDownloadName: 'Bellatrix.T03.2025.cbz', issueNumber: '3' },
+                { format: 'Annual', metadataIssueId: '9003', metadataSource: 'COMICVINE' });
+            expect(out.fileName).toBe('Bellatrix #003.cbz');
+        });
+
+        it("files a file with no number in its name under the request's number", async () => {
+            const out = await download({ activeDownloadName: 'Bellatrix.T03.2025.cbz', issueNumber: '3' });
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['3']);
+            expect(out.fileName).toBe('Bellatrix #003.cbz');
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+            expect(out.alerts).toContain('comic_available');
+            expect(out.logged('info', /no issue number.*#3/)).toBe(true);
+        });
+
+        it("names the file by its ComicInfo <Number>, as its row is numbered", async () => {
+            const out = await download({ activeDownloadName: 'Bellatrix.T03.2025.cbz' }, { number: '3' });
+            expect(out.numbers).toEqual(['3']);
+            expect(out.fileName).toBe('Bellatrix #003.cbz');
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+        });
+
+        it('still reads a file with no number anywhere as #1', async () => {
+            const out = await download({ activeDownloadName: 'Bellatrix.T03.2025.cbz' });
+            expect(out.numbers).toEqual(['1']);
+            expect(out.fileName).toBe('Bellatrix #001.cbz');
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+        });
+
+        it.each([
+            { how: 'its name', file: 'Bellatrix 005.cbz', comicInfo: {} },
+            { how: 'its ComicInfo', file: 'Bellatrix.T03.2025.cbz', comicInfo: { number: '5' } },
+        ])('files a download that is another issue by $how as that issue, and the request waits for a person', async ({ file, comicInfo }) => {
+            const out = await download({ activeDownloadName: file, issueNumber: '3' }, comicInfo);
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['5']);
+            expect(out.fileName).toBe('Bellatrix #005.cbz');
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+            expect(out.closed.req_1.statusNote).toMatch(/#5/);
+            expect(out.closed.req_1.statusNote).toMatch(/#3/);
+            expect(out.alerts).toContain('import_needs_review');
+            expect(out.alerts).not.toContain('comic_available');
+            expect(out.logged('warn', /#5.*#3/)).toBe(true);
+        });
+
+        it('closes each request on a shared link by its own number', async () => {
+            await onLink([
+                { id: 'req_1', issueNumber: '5', activeDownloadName: 'Bellatrix 005.cbz' },
+                { id: 'req_2', issueNumber: '3', activeDownloadName: 'Bellatrix #3' },
+                { id: 'req_3', issueNumber: null, activeDownloadName: 'Bellatrix' },
+            ]);
+            const out = await download({ activeDownloadName: 'Bellatrix 005.cbz', issueNumber: '5', downloadLink: LINK });
+            expect(out.numbers).toEqual(['5']);
+            expect(out.closed).toEqual({
+                req_1: expect.objectContaining({ status: 'COMPLETED' }),
+                req_2: expect.objectContaining({ status: 'NEEDS_REVIEW' }),
+                req_3: expect.objectContaining({ status: 'COMPLETED' }),
+            });
+            expect(out.closed.req_2.statusNote).toMatch(/#5/);
+            expect(out.alerts).toEqual(expect.arrayContaining(['import_needs_review', 'comic_available']));
+        });
+
+        it("holds the link's request for a person when the file is another issue", async () => {
+            await onLink([{ id: 'req_1', issueNumber: '3', activeDownloadName: 'Bellatrix 005.cbz' }]);
+            const out = await download({ activeDownloadName: 'Bellatrix 005.cbz', issueNumber: '3', downloadLink: LINK });
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+            expect(out.alerts).not.toContain('comic_available');
+        });
+    });
+
     // A series row whose folderPath isn't strictly inside a library - a library root itself, or a
     // folder elsewhere (a volume request could store one) - is never "standardized" by moving that
     // folder into the library. The download lands in the pattern's folder instead.

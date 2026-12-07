@@ -57,6 +57,13 @@ export function extractIssueNumber(filename: string, seriesName?: string): strin
     return describeIssueFromFilename(filename, seriesName).number;
 }
 
+// #291: the number the file NAME carries, or null when it carries none ("Bellatrix.T03.2025.cbz").
+// The descriptor reads such a name as #1; a caller with a better source than that default - the
+// importer has the request's own number - asks here instead.
+export function issueNumberFromFilename(filename: string, seriesName?: string): string | null {
+    return describeIssue(filename, seriesName).number;
+}
+
 // The annual FLAG alone (#203), for callers whose NUMBER comes from ComicInfo rather than the
 // filename (the importer). Signals: ComicInfo <Format>, an "Annual…"-shaped <Number>, or the
 // filename token. Parity: omnibus-engine scanner.rs annual_flag_for_signals.
@@ -106,6 +113,16 @@ export function annualFlagAfterRunGuard(
 }
 
 export function describeIssueFromFilename(filename: string, seriesName?: string): IssueDescriptor {
+    const found = describeIssue(filename, seriesName);
+    if (found.number !== null) return { number: found.number, isAnnual: found.isAnnual };
+    if (!found.isAnnual) {
+        Logger.log(`[Issue Extractor Debug] Failed to match any extraction rule for "${filename}". Defaulting to "1"`, 'debug');
+    }
+    return { number: "1", isAnnual: found.isAnnual };
+}
+
+// The descriptor's rules, with null where no rule finds a number.
+function describeIssue(filename: string, seriesName?: string): { number: string | null; isAnnual: boolean } {
     // Issue #200: "#½" must parse as "#0.5", not fall through every digit rule to the "1" default
     // (which collided a renamed half-issue with the real #1). Normalized once here — the recursive
     // series-hint call below re-normalizes harmlessly (idempotent).
@@ -120,7 +137,7 @@ export function describeIssueFromFilename(filename: string, seriesName?: string)
         const rest = stripSeriesPrefix(filename, seriesName);
         if (rest !== null && rest !== filename) {
             if (/\d/.test(rest) || /(?<![a-zA-Z])annual(?![a-zA-Z])/i.test(rest)) {
-                return describeIssueFromFilename(rest);
+                return describeIssue(rest);
             }
             return { number: "1", isAnnual: false };
         }
@@ -209,10 +226,7 @@ export function describeIssueFromFilename(filename: string, seriesName?: string)
     // 6. TERTIARY PRIORITY: Volume number
     if (volumeNum) return { number: volumeNum, isAnnual };
 
-    if (!isAnnual) {
-        Logger.log(`[Issue Extractor Debug] Failed to match any extraction rule for "${filename}". Defaulting to "1"`, 'debug');
-    }
-    return { number: "1", isAnnual };
+    return { number: null, isAnnual };
 }
 
 // Detects a multi-issue / multi-volume RANGE in a release title — e.g. "#0 – 9", "#1-100",

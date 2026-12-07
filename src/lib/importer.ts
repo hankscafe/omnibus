@@ -9,7 +9,8 @@ import { SystemNotifier } from './notifications';
 import { arrivalStamp } from './file-added';
 import { detectManga } from './manga-detector';
 import AdmZip from 'adm-zip';
-import { isSameIssue, extractIssueNumber, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
+import { isSameIssue, extractIssueNumber, issueNumberFromFilename, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
+import { issueNumberOf } from '@/lib/request-dedupe';
 import { STOP_WORDS } from '@/lib/utils/search-terms';
 import { COMIC_EXTENSIONS, COMIC_EXT_REGEX, IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { sanitizeFilename as sanitize } from '@/lib/utils/sanitize';
@@ -887,9 +888,14 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
 
     const rawFileName = path.basename(actualSourceFile);
     const ext = path.extname(rawFileName);
-    const extractedNum = extractIssueNumber(rawFileName);
-    Logger.log(`[Importer Debug] Extracted internal issue number as: ${extractedNum} from raw string: ${rawFileName}`, 'debug');
-    
+    // #291: the download is filed under ONE number - the file's own ComicInfo <Number>, else a
+    // Special's (below), else the number its name carries, else the request's own (a name like
+    // "Bellatrix.T03.2025.cbz" carries none), else "1" - and that number names the file too.
+    const nameNum = issueNumberFromFilename(rawFileName);
+    const requestedNum = issueNumberOf(req);
+    const fallbackNum = nameNum || requestedNum || "1";
+    Logger.log(`[Importer Debug] Extracted internal issue number as: ${nameNum ?? 'none'} from raw string: ${rawFileName}`, 'debug');
+
     const seriesRows = series?.id
         ? await prisma.issue.findMany({
             where: { seriesId: series.id },
@@ -904,7 +910,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     // same-number issue - then it is that run issue, and fills the run's row under the run's name.
     const isAnnualImport = annualFlagAfterRunGuard(
         { format: xmlMeta?.format, number: xmlMeta?.number, filename: rawFileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
-        xmlMeta?.number || extractedNum,
+        xmlMeta?.number || fallbackNum,
         seriesRows,
     );
 
@@ -930,6 +936,10 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 ?? attachmentForFilename(rawFileName, series?.name || '', specialLanes))
             : null;
     const specialLane = specialMatch ? specialLanes.find(a => a.id === specialMatch.id) ?? null : null;
+    const issueNum = xmlMeta?.number || specialMatch?.number || fallbackNum;
+    if (!xmlMeta?.number && !specialMatch?.number && !nameNum && requestedNum) {
+        Logger.log(`[Importer] ${rawFileName} carries no issue number of its own; filing it as the requested #${requestedNum}.`, 'info');
+    }
 
     // #243: {IssueYear} is THIS issue's year - its release date in the library (the year
     // Standardize writes), else the file's own ComicInfo <Year>, else the series year. A monitored
@@ -937,17 +947,16 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     // same identity as the dedupe below: number + annual domain.
     let issueReleaseDate: string | null = null;
     if (series?.id) {
-        const identity = xmlMeta?.number || specialMatch?.number || extractedNum;
         issueReleaseDate = seriesRows.find(r => (specialLane
             ? r.attachedVolumeId === specialLane.id
             : ((r.isAnnual ?? false) === isAnnualImport) && !isNonAnnualLaneRow(r))
-            && isSameIssue(r.number, identity))?.releaseDate ?? null;
+            && isSameIssue(r.number, issueNum))?.releaseDate ?? null;
     }
     const filePatToUse = specialLane ? SPECIAL_FILE_PATTERN : isAnnualImport ? ANNUAL_FILE_PATTERN : (isManga ? mangaFilePattern : filePattern);
     const newFileName = issueFileName(filePatToUse, {
         ...seriesValues,
         ...(specialLane?.name?.trim() ? { series: specialLane.name.trim() } : {}),
-        issueNumber: specialLane ? (xmlMeta?.number || specialMatch?.number || extractedNum) : extractedNum,
+        issueNumber: issueNum,
         releaseDate: issueReleaseDate,
         comicInfoYear: xmlMeta?.issueYear,
         issueTitle: xmlMeta?.title,
@@ -958,18 +967,15 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     let fileName = `${newFileName}${ext}`;
     let finalPath = path.join(destFolder, fileName);
     
-    Logger.log(`[Importer Debug] Evaluated File Pattern: Issue="${extractedNum}" (padding ${issuePadding}) -> Result: ${fileName}`, 'debug');
+    Logger.log(`[Importer Debug] Evaluated File Pattern: Issue="${issueNum}" (padding ${issuePadding}) -> Result: ${fileName}`, 'debug');
     Logger.log(`[Importer Debug] Target move operation: [${actualSourceFile}] -> [${finalPath}]`, 'debug');
 
     try {
       // #295: the row this download fills is decided BEFORE anything is copied (#293's rule, on the
-      // download path). Its number: the file's own ComicInfo, else a Special's, else the name's.
+      // download path). Its number: the one the file is named by (#291).
       // #203: the annual domain is part of numbering identity, so "Annual #1" never pairs with the
       // plain #1 - signals: ComicInfo <Format> / <Number> shape / filename; #271: with the same run
       // guard as the naming above.
-      let issueNum = extractIssueNumber(fileName);
-      if (specialMatch) issueNum = specialMatch.number;
-      if (xmlMeta?.number) issueNum = xmlMeta.number;
       const isAnnual = annualFlagAfterRunGuard(
           { format: xmlMeta?.format, number: xmlMeta?.number, filename: fileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
           issueNum,
@@ -1255,16 +1261,31 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                     statusNote: `The download's ComicInfo names a different issue than the #${keptOtherFile.number} already in the library, so it was added as its own entry and that issue's file was kept. Check which one belongs: ${fileName}.`,
                 },
             });
-        } else if (req.downloadLink && req.downloadLink !== "PENDING_MATCH") {
-            await prisma.request.updateMany({
-                where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' },
-                data: { status: 'COMPLETED', progress: 100, notified: false }
-            });
         } else {
-            await prisma.request.update({
-                where: { id: requestId },
-                data: { status: 'COMPLETED', progress: 100, notified: false }
-            });
+            // #291: what shares this download's link shared the download, but only a request for
+            // the issue it turned out to be is done (or one that names no number). A request for
+            // another number waits for a person: its issue is still missing.
+            const sharing = req.downloadLink && req.downloadLink !== "PENDING_MATCH"
+                ? await prisma.request.findMany({ where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' }, include: { user: true } })
+                : [req];
+            for (const r of sharing) {
+                const asked = issueNumberOf(r);
+                if (!asked || isSameIssue(asked, issueNum)) {
+                    await prisma.request.update({ where: { id: r.id }, data: { status: 'COMPLETED', progress: 100, notified: false } });
+                    continue;
+                }
+                const note = `The download was #${issueNum}, not the #${asked} this request asked for, so it was filed as #${issueNum} (${fileName}) and #${asked} is still missing.`;
+                Logger.log(`[Importer] ${fileName}: the download was #${issueNum}, but request ${r.id} asked for #${asked} - holding it for review.`, 'warn');
+                await prisma.request.update({ where: { id: r.id }, data: { status: 'NEEDS_REVIEW', statusNote: note } });
+                await SystemNotifier.sendAlert('import_needs_review', {
+                    title: r.activeDownloadName || `Issue #${asked}`,
+                    imageUrl: r.imageUrl,
+                    user: r.user?.username,
+                    email: r.user?.email,
+                    description: note,
+                    date: new Date().toLocaleString(),
+                }).catch(() => {});
+            }
         }
 
       // CRITICAL: Only add trackingHash (Torrents) to the ignore list so DDLs can be re-downloaded later if needed!
@@ -1286,7 +1307,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           } catch (ignoreErr) { }
       }
 
-      let shouldNotify = !keptOtherFile;
+      // A request held for review (#291) isn't "available" either.
+      let shouldNotify = !keptOtherFile && (!requestedNum || isSameIssue(requestedNum, issueNum));
       let notificationTitle = req.activeDownloadName || series?.name || "Unknown Comic";
       let notificationDesc = series?.description;
 

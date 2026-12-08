@@ -34,13 +34,26 @@ describe('GET /api/admin/requests/open', () => {
 
         expect(res.status).toBe(200);
         expect(await res.json()).toEqual({ requests: [ROW] });
-        expect(mocks.pickableRequests).toHaveBeenCalledWith({ metadataSource: 'METRON', volumeId: '555' }, '37');
+        expect(mocks.pickableRequests).toHaveBeenCalledWith({ metadataSource: 'METRON', volumeId: '555' }, '37', undefined);
     });
 
     it('takes ComicVine when no provider is named, and no number when the file has none', async () => {
         await get('?volumeId=1234');
 
-        expect(mocks.pickableRequests).toHaveBeenCalledWith({ metadataSource: 'COMICVINE', volumeId: '1234' }, null);
+        expect(mocks.pickableRequests).toHaveBeenCalledWith({ metadataSource: 'COMICVINE', volumeId: '1234' }, null, undefined);
+    });
+
+    // 15C pre-tick by lane: the page says whether the loose file is an annual (as the match decides it,
+    // by the file's name). A page that doesn't say (an older one) gets the number-only pre-tick.
+    it("passes on whether the file is an annual, and nothing when the page doesn't say", async () => {
+        await get('?volumeId=1234&number=1&annual=1');
+        expect(mocks.pickableRequests).toHaveBeenLastCalledWith({ metadataSource: 'COMICVINE', volumeId: '1234' }, '1', true);
+
+        await get('?volumeId=1234&number=1&annual=0');
+        expect(mocks.pickableRequests).toHaveBeenLastCalledWith({ metadataSource: 'COMICVINE', volumeId: '1234' }, '1', false);
+
+        await get('?volumeId=1234&number=1&annual=yes');
+        expect(mocks.pickableRequests).toHaveBeenLastCalledWith({ metadataSource: 'COMICVINE', volumeId: '1234' }, '1', undefined);
     });
 
     it('refuses a question that names no volume', async () => {

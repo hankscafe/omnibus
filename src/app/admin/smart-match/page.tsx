@@ -16,7 +16,7 @@ import PageManagerModal, { PageManagerTarget } from "@/components/page-manager-m
 import Link from "next/link"
 import { Logger } from "@/lib/logger"
 import { getErrorMessage, errorMessageOr } from "@/lib/utils/error";
-import { extractIssueNumber } from "@/lib/utils/issue-parser"
+import { describeIssueFromFilename, extractIssueNumber } from "@/lib/utils/issue-parser"
 import { buildManualSuggestion, buildKeepCarry, cleanProviderId, findIssueIdByNumber, resolveIssueIdByNumber, acceptableForBulk, seriesQueryFromName, scoreSearchResult, pickSuggestion, closedRequestsNote, realSuggestion, matchedIssueLine, type ManualSuggestion, type MatchSuggestion, type SuggestionState } from "@/lib/utils/smart-match-search"
 import SmartMatchMetadataDialog, { type SmartMatchOverride, type SmartMatchSeed, buildFolderPreview, shouldEmbedIssueCover, COMIC_INFO_DEFAULT_KEYS } from "@/components/smart-match-metadata-dialog"
 import { FolderCollisionDialog, type FolderCollision, type CollisionResolution } from "@/components/folder-collision-dialog"
@@ -668,6 +668,10 @@ export default function SmartMatchPage() {
             // The number the card shows as the file's issue.
             const number = issueOverrides[series.id]?.issueNumber || extractIssueNumber(series.name);
             if (number) params.set('number', number);
+            // Whether the file is an annual, read as the match reads it (its name, with the series name
+            // the match is sent): the lane it lands in, so an annual's request isn't ticked for a run's file.
+            const seriesName = metadataOverrides[series.id]?.name || suggestion.name;
+            params.set('annual', describeIssueFromFilename(series.name, seriesName).isAnnual ? '1' : '0');
             const res = await fetch(`/api/admin/requests/open?${params}`);
             const data: PickableRequestsReply = await res.json().catch(() => ({}));
             if (res.ok && Array.isArray(data.requests)) requests = data.requests;

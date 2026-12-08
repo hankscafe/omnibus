@@ -37,7 +37,7 @@ import { isSameIssue } from '@/lib/utils/issue-parser';
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { ownedCoverageBySeries } from '@/lib/coverage-ownership';
 import { issueNumberOf } from '@/lib/request-dedupe';
-import { laneLabel, rowInRequestLane, RUN_LANE } from '@/lib/request-lane';
+import { laneLabel, rowInRequestLane, RUN_LANE, type RequestLane } from '@/lib/request-lane';
 import { dropQueuedSearches } from '@/lib/request-search-jobs';
 import { COMPLETABLE_STATUSES, WAITING_STATUSES } from '@/lib/request-status';
 import type { PickableRequestRow } from '@/types/api/admin';
@@ -382,18 +382,41 @@ export async function closeRequestsFulfilledBySeries(seriesId: string, picked?: 
     return closeFulfilled({ OR: keysOf(s) }, CLOSE_ON_MATCH_STATUSES, 'match', picked && { ...picked, series: s });
 }
 
+/** The picker's series: its keys, and which lane each attached volume is (a request made for one's own
+ *  id is for that lane). */
+const PICKER_SERIES = { ...SERIES_FIELDS, attachedVolumes: { select: { id: true, metadataSource: true, volumeId: true, kind: true } } } as const;
+
+/**
+ * The lanes of a series a loose file can be filed in, as the match files it (match-series): a run file
+ * in the run; an annual file (by its name, describeIssueFromFilename) in the same-number annual row it
+ * adopts - any of them when two annual volumes hold that number - or, with none, a new annual row of
+ * no volume.
+ */
+async function lanesForFile(seriesId: string | undefined, number: string, isAnnual: boolean): Promise<RequestLane[]> {
+    if (!isAnnual) return [RUN_LANE];
+    const annuals = seriesId
+        ? await prisma.issue.findMany({ where: { seriesId, isAnnual: true }, select: { number: true, attachedVolumeId: true } })
+        : [];
+    const same = annuals.filter(r => isSameIssue(r.number, number));
+    return same.length > 0
+        ? same.map(r => ({ isAnnual: true, attachedVolumeId: r.attachedVolumeId ?? null }))
+        : [{ isAnnual: true, attachedVolumeId: null }];
+}
+
 /**
  * 15C: what the Smart Matcher's request picker offers on a loose file's Accept - every request still
  * waiting for its issue (COMPLETABLE_STATUSES, as Mark completed), the matched volume's own first (by
  * the keys its series answers to, or the volume's own before it is in the library), and of those the
- * ones for the file's number marked to start ticked. By the number alone: the picker doesn't know which
- * lane of the series the file is in, so an annual's request reads as the run's issue of its number - the
- * admin unticks it.
+ * ones for the file's issue marked to start ticked: its number, and (when the page says whether the file
+ * is an annual) the lane it lands in. A request's lane is the one it keeps (15D); one from before lanes
+ * made for an attached volume's own id is that volume's, one named for an annual is the annual lane (as
+ * the close reads it), and any other is read by its number alone. A page that doesn't say: by the number
+ * alone, as before.
  */
-export async function pickableRequests(volume: { metadataSource: string; volumeId: string }, number: string | null): Promise<PickableRequestRow[]> {
+export async function pickableRequests(volume: { metadataSource: string; volumeId: string }, number: string | null, fileIsAnnual?: boolean): Promise<PickableRequestRow[]> {
     const s = await prisma.series.findUnique({
         where: { metadataSource_metadataId: { metadataSource: volume.metadataSource, metadataId: volume.volumeId } },
-        select: SERIES_WITH_VOLUMES,
+        select: PICKER_SERIES,
     });
     const keys: SeriesKey[] = s ? keysOf(s) : [volume];
     const open = await prisma.request.findMany({
@@ -401,6 +424,19 @@ export async function pickableRequests(volume: { metadataSource: string; volumeI
         select: REQUEST_FIELDS,
         orderBy: { createdAt: 'desc' },
     });
+    const fileLanes = number && typeof fileIsAnnual === 'boolean' ? await lanesForFile(s?.id, number, fileIsAnnual) : null;
+    const laneOf = (r: Candidate): RequestLane | null => {
+        if (typeof r.isAnnual === 'boolean') return { isAnnual: r.isAnnual, attachedVolumeId: r.attachedVolumeId ?? null };
+        const volumeOf = s?.attachedVolumes.find(a => a.volumeId === r.volumeId && a.metadataSource === (r.metadataSource || 'COMICVINE'));
+        if (volumeOf) return { isAnnual: volumeOf.kind === 'ANNUAL', attachedVolumeId: volumeOf.id };
+        if (s && requestKind(r.activeDownloadName || '', s, []) === 'annual') return { isAnnual: true, attachedVolumeId: null };
+        return null;
+    };
+    const inFileLane = (r: Candidate): boolean => {
+        if (!fileLanes) return true;
+        const lane = laneOf(r);
+        return !lane || fileLanes.some(f => rowInRequestLane(f, lane));
+    };
     const rows = open.map((r): PickableRequestRow => {
         const titleLevel = isTitleLevel(r.volumeId);
         const forSeries = !titleLevel && keys.some(k => k.volumeId === r.volumeId && (k.metadataSource === undefined || k.metadataSource === r.metadataSource));
@@ -413,7 +449,7 @@ export async function pickableRequests(volume: { metadataSource: string; volumeI
             issueNumber: own,
             titleLevel,
             forSeries,
-            numberMatches: forSeries && !!number && !!own && isSameIssue(own, number),
+            numberMatches: forSeries && !!number && !!own && isSameIssue(own, number) && inFileLane(r),
         };
     });
     // The volume's own first; each part newest first, as read.

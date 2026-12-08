@@ -54,7 +54,7 @@ const OPEN = [
 let bodies: any[];
 let asked: string[];
 
-const setup = async (opts: { unmatched?: unknown[]; open?: () => any; match?: (body: any) => any } = {}) => {
+const setup = async (opts: { unmatched?: unknown[]; open?: () => any; match?: (body: any) => any; suggestion?: Record<string, unknown> } = {}) => {
     // Radix Dialog polyfills for jsdom (the set folder-collision-dialog.test.tsx installs).
     (global as any).ResizeObserver = vi.fn().mockImplementation(() => ({ observe: vi.fn(), unobserve: vi.fn(), disconnect: vi.fn() }));
     window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -65,7 +65,7 @@ const setup = async (opts: { unmatched?: unknown[]; open?: () => any; match?: (b
         ['/api/admin/config', () => CONFIG],
         ['/api/admin/sweep', () => ok({})],
         ['/api/admin/match-prefill', () => ok({ hasContent: false, prefill: null })],
-        ['/api/search', () => ok({ results: [SUGGESTION], hasMore: false })],
+        ['/api/search', () => ok({ results: [{ ...SUGGESTION, ...opts.suggestion }], hasMore: false })],
         ['/api/admin/requests/open', (u) => { asked.push(u); return opts.open ? opts.open() : ok({ requests: OPEN }); }],
         ['/api/library/match-series', (_u, init) => {
             const body = JSON.parse(init.body);
@@ -99,7 +99,7 @@ describe("Smart Matcher - a loose file's Accept asks which requests it fulfils (
         const dialog = await picker();
         expect(asked).toHaveLength(1);
         const q = new URL(asked[0], 'http://localhost').searchParams;
-        expect([q.get('metadataSource'), q.get('volumeId'), q.get('number')]).toEqual(['COMICVINE', '16180', '1']);
+        expect([q.get('metadataSource'), q.get('volumeId'), q.get('number'), q.get('annual')]).toEqual(['COMICVINE', '16180', '1', '0']);
 
         expect(box('Conan & Dragonero #1').getAttribute('aria-checked')).toBe('true');
         expect(box('Conan & Dragonero #2').getAttribute('aria-checked')).toBe('false');
@@ -116,6 +116,25 @@ describe("Smart Matcher - a loose file's Accept asks which requests it fulfils (
             title: 'Matched Successfully!', description: expect.stringContaining('Closed 1 open request.'),
         })));
         await waitFor(() => expect(screen.queryByText('Conan & Dragonero 001')).toBeNull());
+    });
+
+    // 15C pre-tick by lane: the server ticks the requests of the lane the file lands in, so the page
+    // says whether the file is an annual - by its name, as the match reads it.
+    it("says the file is an annual when its name says so, so an annual's requests are the ones ticked", async () => {
+        const annual = { ...RAW, id: 'raw_conan_annual', name: 'Conan & Dragonero Annual 001', folderPath: '/unmatched/Conan & Dragonero Annual 001.cbz' };
+        await setup({ unmatched: [annual] });
+
+        await picker();
+        const q = new URL(asked[0], 'http://localhost').searchParams;
+        expect([q.get('number'), q.get('annual')]).toEqual(['1', '1']);
+    });
+
+    it('reads "Annual" in a series that is itself an annual as its name, not an annual of it', async () => {
+        const file = { ...RAW, id: 'raw_conan_annual', name: 'Conan & Dragonero Annual 001', folderPath: '/unmatched/Conan & Dragonero Annual 001.cbz' };
+        await setup({ unmatched: [file], suggestion: { name: 'Conan & Dragonero Annual' } });
+
+        await picker();
+        expect(new URL(asked[0], 'http://localhost').searchParams.get('annual')).toBe('0');
     });
 
     it('sends what the admin ticks: another of the volume\'s, one with no series, one found by a search', async () => {

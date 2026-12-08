@@ -56,7 +56,7 @@ export interface AdminRequestRow {
 
 export type AdminRequest = Jsonified<AdminRequestRow>;
 
-// --- GET /api/admin/requests/open?metadataSource=&volumeId=&number= (15C) ---------------------------
+// --- GET /api/admin/requests/open?metadataSource=&volumeId=&number=&annual=1|0 (15C) ---------------
 
 /** One request the Smart Matcher's picker can close with a match: still waiting for its issue. */
 export interface PickableRequestRow {
@@ -71,7 +71,8 @@ export interface PickableRequestRow {
     titleLevel: boolean;
     /** Made for the matched volume: its id, the other provider's id its series stores, or the series' own id. */
     forSeries: boolean;
-    /** One of the volume's, for the file's issue number: ticked to start with. */
+    /** One of the volume's, for the file's issue - its number, and the lane the file lands in when the
+     *  page said whether it is an annual: ticked to start with. */
     numberMatches: boolean;
 }
 

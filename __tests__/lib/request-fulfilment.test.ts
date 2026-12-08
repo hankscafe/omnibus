@@ -842,4 +842,82 @@ describe("pickableRequests (the Smart Matcher's request picker, 15C)", () => {
         expect(rows.find(r => r.id === 'req_naruto')).toMatchObject({ name: 'Naruto', titleLevel: true, forSeries: false, numberMatches: false, issueNumber: null });
         expect(rows.find(r => r.id === 'req_unnamed')).toMatchObject({ name: 'Untitled request', titleLevel: true, userName: 'System' });
     });
+
+    // 15C pre-tick by lane (after 15D gave requests a lane): a request is pre-ticked only for a file
+    // that lands in its lane - a run file never pre-ticks Annual #1's request, and an annual file only
+    // the requests of the annual lane it will be filed in (the match decides annual-or-run by the file's
+    // name, and adopts the same-number annual row; with none, the new row has no annual volume).
+    describe('pre-ticks by the lane the file lands in', () => {
+        const annualVolumes = () => [
+            { id: 'att_96', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '9696', kind: 'ANNUAL' },
+            { id: 'att_61', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '6161', kind: 'ANNUAL' },
+            { id: 'att_trade', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '7777', kind: 'COLLECTED' },
+            { id: 'att_special', seriesId: 's_batman', metadataSource: 'COMICVINE', volumeId: '5555', kind: 'SPECIAL' },
+        ];
+        const ask = (id: string, over: Row = {}) => requestRow(id, { issueNumber: '1', activeDownloadName: 'Batman #1', ...over });
+        const lanes = () => [
+            ask('req_run', { isAnnual: false, attachedVolumeId: null }),
+            ask('req_no_lane'),
+            ask('req_annual', { isAnnual: true, attachedVolumeId: null }),
+            ask('req_annual_96', { isAnnual: true, attachedVolumeId: 'att_96' }),
+            ask('req_annual_61', { isAnnual: true, attachedVolumeId: 'att_61' }),
+            ask('req_trade', { isAnnual: false, attachedVolumeId: 'att_trade' }),
+            ask('req_special', { isAnnual: false, attachedVolumeId: 'att_special' }),
+            ask('req_run_2', { isAnnual: false, attachedVolumeId: null, issueNumber: '2' }),
+        ];
+        const ticked = (rows: Awaited<ReturnType<typeof pickableRequests>>) => rows.filter(r => r.numberMatches).map(r => r.id).sort();
+
+        beforeEach(() => {
+            db.attachedVolumes = annualVolumes();
+            db.requests = lanes();
+        });
+
+        it("a run file: the run's request and one with no lane, never an annual's, a trade's or a Special's", async () => {
+            db.issues = [fileRow('1'), fileRow('1', { isAnnual: true, attachedVolumeId: 'att_96' })];
+            expect(ticked(await pickableRequests(VOLUME, '1', false))).toEqual(['req_no_lane', 'req_run']);
+        });
+
+        it("an annual file filed in an annual volume's row: that volume's request, a volume-less annual's and one with no lane", async () => {
+            db.issues = [fileRow('1'), fileRow('1', { isAnnual: true, attachedVolumeId: 'att_96' })];
+            expect(ticked(await pickableRequests(VOLUME, '1', true))).toEqual(['req_annual', 'req_annual_96', 'req_no_lane']);
+        });
+
+        it("an annual file with no annual row of its number: never a request pinned to an annual volume", async () => {
+            db.issues = [fileRow('2', { isAnnual: true, attachedVolumeId: 'att_96' })];
+            expect(ticked(await pickableRequests(VOLUME, '1', true))).toEqual(['req_annual', 'req_no_lane']);
+        });
+
+        it('an annual number two annual volumes hold: both volumes\' requests', async () => {
+            db.issues = [fileRow('1', { isAnnual: true, attachedVolumeId: 'att_96' }), fileRow('1', { isAnnual: true, attachedVolumeId: 'att_61' })];
+            expect(ticked(await pickableRequests(VOLUME, '1', true))).toEqual(['req_annual', 'req_annual_61', 'req_annual_96', 'req_no_lane']);
+        });
+
+        it("a request made for an annual volume's own id, with no lane, is that volume's request", async () => {
+            db.requests = [ask('req_from_96', { volumeId: '9696' })];
+            db.issues = [fileRow('1'), fileRow('1', { isAnnual: true, attachedVolumeId: 'att_96' })];
+            expect(ticked(await pickableRequests(VOLUME, '1', false))).toEqual([]);
+            expect(ticked(await pickableRequests(VOLUME, '1', true))).toEqual(['req_from_96']);
+        });
+
+        it('a request from before lanes that is named for an annual is read as the annual lane, as the close reads it', async () => {
+            db.requests = [ask('req_named_annual', { activeDownloadName: 'Batman Annual #1' }), ask('req_named_run')];
+            db.issues = [fileRow('1')];
+            expect(ticked(await pickableRequests(VOLUME, '1', false))).toEqual(['req_named_run']);
+            expect(ticked(await pickableRequests(VOLUME, '1', true))).toEqual(['req_named_annual', 'req_named_run']);
+        });
+
+        it('a series that is itself an annual: its requests are its run, not an annual lane', async () => {
+            db.series = [seriesRow({ name: 'Batman Annual' })];
+            db.attachedVolumes = [];
+            db.requests = [ask('req_annual_series', { activeDownloadName: 'Batman Annual #1' })];
+            db.issues = [fileRow('1')];
+            expect(ticked(await pickableRequests(VOLUME, '1', false))).toEqual(['req_annual_series']);
+        });
+
+        it("a page that doesn't say: by the number alone, as before", async () => {
+            db.issues = [fileRow('1'), fileRow('1', { isAnnual: true, attachedVolumeId: 'att_96' })];
+            expect(ticked(await pickableRequests(VOLUME, '1'))).toEqual(
+                ['req_annual', 'req_annual_61', 'req_annual_96', 'req_no_lane', 'req_run', 'req_special', 'req_trade']);
+        });
+    });
 });

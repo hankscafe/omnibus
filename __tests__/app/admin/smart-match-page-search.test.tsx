@@ -372,6 +372,148 @@ describe('Smart Matcher — Accept All minimum score', () => {
     });
 });
 
+// #302 follow-ups: the review of PR #302 found three parts of the minimum score no test pinned (the
+// choice kept for the next visit, a saved value that isn't a choice, the control locked while Accept
+// All runs), and that a match the admin picked by hand was scored like a suggestion - so a low score
+// made Accept All skip a row the admin had just matched on purpose.
+describe('Smart Matcher — Accept All minimum score: kept choice, lock, hand picks (#302 follow-up)', () => {
+    const THRESHOLD_KEY = 'omnibus-smartmatch-accept-all-threshold';
+    const zagor = { ...RAW_ITEM, id: 'raw_WmFnb3I', name: 'Zagor 001', folderPath: '/unmatched/Zagor 001.cbz' };
+    const zagorSuggestion = { ...SEARCH_RESULT, id: 77, name: 'Zagor Adventures' };
+    const minScore = () => screen.getByRole('combobox', { name: 'Min. score for Accept All' }) as HTMLSelectElement;
+    const cacheSuggestions = (data: Record<string, unknown>) =>
+        sessionStorage.setItem('omnibus-smartmatch-suggestions-METRON', JSON.stringify({ ts: Date.now(), data }));
+    // Each Accept All chunk's items, as sent.
+    const submitted = vi.fn((_items: Array<Record<string, any>>) => {});
+    const stubPage = (items: unknown[], bulk?: (url: string, init: any) => unknown) => stubFetchRouter([
+        ['/api/admin/unmatched', () => ok(items)],
+        ['/api/admin/config', () => ok({ settings: [{ key: 'primary_metadata_source', value: 'METRON' }] })],
+        ['/api/admin/sweep', () => ok({})],
+        ['/api/search', () => ok({ results: [SEARCH_RESULT], hasMore: false })],
+        ['/api/issue-details', () => ok(VOLUME_DETAILS)],
+        ['/api/library/match-series/bulk', bulk ?? ((_url, init) => {
+            const { items: sent } = JSON.parse(init.body);
+            submitted(sent);
+            return ok({ results: sent.map(() => ({ ok: true })) });
+        })],
+    ]);
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        toast.mockClear();
+        submitted.mockClear();
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('keeps the minimum score chosen for the next visit', async () => {
+        stubPage([RAW_ITEM, zagor]);
+        cacheSuggestions({ [RAW_ITEM.id]: SEARCH_RESULT, [zagor.id]: zagorSuggestion });
+        const first = render(<SmartMatchPage />);
+        await screen.findByRole('button', { name: 'Accept All (2)' });
+        fireEvent.change(minScore(), { target: { value: '0.90' } });
+        expect(localStorage.getItem(THRESHOLD_KEY)).toBe('0.90');
+        first.unmount();
+
+        render(<SmartMatchPage />);
+        // The saved choice is applied, not only shown: the weak suggestion is out of Accept All.
+        await screen.findByRole('button', { name: 'Accept All (1)' });
+        expect(minScore().value).toBe('0.90');
+    });
+
+    it("ignores a saved value that isn't one of the choices", async () => {
+        // Taken, 1.50 would hold back both rows (the best score here is 1.10).
+        localStorage.setItem(THRESHOLD_KEY, '1.50');
+        stubPage([RAW_ITEM, zagor]);
+        cacheSuggestions({ [RAW_ITEM.id]: SEARCH_RESULT, [zagor.id]: zagorSuggestion });
+        render(<SmartMatchPage />);
+        await screen.findByRole('button', { name: 'Accept All (2)' });
+        expect(minScore().value).toBe('off');
+    });
+
+    it('locks the control while Accept All runs, and frees it after', async () => {
+        let release!: () => void;
+        stubPage([RAW_ITEM], (_url, init) => new Promise(resolve => {
+            const { items: sent } = JSON.parse(init.body);
+            release = () => resolve({ ok: true, json: async () => ({ results: sent.map(() => ({ ok: true })) }) });
+        }));
+        cacheSuggestions({ [RAW_ITEM.id]: SEARCH_RESULT });
+        render(<SmartMatchPage />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept All (1)' }));
+
+        await waitFor(() => expect(minScore().disabled).toBe(true));
+        release();
+        await waitFor(() => expect(minScore().disabled).toBe(false));
+    });
+
+    it('accepts a match picked by hand whatever the minimum score, and says it was picked by hand', async () => {
+        stubPage([zagor]);
+        render(<SmartMatchPage />);
+        await screen.findByText('Zagor 001');
+        // Picked by hand: "Conan & Dragonero" for a file named "Zagor 001" scores far below 1.00.
+        fireEvent.click(screen.getByRole('button', { name: /Search Match/ }));
+        fireEvent.change(await screen.findByPlaceholderText('e.g. The Amazing Spider-Man'), { target: { value: 'Conan & Dragonero' } });
+        fireEvent.click(screen.getByRole('button', { name: /^Search$/ }));
+        fireEvent.click(await screen.findByText('Conan & Dragonero'));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Series Selected' })));
+        fireEvent.click(await screen.findByRole('button', { name: /Apply Match/ }));
+        await waitFor(() => expect(screen.getByText(/· picked by hand$/)).toBeTruthy());
+
+        fireEvent.change(minScore(), { target: { value: '1.00' } });
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept All (1)' }));
+
+        await waitFor(() => expect(submitted).toHaveBeenCalledTimes(1));
+        expect(submitted.mock.calls[0][0].map(item => item.metadataId)).toEqual([16180]);
+    });
+
+    it('marks a match picked by hand for the selected rows too', async () => {
+        const tex = { ...RAW_ITEM, id: 'raw_VGV4', name: 'Tex 001', folderPath: '/unmatched/Tex 001.cbz' };
+        stubPage([zagor, tex]);
+        render(<SmartMatchPage />);
+        await screen.findByText('Tex 001');
+        fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Select All' }));
+        // The selection bar's Search Match (the rows' own are disabled while selecting).
+        const barSearch = screen.getAllByRole('button', { name: /Search Match/ }).find(b => !(b as HTMLButtonElement).disabled)!;
+        fireEvent.click(barSearch);
+        fireEvent.change(await screen.findByPlaceholderText('e.g. The Amazing Spider-Man'), { target: { value: 'Conan & Dragonero' } });
+        fireEvent.click(screen.getByRole('button', { name: /^Search$/ }));
+        fireEvent.click(await screen.findByText('Conan & Dragonero'));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Series Selected' })));
+        fireEvent.click(await screen.findByRole('button', { name: /Apply Match/ }));
+        await waitFor(() => expect(screen.getAllByText(/· picked by hand$/)).toHaveLength(2));
+
+        fireEvent.change(minScore(), { target: { value: '1.00' } });
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept All (2)' }));
+
+        await waitFor(() => expect(submitted).toHaveBeenCalledTimes(1));
+        expect(submitted.mock.calls[0][0].map(item => item.metadataId)).toEqual([16180, 16180]);
+    });
+
+    it('keeps a hand pick through a page refresh, and never sends the mark with the match', async () => {
+        localStorage.setItem(THRESHOLD_KEY, '1.00');
+        stubPage([zagor]);
+        cacheSuggestions({ [zagor.id]: { ...SEARCH_RESULT, pickedByHand: true } });
+        render(<SmartMatchPage />);
+        await screen.findByText(/· picked by hand$/);
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept All (1)' }));
+
+        await waitFor(() => expect(submitted).toHaveBeenCalledTimes(1));
+        const [sent] = submitted.mock.calls[0][0];
+        expect(sent.metadataId).toBe(16180);
+        expect(sent).not.toHaveProperty('pickedByHand');
+    });
+
+    it('a suggestion the scan found is still held to the minimum score', async () => {
+        localStorage.setItem(THRESHOLD_KEY, '1.00');
+        stubPage([RAW_ITEM, zagor]);
+        cacheSuggestions({ [RAW_ITEM.id]: SEARCH_RESULT, [zagor.id]: zagorSuggestion });
+        render(<SmartMatchPage />);
+        await screen.findByRole('button', { name: 'Accept All (1)' });
+        expect(screen.queryByText(/picked by hand/)).toBeNull();
+    });
+});
+
 describe('Smart Matcher — Start Auto-Scan error handling (review of #231)', () => {
     beforeEach(() => {
         toast.mockClear();

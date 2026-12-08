@@ -718,9 +718,12 @@ export default function SmartMatchPage() {
     const visibleUnmatched = showIgnored ? unmatched : unmatched.filter(s => !s.isIgnored);
     // Accept All never touches an ignored row: the point of ignoring is that a bulk action can't
     // quietly undo it while it happens to be on screen (shared helper, unit-tested).
+    // The minimum score holds back the scan's guesses only: a match picked by hand is the admin's own
+    // call (#302 follow-up - a hand pick whose name scored low used to be skipped).
     const acceptableSeries = acceptableForBulk(unmatched, suggestions).filter(series => {
         if (acceptAllThreshold === 'off') return true;
         const suggestion = realSuggestion(suggestions[series.id]);
+        if (suggestion?.pickedByHand) return true;
         return suggestion && suggestionScore(series, suggestion) >= Number(acceptAllThreshold);
     });
 
@@ -995,11 +998,13 @@ export default function SmartMatchPage() {
 
     const doApplyManualMatch = () => {
         if (!manualMatchResult) return;
+        // Marked as the admin's own pick, so Accept All's minimum score doesn't hold it back.
+        const handPick: ManualSuggestion = { ...manualMatchResult, pickedByHand: true };
 
         if (isBulkManualMatch) {
             setSuggestions(prev => {
                 const next = { ...prev };
-                selectedItems.forEach(id => { next[id] = manualMatchResult; });
+                selectedItems.forEach(id => { next[id] = handPick; });
                 return next;
             });
             // Apply the shared Series Group / Universe (when entered) to every selected item, so a set
@@ -1028,7 +1033,7 @@ export default function SmartMatchPage() {
         } else if (manualMatchTarget) {
             setSuggestions(prev => ({
                 ...prev,
-                [manualMatchTarget.id]: manualMatchResult
+                [manualMatchTarget.id]: handPick
             }));
             toast({ title: "Match Found", description: "You can now accept the manual match." });
         }
@@ -1411,7 +1416,7 @@ export default function SmartMatchPage() {
                                                 <h4 className="font-bold text-foreground break-words whitespace-normal text-sm leading-tight">{suggestion.name}</h4>
                                                 <p className="text-xs text-muted-foreground break-words whitespace-normal mt-1">{suggestion.publisher || 'Unknown'} • {suggestion.year || '????'}</p>
                                                 <p className="text-xs text-muted-foreground" title="Name similarity plus a year adjustment">
-                                                    Score: {suggestionScore(series, suggestion).toFixed(2)}
+                                                    Score: {suggestionScore(series, suggestion).toFixed(2)}{suggestion.pickedByHand ? ' · picked by hand' : ''}
                                                 </p>
                                                 {/* Item 15B: a loose file is one issue of this series - say which. */}
                                                 {series.isRawFile && (() => {

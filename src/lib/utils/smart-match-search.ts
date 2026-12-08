@@ -24,6 +24,10 @@ export interface MatchSuggestion {
      *  editor's "fill empty fields from provider" source. Absent when the payload carried none
      *  (e.g. auto-scan's lightweight suggestions). */
     credits?: Record<string, string>
+    /** #302 follow-up: the admin picked this match by hand (Search Match / exact id). Accept All's
+     *  minimum score is for the scan's guesses, so it never holds a hand pick back. Page state only:
+     *  kept in the scan cache, never sent with the match; a new suggestion for the row drops it. */
+    pickedByHand?: boolean
 }
 
 /** The suggestion shape the matcher stores for a manually-resolved volume/series. */

@@ -5,7 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import os from 'os';
 import path from 'path';
-import { discordSendAlert } from '../helpers/setup-global';
+import { discordSendAlert, loggerLog } from '../helpers/setup-global';
 
 const mocks = vi.hoisted(() => ({
     updateMany: vi.fn(),
@@ -29,6 +29,7 @@ vi.mock('@/lib/importer', () => ({ Importer: { importRequest: vi.fn() } }));
 vi.mock('@/lib/hosters', () => ({ HosterEngine: { resolveLink: vi.fn() } }));
 
 import { DownloadService } from '@/lib/download-clients';
+import { HosterEngine } from '@/lib/hosters';
 
 // Not closed: the request is still the one the download is for.
 const openRequest = (id: string) => ({ id, status: { notIn: ['CANCELLED', 'COMPLETED', 'IMPORTED', 'IMPORTING'] } });
@@ -92,6 +93,52 @@ describe('downloadDirectFile and a request closed meanwhile', () => {
         expect(mocks.updateMany).toHaveBeenLastCalledWith({
             where: openRequest('req_1'),
             data: { status: 'MANUAL_DDL', downloadLink: 'https://getcomics.org/dlds/saga-061', activeDownloadName: 'Saga 061.cbz' },
+        });
+    });
+});
+
+// #277 follow-up: an Anna's Archive link the resolver can't turn into a fast download is held for a
+// manual download - and the request now says why (a refused key, no membership, no downloads left
+// today...), in Request Management and the log, instead of always "needs a premium API key".
+describe("an Anna's Archive link held for a manual download", () => {
+    const AA_LINK = 'https://annas-archive.gl/md5/d6e1dc51a50726f00ec438af21952a45';
+    const aaDownload = () => DownloadService.downloadDirectFile(AA_LINK, 'Saga 061', target, 'req_1', 'annas_archive');
+
+    it("keeps AA's reason as the request's note and logs it", async () => {
+        const reason = "Anna's Archive: no fast downloads left today. They come back as older ones age out (it counts the last 18 hours).";
+        vi.mocked(HosterEngine.resolveLink).mockResolvedValueOnce({ success: false, error: reason });
+
+        expect(await aaDownload()).toBe(false);
+
+        expect(mocks.updateMany).toHaveBeenLastCalledWith({
+            where: openRequest('req_1'),
+            data: { status: 'MANUAL_DDL', downloadLink: AA_LINK, activeDownloadName: 'Saga 061.cbz', statusNote: `Held for a manual download. ${reason}` },
+        });
+        expect(loggerLog).toHaveBeenCalledWith(expect.stringContaining(reason), 'warn');
+        expect(loggerLog).not.toHaveBeenCalledWith(expect.stringContaining('needs a premium API key'), expect.anything());
+        expect(mocks.engineFetchLong).not.toHaveBeenCalled();
+    });
+
+    it('says the link needs a key when no key is set', async () => {
+        const reason = "Anna's Archive requires a Premium API Key for automated downloads. Add one under Settings → Downloads → Hoster Accounts.";
+        vi.mocked(HosterEngine.resolveLink).mockResolvedValueOnce({ success: false, error: reason });
+
+        expect(await aaDownload()).toBe(false);
+
+        expect(mocks.updateMany).toHaveBeenLastCalledWith({
+            where: openRequest('req_1'),
+            data: expect.objectContaining({ status: 'MANUAL_DDL', statusNote: `Held for a manual download. ${reason}` }),
+        });
+    });
+
+    it('still holds the link, with a plain note, when the resolver gave no reason', async () => {
+        vi.mocked(HosterEngine.resolveLink).mockResolvedValueOnce({ success: false });
+
+        expect(await aaDownload()).toBe(false);
+
+        expect(mocks.updateMany).toHaveBeenLastCalledWith({
+            where: openRequest('req_1'),
+            data: expect.objectContaining({ status: 'MANUAL_DDL', statusNote: "Held for a manual download. Anna's Archive gave no fast-download link." }),
         });
     });
 });

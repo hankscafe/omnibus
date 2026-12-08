@@ -17,6 +17,7 @@
 // test gates turning AA automation on, nobody could turn it on.
 import axios from 'axios';
 import { errorMessageOr } from '@/lib/utils/error';
+import { readAnnasReply } from './annas-reply';
 
 // The example md5 in AA's own API documentation (the JSON reply documents itself): "Against
 // Intellectual Monopoly" (Boldrin & Levine, 2008), a book its authors released free.
@@ -40,15 +41,14 @@ export async function testAnnasArchiveKey(key: string | null | undefined, baseUr
             timeout: 10000,
             validateStatus: () => true,
         });
-        if (typeof res.data === 'string' && res.data.includes('<!DOCTYPE html>')) {
+        // The same reading of AA's reply as the download resolver (annas-reply.ts).
+        const reply = readAnnasReply(res.status, res.data);
+        if (reply.kind === 'challenge') {
             return { success: false, message: "Connection Blocked: Cloudflare challenge detected." };
         }
-        const data = res.data && typeof res.data === 'object' ? res.data : {};
-        const error: string = typeof data.error === 'string' ? data.error : '';
-        const left = data.account_fast_download_info?.downloads_left;
-        const perDay = data.account_fast_download_info?.downloads_per_day;
+        const { error, downloadsLeft: left, downloadsPerDay: perDay } = reply;
 
-        if (data.download_url || typeof left === 'number') {
+        if (reply.kind === 'link' || typeof left === 'number') {
             if (typeof left !== 'number') return { success: true, message: "Anna's Archive API key valid." };
             return {
                 success: true,
@@ -60,7 +60,7 @@ export async function testAnnasArchiveKey(key: string | null | undefined, baseUr
         }
         // The key and the membership passed; only today's allowance is used up. Automation can still be
         // turned on - downloads resume as the day's downloads age out.
-        if (res.status === 429 || /no downloads left/i.test(error)) {
+        if (reply.kind === 'no_downloads') {
             return {
                 success: true,
                 downloadsLeft: 0,
@@ -68,13 +68,13 @@ export async function testAnnasArchiveKey(key: string | null | undefined, baseUr
             };
         }
         // The key got past AA's key check; only the test record is missing (AA removed it).
-        if (res.status === 404 || /record not found/i.test(error)) {
+        if (reply.kind === 'no_record') {
             return {
                 success: true,
                 message: "Anna's Archive accepted the API key. (Its test record wasn't found, so the downloads left today can't be shown.)",
             };
         }
-        if (res.status === 403 || /not a member/i.test(error)) {
+        if (reply.kind === 'not_member') {
             return {
                 success: false,
                 message: `Anna's Archive: ${error || 'Not a member'}. The key's account has no active membership, which fast downloads need.`,

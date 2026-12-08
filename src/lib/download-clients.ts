@@ -380,9 +380,12 @@ export const DownloadService = {
                   // Anna's Archive without a usable premium key (or a key/quota error) can't be resolved
                   // automatically — the file sits behind a slow-download CAPTCHA wall only a human can
                   // pass. Hold the /md5/ link for manual pickup instead of throwing into a STALLED retry
-                  // loop (parity with the Cloudflare-gated GetComics manual-hold below).
-                  Logger.log(`[Internal DL] Anna's Archive link needs a premium API key; holding for manual download: ${url}`, 'warn');
-                  await writeUnlessClosed(requestId, { status: 'MANUAL_DDL', downloadLink: url, activeDownloadName: finalFilename }).catch(() => {});
+                  // loop (parity with the Cloudflare-gated GetComics manual-hold below). #277: the request
+                  // says WHY (no key, a refused key, no membership, no downloads left today...), in
+                  // Request Management and the log - it used to say "needs a premium API key" for all of them.
+                  const reason = resolvedHoster.error || "Anna's Archive gave no fast-download link.";
+                  Logger.log(`[Internal DL] Holding the Anna's Archive link for a manual download (${reason}): ${url}`, 'warn');
+                  await writeUnlessClosed(requestId, { status: 'MANUAL_DDL', downloadLink: url, activeDownloadName: finalFilename, statusNote: `Held for a manual download. ${reason}` }).catch(() => {});
                   return false;
               } else {
                   throw new Error(`Failed to resolve ${hoster} link: ${resolvedHoster.error}`);

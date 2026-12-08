@@ -23,8 +23,13 @@ dotenvy = "0.15"
 rayon = "1.8"
 
 # Image processing and WebP conversion (replaces Sharp)
-image = "0.24"
-webp = "0.3"
+# Default features off (#282): image keeps only the formats a page comes in (is_image_name), without
+# jpeg_rayon, which decoded each JPEG on rayon's shared pool from inside a page job already running
+# there, and without OpenEXR, which runs on rayon too. webp's "img" feature only adds an encoder
+# taking image 0.25's types, so it brought a second image crate in; Encoder::from_rgb/from_rgba
+# take raw pixels and need neither.
+image = { version = "0.24", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+webp = { version = "0.3", default-features = false }
 
 # Archive handling (replaces adm-zip). RAR/7z extraction uses the native `unrar`/`unar` CLIs
 # (parity with Node beta.028-030: the library decoders corrupt vintage RAR 2.0 archives).

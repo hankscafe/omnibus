@@ -770,7 +770,9 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
         }
     }
 
-    let _ = clean_empty_folders(Path::new(&watched_dir), Path::new(&watched_dir));
+    // The tidy-up walks the whole watched folder, so it gets a blocking thread of its own.
+    let tidy = PathBuf::from(&watched_dir);
+    let _ = tokio::task::spawn_blocking(move || clean_empty_folders(&tidy)).await;
 
     if !synced_series_ids.is_empty() {
         let series_list: Vec<String> = synced_series_ids.into_iter().collect();
@@ -1007,22 +1009,20 @@ fn move_to_unmatched(src: &Path, unmatched_dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean_empty_folders(dir: &Path, base_dir: &Path) -> Result<bool> {
-    let mut is_empty = true;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if !clean_empty_folders(&path, base_dir)? { is_empty = false; }
-            } else {
-                is_empty = false;
-            }
-        }
+/// Removes the empty folders inside the watched folder, deepest first, so a folder that held only
+/// empty folders goes too; never the watched folder itself. A link is never followed or removed
+/// (#282 E): a folder elsewhere it points at is left alone, and a folder holding one isn't empty.
+fn clean_empty_folders(watched: &Path) {
+    let mut folders: Vec<(usize, PathBuf)> = crate::walk::within(watched, crate::walk::everything)
+        .flatten()
+        .filter(|e| e.depth > 0 && e.file_type().is_dir())
+        .map(|e| (e.depth, e.path()))
+        .collect();
+    folders.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, folder) in folders {
+        // Only an empty folder can be removed: one with anything left in it stays.
+        let _ = std::fs::remove_dir(folder);
     }
-    if is_empty && dir != base_dir {
-        let _ = std::fs::remove_dir(dir);
-    }
-    Ok(is_empty)
 }
 
 fn resolve_effective_imprint(
@@ -1173,26 +1173,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A second path to the same folder: a symlink on Unix, a junction on Windows (no admin needed).
-    /// False when this machine can't make one.
-    fn link_dir(target: &Path, link: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
-                .output().map(|o| o.status.success()).unwrap_or(false)
-        }
+    use crate::walk::test_support::{link_dir, unlink_dir};
+
+    // ==== #282 E: the sweep's tidy-up removes the empty folders inside the watched folder, and
+    // nothing else. It took a link for a folder: it went into a folder elsewhere and removed the empty
+    // folders there, and round a link back up the tree.
+
+    #[test]
+    fn the_tidy_up_removes_empty_folders_and_keeps_the_rest() {
+        let base = probe_fixture();
+        let watched = base.join("watched");
+        std::fs::create_dir_all(watched.join("Batman").join("Vol 1").join("empty")).unwrap();
+        std::fs::create_dir_all(watched.join(".empty")).unwrap();
+        std::fs::create_dir_all(watched.join("Superman").join("empty")).unwrap();
+        std::fs::write(watched.join("Superman").join("Superman 001.cbz"), b"x").unwrap();
+        std::fs::create_dir_all(watched.join("Flash")).unwrap();
+        std::fs::write(watched.join("Flash").join(".DS_Store"), b"x").unwrap();
+
+        clean_empty_folders(&watched);
+
+        assert_eq!(names_in(&watched), ["Flash", "Superman"], "Batman emptied all the way up, .empty too");
+        assert_eq!(names_in(&watched.join("Superman")), ["Superman 001.cbz"]);
+        std::fs::remove_dir_all(watched.join("Flash")).unwrap();
+        std::fs::remove_file(watched.join("Superman").join("Superman 001.cbz")).unwrap();
+        clean_empty_folders(&watched);
+        assert!(watched.is_dir() && names_in(&watched).is_empty(), "the watched folder itself is kept");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn unlink_dir(link: &Path) {
-        // The link itself, never what it points at.
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(link);
-        #[cfg(windows)]
-        let _ = std::fs::remove_dir(link);
+    #[test]
+    fn the_tidy_up_never_follows_a_link_out_of_the_watched_folder() {
+        let base = probe_fixture();
+        let (watched, elsewhere) = (base.join("watched"), base.join("elsewhere"));
+        std::fs::create_dir_all(elsewhere.join("empty, and not ours")).unwrap();
+        std::fs::create_dir_all(watched.join("Batman")).unwrap();
+        let (out_link, loop_link) = (watched.join("linked"), watched.join("Batman").join("again"));
+        if !link_dir(&elsewhere, &out_link) || !link_dir(&watched, &loop_link) {
+            eprintln!("skipped: this machine can't link a folder");
+        } else {
+            clean_empty_folders(&watched);
+            assert!(elsewhere.join("empty, and not ours").is_dir(), "a folder elsewhere is left alone");
+            for link in [&out_link, &loop_link] {
+                let kept = std::fs::symlink_metadata(link).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+                assert!(kept, "the link {link:?} is kept: a folder holding one isn't empty");
+            }
+        }
+        unlink_dir(&out_link);
+        unlink_dir(&loop_link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // ==== #261: one folder mounted at two paths. The cross-mount move copied the file, swapped the

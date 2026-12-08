@@ -470,18 +470,7 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         // 3. Walk the temporary directory and stream files into the new ZIP
-        for entry in crate::walk::serial(&temp_dir) {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_file() {
-                let name = path.strip_prefix(&temp_dir)?.to_string_lossy().replace("\\", "/");
-                zip.start_file(name, options)?;
-
-                let mut f = File::open(&path)?;
-                std::io::copy(&mut f, &mut zip)?;
-            }
-        }
+        zip_tree(&mut zip, &temp_dir, options)?;
         zip.finish()?;
         // A .cbz may have arrived while this one was being built.
         refuse_existing_cbz(cbr_path, &cbz_path)?;
@@ -812,27 +801,31 @@ fn read_raw_file(path: &Path, filename: String) -> Result<ProcessedPage> {
     Ok(ProcessedPage { filename, data })
 }
 
+/// The pages under `dir`, in no particular order. A link is never followed or taken as a page
+/// (#282 E): an archive can carry one, to anywhere.
 fn find_images(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    if dir.is_dir() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            // Skip macOS resource-fork junk that would otherwise become garbage pages.
-            let name_lower = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
-            if name_lower == "__macosx" || name_lower.starts_with("._") {
-                continue;
-            }
-            if path.is_dir() {
-                files.extend(find_images(&path)?);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if matches!(ext.to_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp") {
-                    files.push(path);
-                }
+    if !dir.is_dir() {
+        return Ok(files);
+    }
+    for entry in crate::walk::within(dir, not_mac_junk) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Some(ext) = Path::new(&entry.file_name).extension().and_then(|e| e.to_str()) {
+            if matches!(ext.to_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp") {
+                files.push(entry.path());
             }
         }
     }
     Ok(files)
+}
+
+/// False for macOS resource-fork junk, which would otherwise become garbage pages.
+fn not_mac_junk(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_lowercase();
+    lower != "__macosx" && !lower.starts_with("._")
 }
 
 fn extract_zip(source: &Path, dest: &Path) -> Result<()> {
@@ -1862,35 +1855,48 @@ fn repack_rar_without_pages(path: &Path, remove_set: &std::collections::HashSet<
         }
 
         // Adjust any ComicInfo.xml in place before the rezip.
-        for entry in crate::walk::serial(&temp_dir) {
-            let entry = entry?;
-            let p = entry.path();
-            if p.is_file() && p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("comicinfo.xml")).unwrap_or(false) {
-                if let Ok(xml) = fs::read_to_string(&p) {
-                    let _ = fs::write(&p, strip_comic_info_pages(&xml, expected_remaining));
-                }
-            }
-        }
+        fix_comic_info_pages(&temp_dir, expected_remaining)?;
 
         let tmp_file = File::create(tmp_path).context("Failed to create temp archive")?;
         let mut writer = ZipWriter::new(tmp_file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for entry in crate::walk::serial(&temp_dir) {
-            let entry = entry?;
-            let p = entry.path();
-            if p.is_file() {
-                let name = p.strip_prefix(&temp_dir)?.to_string_lossy().replace('\\', "/");
-                writer.start_file(name, options)?;
-                let mut f = File::open(&p)?;
-                std::io::copy(&mut f, &mut writer)?;
-            }
-        }
+        zip_tree(&mut writer, &temp_dir, options)?;
         writer.finish()?;
         Ok(())
     })();
 
     let _ = fs::remove_dir_all(&temp_dir);
     result
+}
+
+/// Adds the files of an extracted archive to `zip`, each named by its path inside `dir`. A link is
+/// never followed or added (#282 E): an archive can carry one, to anywhere.
+fn zip_tree<W: Write + Seek>(zip: &mut ZipWriter<W>, dir: &Path, options: SimpleFileOptions) -> Result<()> {
+    for entry in crate::walk::serial(dir) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            let path = entry.path();
+            let name = path.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
+            zip.start_file(name, options)?;
+            std::io::copy(&mut File::open(&path)?, zip)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites each ComicInfo.xml of an extracted archive for the pages left (`strip_comic_info_pages`).
+/// A link is never written through (#282 E): an archive can carry one, to anywhere.
+fn fix_comic_info_pages(dir: &Path, remaining: usize) -> Result<()> {
+    for entry in crate::walk::serial(dir) {
+        let entry = entry?;
+        if entry.file_type().is_file() && entry.file_name.to_string_lossy().eq_ignore_ascii_case("comicinfo.xml") {
+            let path = entry.path();
+            if let Ok(xml) = fs::read_to_string(&path) {
+                let _ = fs::write(&path, strip_comic_info_pages(&xml, remaining));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ensures `<folder>` has a usable cover. If one already exists (custom upload, a packed cover, or a
@@ -2152,16 +2158,15 @@ fn extract_nested_archives_rar(archive_path: &Path, dest_dir: &Path) -> Result<V
     Ok(written)
 }
 
-/// Recursively gathers every comic-extension file under `dir` (unrar preserves the pack's folder
-/// structure in the temp extraction; the watched folder wants a flat list).
+/// Gathers every comic-extension file under `dir` (unrar preserves the pack's folder structure in
+/// the temp extraction; the watched folder wants a flat list). A link is never followed or taken
+/// (#282 E): a pack can carry one, to anywhere.
 fn collect_comic_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                collect_comic_files(&p, out);
-            } else if is_comic_name(&p.to_string_lossy()) {
-                out.push(p);
+    for entry in crate::walk::within(dir, crate::walk::everything).flatten() {
+        if entry.file_type().is_file() {
+            let path = entry.path();
+            if is_comic_name(&path.to_string_lossy()) {
+                out.push(path);
             }
         }
     }
@@ -3600,5 +3605,217 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
         assert_eq!(got, vec!["Series 002.cbz", "Series 010.cbz"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ==== #282 D: image is built with only the formats a page comes in, and without jpeg_rayon,
+    // which decoded each JPEG on rayon's shared pool from inside a page job already running there.
+
+    /// A 400x40 page in `format`.
+    fn page_in(format: image::ImageOutputFormat) -> Vec<u8> {
+        use std::io::Cursor;
+        let mut out = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(400, 40, image::Rgb([200, 120, 10])))
+            .write_to(&mut Cursor::new(&mut out), format).unwrap();
+        out
+    }
+
+    /// One page of every format a page is taken in (`is_image_name`), by extension.
+    fn pages_of_every_format() -> Vec<(&'static str, Vec<u8>)> {
+        let jpeg = page_in(image::ImageOutputFormat::Jpeg(90));
+        let webp = Encoder::from_rgb(&[90u8; 400 * 40 * 3], 400, 40).encode(90.0).to_vec();
+        vec![
+            ("jpg", jpeg.clone()),
+            ("jpeg", jpeg),
+            ("png", page_in(image::ImageOutputFormat::Png)),
+            ("gif", page_in(image::ImageOutputFormat::Gif)),
+            ("bmp", page_in(image::ImageOutputFormat::Bmp)),
+            ("webp", webp),
+        ]
+    }
+
+    #[test]
+    fn a_page_of_every_format_is_served_as_a_fitted_webp() {
+        for (ext, bytes) in pages_of_every_format() {
+            let out = webp_from_image_bytes(&bytes, 200, 80.0).unwrap_or_else(|e| panic!("a .{ext} page: {e}"));
+            assert!(out.len() > 12 && &out[0..4] == b"RIFF" && &out[8..12] == b"WEBP", "a .{ext} page comes out as WebP");
+            let back = image::load_from_memory(&out).unwrap();
+            assert_eq!((back.width(), back.height()), (200, 20), "a .{ext} page fitted to 200 wide");
+        }
+    }
+
+    #[test]
+    fn a_page_of_every_format_opens_for_conversion() {
+        let dir = scratch_dir();
+        for (ext, bytes) in pages_of_every_format() {
+            let page = dir.join(format!("page.{ext}"));
+            fs::write(&page, &bytes).unwrap();
+            let img = image::open(&page).unwrap_or_else(|e| panic!("a .{ext} page: {e}"));
+            assert_eq!((img.width(), img.height()), (400, 40), "a .{ext} page");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_build_has_one_image_crate_and_a_jpeg_decoder_without_rayon() {
+        // webp's default `img` feature brought image 0.25 in for an encoder Omnibus doesn't call;
+        // image's defaults brought jpeg_rayon and an OpenEXR decoder that runs on rayon too.
+        let lock = include_str!("../Cargo.lock");
+        let packages: Vec<&str> = lock.split("[[package]]").collect();
+        let named = |name: &str| -> Vec<&str> {
+            let line = format!("name = \"{name}\"");
+            packages.iter().copied().filter(|p| p.lines().any(|l| l.trim() == line)).collect()
+        };
+        assert_eq!(named("image").len(), 1, "one image crate in the build");
+        let jpeg = named("jpeg-decoder");
+        assert_eq!(jpeg.len(), 1, "image still reads JPEG");
+        assert!(!jpeg[0].lines().any(|l| l.trim() == "\"rayon\","), "jpeg-decoder without rayon:{}", jpeg[0]);
+        assert!(named("exr").is_empty(), "no OpenEXR decoder");
+    }
+
+    // ==== #282 E: an extracted archive's pages and a RAR pack's comics are gathered without
+    // following links. unrar and unar can make the links an archive carries: one to a folder elsewhere put
+    // that folder's images in the book, one back up the tree was walked again and again, and one to
+    // a file put whatever it points at in the book as a page.
+
+    use crate::walk::test_support::{file_names, link_dir, link_file, outside_tree, unlink_dir};
+
+    #[test]
+    fn find_images_finds_nested_pages_and_skips_mac_junk() {
+        let dir = scratch_dir();
+        fs::create_dir_all(dir.join("chapter").join("part")).unwrap();
+        fs::create_dir_all(dir.join("__MACOSX").join("chapter")).unwrap();
+        for page in ["01.jpg", "chapter/02.PNG", "chapter/part/03.webp", ".04.gif", "chapter/._05.jpg", "__MACOSX/chapter/06.jpg", "notes.txt"] {
+            fs::write(dir.join(page), b"x").unwrap();
+        }
+        assert_eq!(file_names(find_images(&dir).unwrap()), [".04.gif", "01.jpg", "02.PNG", "03.webp"]);
+        assert!(find_images(&dir.join("missing")).unwrap().is_empty(), "no folder, no pages");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_images_never_follows_a_folder_link_out_of_the_extraction() {
+        let (dir, outside) = (scratch_dir(), outside_tree());
+        fs::write(dir.join("01.jpg"), b"x").unwrap();
+        fs::write(outside.join("elsewhere.jpg"), b"not this book's").unwrap();
+        let (out_link, loop_link) = (dir.join("linked"), dir.join("again"));
+        if !link_dir(&outside, &out_link) || !link_dir(&dir, &loop_link) {
+            eprintln!("skipped: this machine can't link a folder");
+        } else {
+            let found = find_images(&dir).expect("a link back up the tree doesn't fail the walk");
+            assert_eq!(found, [dir.join("01.jpg")]);
+        }
+        unlink_dir(&out_link);
+        unlink_dir(&loop_link);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn find_images_never_reads_a_linked_file_as_a_page() {
+        let (dir, outside) = (scratch_dir(), outside_tree());
+        fs::write(dir.join("01.jpg"), b"x").unwrap();
+        fs::write(outside.join("secret"), b"not a page").unwrap();
+        if !link_file(&outside.join("secret"), &dir.join("02.jpg")) {
+            eprintln!("skipped: this machine can't link a file");
+        } else {
+            assert_eq!(find_images(&dir).unwrap(), [dir.join("01.jpg")]);
+        }
+        let _ = fs::remove_file(dir.join("02.jpg"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_rar_packs_comics_are_gathered_without_following_links() {
+        let (dir, outside) = (scratch_dir(), outside_tree());
+        fs::create_dir_all(dir.join("Vol 1")).unwrap();
+        for file in ["Vol 1/Batman 001.cbz", "Batman 002.CBR", ".Batman 003.cb7", "readme.txt"] {
+            fs::write(dir.join(file), b"x").unwrap();
+        }
+        fs::write(outside.join("Elsewhere 001.cbz"), b"x").unwrap();
+        let mut comics = Vec::new();
+        collect_comic_files(&dir, &mut comics);
+        assert_eq!(file_names(comics), [".Batman 003.cb7", "Batman 001.cbz", "Batman 002.CBR"]);
+
+        let (out_link, loop_link) = (dir.join("linked"), dir.join("Vol 1").join("again"));
+        if !link_dir(&outside, &out_link) || !link_dir(&dir, &loop_link) {
+            eprintln!("skipped: this machine can't link a folder");
+        } else {
+            let mut comics = Vec::new();
+            collect_comic_files(&dir, &mut comics);
+            assert_eq!(file_names(comics), [".Batman 003.cb7", "Batman 001.cbz", "Batman 002.CBR"], "nothing through a link");
+        }
+        if link_file(&outside.join("Elsewhere 001.cbz"), &dir.join("Batman 004.cbz")) {
+            let mut comics = Vec::new();
+            collect_comic_files(&dir, &mut comics);
+            assert!(!file_names(comics).contains(&"Batman 004.cbz".to_string()), "a linked file isn't taken as a comic");
+            let _ = fs::remove_file(dir.join("Batman 004.cbz"));
+        }
+        unlink_dir(&out_link);
+        unlink_dir(&loop_link);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// The entry names of the zip `zip_tree` makes of `dir`, sorted.
+    fn zipped_names(dir: &Path) -> Vec<String> {
+        let mut buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(&mut buf));
+            zip_tree(&mut zip, dir, SimpleFileOptions::default()).unwrap();
+            zip.finish().unwrap();
+        }
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(&buf)).unwrap();
+        let mut names: Vec<String> = archive.file_names().map(|n| n.unwrap().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_rezip_takes_the_archives_files_by_their_paths_and_never_a_link() {
+        let (dir, outside) = (scratch_dir(), outside_tree());
+        fs::create_dir_all(dir.join("chapter")).unwrap();
+        fs::write(dir.join("01.png"), b"one").unwrap();
+        fs::write(dir.join("chapter").join("02.png"), b"two").unwrap();
+        fs::create_dir_all(outside.join("folder")).unwrap();
+        fs::write(outside.join("folder").join("03.png"), b"elsewhere").unwrap();
+        fs::write(outside.join("secret"), b"not this book's").unwrap();
+        assert_eq!(zipped_names(&dir), ["01.png", "chapter/02.png"]);
+
+        if link_dir(&outside.join("folder"), &dir.join("linked")) {
+            assert_eq!(zipped_names(&dir), ["01.png", "chapter/02.png"], "nothing through a folder link");
+        }
+        if !link_file(&outside.join("secret"), &dir.join("04.png")) {
+            eprintln!("skipped: this machine can't link a file");
+        } else {
+            assert_eq!(zipped_names(&dir), ["01.png", "chapter/02.png"], "a linked file isn't zipped");
+            let _ = fs::remove_file(dir.join("04.png"));
+        }
+        unlink_dir(&dir.join("linked"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_page_removal_rewrites_the_archives_comic_info_and_never_writes_through_a_link() {
+        let (dir, outside) = (scratch_dir(), outside_tree());
+        let stale = "<ComicInfo><PageCount>4</PageCount><Pages><Page Image=\"0\" /></Pages></ComicInfo>";
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("ComicInfo.xml"), stale).unwrap();
+        fs::write(outside.join("ComicInfo.xml"), stale).unwrap();
+
+        fix_comic_info_pages(&dir, 3).unwrap();
+        let fixed = fs::read_to_string(dir.join("ComicInfo.xml")).unwrap();
+        assert!(fixed.contains("<PageCount>3</PageCount>") && !fixed.contains("<Pages"), "{fixed}");
+
+        if !link_file(&outside.join("ComicInfo.xml"), &dir.join("sub").join("comicinfo.xml")) {
+            eprintln!("skipped: this machine can't link a file");
+        } else {
+            fix_comic_info_pages(&dir, 3).unwrap();
+            assert_eq!(fs::read_to_string(outside.join("ComicInfo.xml")).unwrap(), stale, "the file a link points at is untouched");
+            let _ = fs::remove_file(dir.join("sub").join("comicinfo.xml"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

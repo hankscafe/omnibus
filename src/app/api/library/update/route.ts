@@ -15,6 +15,29 @@ import { safeRelocateFolder } from '@/lib/utils/safe-fs';
 import { comicInfoDefaultsUpdateFragment } from '@/lib/utils/comicinfo-fields';
 import { seriesFolderSegments } from '@/lib/utils/naming';
 import { BOOK_TYPES } from '@/lib/book-type';
+import { isInsideLibraryRoot } from '@/lib/utils/paths';
+
+type LibraryRow = { id: string; path: string; isDefault: boolean; isManga: boolean };
+
+/** The library a saved series belongs in. A series stays in its own library - the one recorded on
+ *  it, else the one whose folder holds it - unless this save changes its manga flag and its library
+ *  is of the other kind: then it goes to the default library of the new kind, when there is one. A
+ *  new series goes to the default library of its kind. Any save used to send a series in a second
+ *  comics library to the default one. */
+function seriesLibrary<L extends LibraryRow>(
+    libraries: L[],
+    existing: { libraryId: string | null; isManga: boolean } | null,
+    currentPath: string,
+    isManga: boolean,
+): L | undefined {
+    const holding = libraries
+        .filter(l => isInsideLibraryRoot(currentPath, [l.path]))
+        .sort((a, b) => b.path.length - a.path.length)[0];
+    const own = existing ? (libraries.find(l => l.id === existing.libraryId) ?? holding) : undefined;
+    if (own && (!!existing?.isManga === isManga || !!own.isManga === isManga)) return own;
+    const ofKind = libraries.find(l => l.isDefault && !!l.isManga === isManga) ?? libraries.find(l => !!l.isManga === isManga);
+    return ofKind ?? own ?? libraries[0];
+}
 
 export async function POST(request: Request) {
   try {
@@ -49,15 +72,25 @@ export async function POST(request: Request) {
     const bookTypeGiven = bookType === null || (BOOK_TYPES as readonly string[]).includes(bookType);
     const parsedBookType: string | null = bookTypeGiven ? bookType : null;
 
-    const parsedIsManga = isManga === true || isManga === 'true' || isManga === 'on' || isManga === 1;
-    const parsedMonitored = monitored === true || monitored === 'true' || monitored === 'on' || monitored === 1;
+    const existingRecord = await prisma.series.findFirst({
+        where: { folderPath: currentPath }
+    });
+
+    // A field the body leaves out keeps its stored value - a save sends what it edits, and a
+    // partial body used to blank the rest ("Unknown Series", this year, no publisher) and move the
+    // folder to match. A blank name or a year that isn't one is left out the same way. A new series
+    // (no record) gets the old defaults.
+    const flag = (v: unknown) => v === true || v === 'true' || v === 'on' || v === 1;
+    const sentName = typeof name === 'string' && name.trim() ? name.trim() : null;
+    const sentYear = parseInt(year) || null;
+    const parsedIsManga = isManga !== undefined ? flag(isManga) : !!existingRecord?.isManga;
+    const parsedMonitored = monitored !== undefined ? flag(monitored) : !!existingRecord?.monitored;
+    const effectivePublisher = publisher !== undefined ? (publisher || null) : (existingRecord?.publisher ?? null);
+    const parsedYear = sentYear ?? existingRecord?.year ?? new Date().getFullYear();
+    const cleanName = sentName ?? existingRecord?.name ?? "Unknown Series";
 
     const libraries = await prisma.library.findMany();
-    let targetLib = parsedIsManga 
-        ? libraries.find(l => l.isDefault && l.isManga) || libraries.find(l => l.isManga)
-        : libraries.find(l => l.isDefault && !l.isManga) || libraries.find(l => !l.isManga);
-        
-    if (!targetLib) targetLib = libraries[0];
+    const targetLib = seriesLibrary(libraries, existingRecord, currentPath, parsedIsManga);
     if (!targetLib) return NextResponse.json({ error: "No libraries configured in Settings." }, { status: 400 });
 
     const libraryRoot = targetLib.path;
@@ -70,16 +103,12 @@ export async function POST(request: Request) {
     // series record — otherwise a folder pattern using {UniverseName}/{SeriesGroup} would have
     // those subfolders stripped on a routine name/year/publisher edit. seriesGroup may also be
     // supplied explicitly (the metadata editor) and takes precedence when provided.
-    const existingMetaRow = await prisma.series.findFirst({
-        where: { folderPath: currentPath },
-        select: { universe: true, seriesGroup: true, imprint: true }
-    });
-    const effectiveSeriesGroup = (seriesGroup !== undefined ? seriesGroup : existingMetaRow?.seriesGroup) || "";
-    const effectiveImprint = imprint !== undefined ? imprint : existingMetaRow?.imprint;
+    const effectiveSeriesGroup = (seriesGroup !== undefined ? seriesGroup : existingRecord?.seriesGroup) || "";
+    const effectiveImprint = imprint !== undefined ? imprint : existingRecord?.imprint;
 
     const folderParts = seriesFolderSegments(folderPattern, {
-        publisher, series: name, seriesYear: year,
-        universe: existingMetaRow?.universe, seriesGroup: effectiveSeriesGroup, imprint: effectiveImprint,
+        publisher: effectivePublisher, series: cleanName, seriesYear: parsedYear,
+        universe: existingRecord?.universe, seriesGroup: effectiveSeriesGroup, imprint: effectiveImprint,
     });
     if (!folderParts) {
         return NextResponse.json({ error: "The folder naming pattern doesn't produce a folder inside the library for this series. Check Settings > Library & Files." }, { status: 400 });
@@ -102,12 +131,6 @@ export async function POST(request: Request) {
     }
 
     const parsedCvId = cvId ? parseInt(cvId) : null;
-    const parsedYear = parseInt(year) || new Date().getFullYear();
-    const cleanName = name ? name.trim() : "Unknown Series";
-
-    const existingRecord = await prisma.series.findFirst({
-        where: { folderPath: currentPath } 
-    });
 
     // A zero-change save must be inert (issue #194 (f), series side): the metadata editor always
     // sends lockMetadata, so an unconditional stamp locked the series against provider syncs on a
@@ -136,7 +159,7 @@ export async function POST(request: Request) {
         identityChanged =
             cleanName !== existingRecord.name ||
             parsedYear !== existingRecord.year ||
-            norm(publisher) !== norm(existingRecord.publisher) ||
+            norm(effectivePublisher) !== norm(existingRecord.publisher) ||
             parsedMonitored !== !!existingRecord.monitored ||
             parsedIsManga !== existingRecord.isManga ||
             (status ? status !== existingRecord.status : false) ||
@@ -164,7 +187,7 @@ export async function POST(request: Request) {
             data: {
                 name: cleanName,
                 year: parsedYear,
-                publisher: publisher || null,
+                publisher: effectivePublisher,
                 folderPath: activePath,
                 monitored: parsedMonitored,
                 isManga: parsedIsManga,
@@ -221,7 +244,7 @@ export async function POST(request: Request) {
         await prisma.series.upsert({
             where: { metadataSource_metadataId: { metadataSource: 'COMICVINE', metadataId: parsedCvId.toString() } },
             update: {
-                name: cleanName, year: parsedYear, publisher: publisher || null,
+                name: cleanName, year: parsedYear, publisher: effectivePublisher,
                 folderPath: activePath, monitored: parsedMonitored, isManga: parsedIsManga, libraryId: targetLib.id,
                 status: status || undefined,
                 ...(parsedBookType ? { bookType: parsedBookType, bookTypeSource: 'ADMIN' } : {}),
@@ -229,7 +252,7 @@ export async function POST(request: Request) {
                 ...comicInfoFrag
             },
             create: {
-                metadataId: parsedCvId.toString(), metadataSource: 'COMICVINE', matchState: 'MATCHED', name: cleanName, year: parsedYear, publisher: publisher || null,
+                metadataId: parsedCvId.toString(), metadataSource: 'COMICVINE', matchState: 'MATCHED', name: cleanName, year: parsedYear, publisher: effectivePublisher,
                 folderPath: activePath, monitored: parsedMonitored, isManga: parsedIsManga, libraryId: targetLib.id,
                 status: status || 'Ongoing',
                 bookType: parsedBookType,

@@ -182,6 +182,135 @@ describe('POST /api/library/update — no-op saves are inert (issue #194 (f), se
     });
 });
 
+// The library a series lives in, and what a save leaves out. The route used to pick the target
+// library from isManga + the default library alone, so any save of a series in a second comics
+// library moved its folder into the default one - even a save that changed nothing. And it wrote
+// name/year/publisher/monitored/isManga unconditionally, so a body without them blanked them
+// ("Unknown Series", this year, no publisher) and moved the folder to match.
+describe('POST /api/library/update — the series\' own library, and fields a save leaves out', () => {
+    const PATH2 = '/lib2/DC/Batman (2020)';
+    const comics = { id: 'L1', path: '/lib', isDefault: true, isManga: false };
+    const second = { id: 'L2', path: '/lib2', isDefault: false, isManga: false };
+    const manga = { id: 'L3', path: '/manga', isDefault: true, isManga: true };
+    const saved = () => mocks.seriesUpdate.mock.calls[0][0].data;
+
+    beforeEach(() => {
+        mocks.libraryFindMany.mockResolvedValue([comics, second, manga]);
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), folderPath: PATH2, libraryId: 'L2' });
+    });
+
+    it('a save that changes nothing leaves a series in its second library alone', async () => {
+        const res = await POST(req(editorBody({ currentPath: PATH2 })));
+
+        expect((await res.json()).changed).toBe(false);
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a year change renames the folder inside the series\' own library', async () => {
+        const res = await POST(req(editorBody({ currentPath: PATH2, year: 2021 })));
+        const json = await res.json();
+
+        expect(json.newPath).toBe('/lib2/DC/Batman (2021)');
+        expect(mocks.safeRelocateFolder).toHaveBeenCalledWith(PATH2, '/lib2/DC/Batman (2021)', '/lib2');
+        expect(saved()).toMatchObject({ libraryId: 'L2', folderPath: '/lib2/DC/Batman (2021)' });
+    });
+
+    it('a series with no library recorded stays in the library whose folder holds it', async () => {
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), folderPath: PATH2, libraryId: null });
+        const res = await POST(req(editorBody({ currentPath: PATH2, year: 2021 })));
+
+        expect((await res.json()).newPath).toBe('/lib2/DC/Batman (2021)');
+        expect(saved().libraryId).toBe('L2');
+    });
+
+    it('a series whose folder is outside every library keeps the library recorded on it', async () => {
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), folderPath: '/old/Batman', libraryId: 'L2' });
+        const res = await POST(req(editorBody({ currentPath: '/old/Batman' })));
+
+        expect((await res.json()).newPath).toBe('/lib2/DC/Batman (2020)');
+        expect(saved().libraryId).toBe('L2');
+    });
+
+    it('a manga series saved without the flag stays manga, in its manga library', async () => {
+        const PATH3 = '/manga/DC/Batman (2020)';
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), folderPath: PATH3, libraryId: 'L3', isManga: true });
+        const res = await POST(req({ currentPath: PATH3, year: 2021 }));
+
+        expect((await res.json()).newPath).toBe('/manga/DC/Batman (2021)');
+        expect(saved()).toMatchObject({ isManga: true, libraryId: 'L3' });
+    });
+
+    it('marking it manga moves it to the default manga library, as before', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics, second, { id: 'L5', path: '/manga-extra', isDefault: false, isManga: true }, manga]);
+        const res = await POST(req(editorBody({ currentPath: PATH2, isManga: true })));
+
+        expect((await res.json()).newPath).toBe('/manga/DC/Batman (2020)');
+        expect(saved()).toMatchObject({ libraryId: 'L3', isManga: true });
+    });
+
+    it('marking it manga with no manga library keeps it where it is', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics, second]);
+        const res = await POST(req(editorBody({ currentPath: PATH2, isManga: true })));
+
+        expect((await res.json()).newPath).toBe(PATH2);
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(saved()).toMatchObject({ libraryId: 'L2', isManga: true });
+    });
+
+    it('a manga series already in a manga library stays there when marked manga', async () => {
+        const PATH3 = '/manga2/DC/Batman (2020)';
+        mocks.libraryFindMany.mockResolvedValue([comics, manga, { id: 'L4', path: '/manga2', isDefault: false, isManga: true }]);
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), folderPath: PATH3, libraryId: 'L4', isManga: false });
+        const res = await POST(req(editorBody({ currentPath: PATH3, isManga: true })));
+
+        expect((await res.json()).newPath).toBe(PATH3);
+        expect(saved()).toMatchObject({ libraryId: 'L4', isManga: true });
+    });
+
+    it('a body with only a year keeps the stored name, publisher and flags', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics]);
+        mocks.seriesFindFirst.mockResolvedValue(record());
+        const res = await POST(req({ currentPath: PATH, year: 2021 }));
+
+        expect((await res.json()).newPath).toBe('/lib/DC/Batman (2021)');
+        expect(saved()).toMatchObject({
+            name: 'Batman', year: 2021, publisher: 'DC', monitored: true, isManga: false, libraryId: 'L1',
+        });
+    });
+
+    it('a body that repeats only the stored year changes nothing', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics]);
+        mocks.seriesFindFirst.mockResolvedValue(record());
+        const res = await POST(req({ currentPath: PATH, year: 2020 }));
+
+        expect((await res.json()).changed).toBe(false);
+        expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a description-only body changes the description and nothing else', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics]);
+        mocks.seriesFindFirst.mockResolvedValue(record());
+        const res = await POST(req({ currentPath: PATH, description: 'new words', lockMetadata: true }));
+
+        expect((await res.json()).newPath).toBe(PATH);
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(saved()).toMatchObject({
+            name: 'Batman', year: 2020, publisher: 'DC', monitored: true, isManga: false,
+            description: 'new words', hasCustomMetadata: true,
+        });
+    });
+
+    it('a blank name or year keeps the stored one; false flags and a cleared publisher are written', async () => {
+        mocks.libraryFindMany.mockResolvedValue([comics]);
+        mocks.seriesFindFirst.mockResolvedValue(record());
+        const res = await POST(req(editorBody({ name: '  ', year: '', publisher: '', monitored: false })));
+
+        expect((await res.json()).newPath).toBe('/lib/Other/Batman (2020)');
+        expect(saved()).toMatchObject({ name: 'Batman', year: 2020, publisher: null, monitored: false });
+    });
+});
+
 // The Print follow-up: the Edit Info dialog sent 'Print' on every save and the route wrote it, so a
 // save made for anything else classified an unclassified series as Print - for good, since nothing
 // automatic replaced it. A bookType sent is now the admin's choice; none sent leaves it alone.

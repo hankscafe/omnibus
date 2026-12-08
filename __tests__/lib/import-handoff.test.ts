@@ -276,6 +276,11 @@ describe('reconcileImportHandoffs', () => {
             title: 'Issue #37 — X-Men #34-40 (2004)',
             description: expect.stringContaining('since the review')
         }));
+        // Needs Review slice: a review is not always about a pack (a second copy, a download of another
+        // issue, a trade with no entry), and the issue may have come in any way - the alert says it is
+        // there, not how.
+        const { description } = mocks.sendAlert.mock.calls[0][1] as { description: string };
+        expect(description).toBe('Issue #37 has reached your library since the review and is ready to read.');
         // It was never an IMPORTING request, so no handoff row is consulted for it.
         expect(mocks.handoffFindMany).not.toHaveBeenCalled();
     });

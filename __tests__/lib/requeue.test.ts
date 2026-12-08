@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mocks = vi.hoisted(() => ({
     updateRequest: vi.fn().mockResolvedValue({}),
     findFirstSeries: vi.fn(),
+    findVolume: vi.fn(),
     searchAndDownload: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -15,6 +16,7 @@ vi.mock('@/lib/db', () => ({
     prisma: {
         request: { update: mocks.updateRequest },
         series: { findFirst: mocks.findFirstSeries },
+        attachedVolume: { findUnique: mocks.findVolume },
     },
 }));
 vi.mock('@/lib/automation', () => ({ searchAndDownload: mocks.searchAndDownload }));
@@ -82,5 +84,90 @@ describe('requeueWithNextRelease', () => {
         expect(outcome).toBe('stalled');
         expect(mocks.updateRequest).toHaveBeenCalledWith({ where: { id: 'r3' }, data: { status: 'STALLED' } });
         expect(mocks.searchAndDownload).not.toHaveBeenCalled();
+    });
+
+    // Needs Review slice: by the time a download is re-searched, the request's name is the release's
+    // title ("Batman 037 (2016) (Digital)"), which needn't carry a "#" - the search fell back to #1 - and
+    // says nothing of the lane: an annual's request searched for the run's issue. The request's stored
+    // number and lane (15D) say what it is for.
+    describe("searches for the request's own issue", () => {
+        const BATMAN = { name: 'Batman', year: 2016, publisher: 'DC Comics', isManga: false };
+        const requeue = (over: Record<string, unknown>) => requeueWithNextRelease(
+            { id: 'r4', retryCount: 0, failedLinks: '[]', downloadLink: 'https://dl.example/b.cbz', volumeId: 'cv_796', activeDownloadName: 'Batman 037 (2016) (Digital).cbz', ...over },
+            { title: 'Batman 037 (2016) (Digital).cbz' },
+        );
+        const searchedFor = () => mocks.searchAndDownload.mock.calls.at(-1)?.[1];
+
+        beforeEach(() => {
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            mocks.findVolume.mockReset();
+        });
+
+        it('by its stored number when the release title names none', async () => {
+            await requeue({ issueNumber: '37' });
+            expect(searchedFor()).toBe('Batman #37');
+        });
+
+        it('an annual of no volume: the series\' annual', async () => {
+            await requeue({ issueNumber: '1', isAnnual: true, attachedVolumeId: null });
+            expect(searchedFor()).toBe('Batman Annual #1');
+            expect(mocks.findVolume).not.toHaveBeenCalled();
+        });
+
+        it("an attached volume's issue: by the volume's own name", async () => {
+            mocks.findVolume.mockResolvedValueOnce({ name: "Batman '96 Annual" });
+            await requeue({ issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_96' });
+            expect(mocks.findVolume).toHaveBeenCalledWith({ where: { id: 'av_96' }, select: { name: true } });
+            expect(searchedFor()).toBe("Batman '96 Annual #3");
+
+            mocks.findVolume.mockResolvedValueOnce({ name: 'Ark-M' });
+            await requeue({ issueNumber: '3', isAnnual: false, attachedVolumeId: 'av_ark' });
+            expect(searchedFor()).toBe('Ark-M #3');
+        });
+
+        it("an attached volume with no name: the series' annual, or its issue", async () => {
+            mocks.findVolume.mockResolvedValue({ name: '  ' });
+            await requeue({ issueNumber: '3', isAnnual: true, attachedVolumeId: 'av_x' });
+            expect(searchedFor()).toBe('Batman Annual #3');
+            await requeue({ issueNumber: '3', isAnnual: false, attachedVolumeId: 'av_x' });
+            expect(searchedFor()).toBe('Batman #3');
+        });
+
+        it('the run, or a request with no lane: the series\' issue', async () => {
+            await requeue({ issueNumber: '37', isAnnual: false, attachedVolumeId: null });
+            expect(searchedFor()).toBe('Batman #37');
+            await requeue({ activeDownloadName: 'Batman #38 (2016).cbz' });
+            expect(searchedFor()).toBe('Batman #38');
+        });
+    });
+
+    // Request Management's "Search again (skip this release)" on a request that needs review: an
+    // admin's ask, so a fresh start (as Retry is) rather than a fourth failed try, and the answer
+    // never waits on the queue (with Redis down BullMQ retries for minutes - the #198 lesson).
+    describe('asked by an admin', () => {
+        it('searches again whatever the tries so far, and starts the count over', async () => {
+            mocks.findFirstSeries.mockResolvedValue(null);
+            const outcome = await requeueWithNextRelease(
+                { id: 'r5', retryCount: 3, failedLinks: '[]', downloadLink: 'https://dl.example/z.cbz', volumeId: 'cv_1', activeDownloadName: 'Z.cbz' },
+                { title: 'Z.cbz' },
+                { byAdmin: true },
+            );
+            expect(outcome).toBe('requeued');
+            expect(mocks.updateRequest).toHaveBeenCalledWith({
+                where: { id: 'r5' },
+                data: { status: 'PENDING', downloadLink: null, retryCount: 0, failedLinks: JSON.stringify(['https://dl.example/z.cbz', 'Z.cbz']) },
+            });
+            expect(mocks.searchAndDownload).toHaveBeenCalledTimes(1);
+        });
+
+        it('answers while the queue does not', async () => {
+            mocks.findFirstSeries.mockResolvedValue(null);
+            mocks.searchAndDownload.mockImplementationOnce(() => new Promise(() => {}));
+            await expect(requeueWithNextRelease(
+                { id: 'r6', retryCount: 0, failedLinks: '[]', downloadLink: 'abc', volumeId: '0', activeDownloadName: 'Pack.cbz' },
+                { title: null },
+                { byAdmin: true },
+            )).resolves.toBe('requeued');
+        });
     });
 });

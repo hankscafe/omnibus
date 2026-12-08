@@ -12,7 +12,7 @@ import { useToast } from "@/components/ui/use-toast"
 import { 
   Search, Trash2, ExternalLink, Info, Loader2, ChevronsUpDown, AlertTriangle,
   ChevronUp, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Calendar, Users, CheckCircle2,
-  ArrowUpNarrowWide, ArrowDownWideNarrow
+  ArrowUpNarrowWide, ArrowDownWideNarrow, RotateCcw
 } from "lucide-react"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import { InteractiveSearchModal } from "@/components/interactive-search-modal"
@@ -28,6 +28,11 @@ type RequestComicDetails = Partial<IssueDetailsReply> & { overrideName?: string;
 // the Series Monitor can't tie to a series (a MyAnimeList import, a request against the other provider,
 // a trade). Not a running download or an import.
 const canComplete = (req: { status: string }) => COMPLETABLE_STATUSES.includes(req.status)
+
+// Needs Review slice: a request that needs review got a download that wasn't its issue, or one that never
+// reached the library; Retry would fetch the same link again. This blocks the release and searches again.
+const SEARCH_AGAIN = 'Search again (skip this release)'
+const canSearchAgain = (req: { status: string }) => req.status === 'NEEDS_REVIEW'
 
 // #265: the phone layout's Sort menu - the table's sortable columns, sharing its order.
 const SORT_COLUMNS = [
@@ -75,6 +80,9 @@ export function AdminRequestManagement() {
   const [idsToComplete, setIdsToComplete] = useState<string[]>([])
   const [notifyRequester, setNotifyRequester] = useState(true)
   const [isCompleting, setIsCompleting] = useState(false)
+
+  // Search again (Needs Review slice): the request being sent back to the search
+  const [searchingAgainId, setSearchingAgainId] = useState<string | null>(null)
 
   // Details Modal
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -187,6 +195,29 @@ export function AdminRequestManagement() {
         fetchRequests();
       }
     } finally { setIsDeleting(false); }
+  }
+
+  const handleSearchAgain = async (req: AdminRequest) => {
+    const name = req.activeDownloadName || req.seriesName
+    setSearchingAgainId(req.id)
+    try {
+      const res = await fetch('/api/admin/requests', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'search_again', ids: [req.id] })
+      })
+      const data: { error?: string } = await res.json().catch(() => ({}))
+      if (res.ok) {
+        toast({ title: 'Searching again', description: `${name} is back in the search queue; the release it got is skipped.` })
+        fetchRequests()
+      } else {
+        toast({ title: "Couldn't search again", description: data.error || `HTTP ${res.status}`, variant: 'destructive' })
+      }
+    } catch {
+      toast({ title: "Couldn't search again", description: 'The server could not be reached.', variant: 'destructive' })
+    } finally {
+      setSearchingAgainId(null)
+    }
   }
 
   // The selected requests that can be marked completed (a selection can include any status).
@@ -489,6 +520,11 @@ export function AdminRequestManagement() {
                               <Search className="w-4 h-4" />
                             </Button>
                         )}
+                        {canSearchAgain(req) && (
+                            <Button variant="ghost" size="icon" className="h-8 w-8 hover:bg-amber-100 dark:hover:bg-amber-900/30 text-amber-600" title={SEARCH_AGAIN} aria-label={SEARCH_AGAIN} disabled={searchingAgainId === req.id} onClick={() => handleSearchAgain(req)}>
+                              {searchingAgainId === req.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                            </Button>
+                        )}
                         {canComplete(req) && (
                             <Button variant="ghost" size="icon" className="h-8 w-8 hover:bg-green-100 dark:hover:bg-green-900/30 text-green-600" title="Mark completed" onClick={() => initiateComplete([req.id])}>
                               <CheckCircle2 className="w-4 h-4" />
@@ -615,6 +651,11 @@ export function AdminRequestManagement() {
                     {req.status === 'STALLED' && (
                         <Button variant="outline" size="sm" className="h-10 sm:h-9 text-xs font-bold text-blue-600 border-blue-300 bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/20 dark:border-blue-800 mr-auto px-2" onClick={() => setInteractiveSearchReq(req)}>
                             <Search className="w-4 h-4 sm:w-3 sm:h-3 mr-1" /> Search
+                        </Button>
+                    )}
+                    {canSearchAgain(req) && (
+                        <Button variant="outline" size="sm" className="h-10 w-10 sm:h-9 sm:w-9 text-amber-600 border-amber-200 hover:bg-amber-50 dark:border-amber-900/50 dark:hover:bg-amber-900/30" title={SEARCH_AGAIN} aria-label={SEARCH_AGAIN} disabled={searchingAgainId === req.id} onClick={() => handleSearchAgain(req)}>
+                          {searchingAgainId === req.id ? <Loader2 className="w-5 h-5 sm:w-4 sm:h-4 animate-spin" /> : <RotateCcw className="w-5 h-5 sm:w-4 sm:h-4" />}
                         </Button>
                     )}
                     {canComplete(req) && (

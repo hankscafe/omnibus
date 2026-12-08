@@ -41,12 +41,23 @@ export async function POST(request: Request) {
         await AuditLogger.log('MANUAL_IMPORT_TRIGGERED', { requestId, torrentName }, session.user.id);
       }
       return NextResponse.json({ success: true, message: "Import successful" });
-    } else {
-      return NextResponse.json({ 
-        success: false, 
-        error: "Import failed. Check system logs for path or mapping errors." 
-      }, { status: 500 });
     }
+
+    // Needs Review slice: the import filed nothing. A download of the issue the request asked for, which
+    // the library already has, closes the request without filing a second copy (importer.ts, #295) -
+    // the link did its job. Otherwise the request's own note says why (a second copy of another issue,
+    // an import that can't run), and only with none the general reason.
+    const after = await prisma.request.findUnique({ where: { id: requestId }, select: { status: true, statusNote: true } });
+    if (after?.status === 'COMPLETED') {
+      if (session?.user) {
+        await AuditLogger.log('MANUAL_IMPORT_TRIGGERED', { requestId, torrentName, filed: false }, session.user.id);
+      }
+      return NextResponse.json({ success: true, filed: false, message: after.statusNote || 'The issue was already in the library.' });
+    }
+    return NextResponse.json({
+      success: false,
+      error: after?.statusNote || "Import failed. Check system logs for path or mapping errors."
+    }, { status: 500 });
 
   } catch (error: unknown) {
     Logger.log(`[Admin API] Manual Import CRASHED: ${getErrorMessage(error)}`, 'error');

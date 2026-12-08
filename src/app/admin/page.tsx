@@ -31,6 +31,9 @@ import { WAITING_STATUSES, requestStatusLabel } from "@/lib/request-status"
 
 // 15C: the requests "Link to request..." offers besides the active ones - parked waiting for their issue.
 const LINKABLE_WAITING: readonly string[] = ['UNRELEASED', ...WAITING_STATUSES];
+// The ones the dropdown says the state of: those, and (Needs Review slice) a request that needs review -
+// a finished download is often what either was waiting for.
+const LINKABLE_LABELLED: readonly string[] = ['NEEDS_REVIEW', ...LINKABLE_WAITING];
 
 // Skeleton for individual Stat Cards
 function StatSkeleton() {
@@ -353,10 +356,13 @@ export default function AdminPage() {
     setImporting(torrentName)
     try {
       const res = await fetch('/api/admin/manual-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId, torrentName, torrentId }) })
+      const data: { filed?: boolean; message?: string; error?: string } = await res.json().catch(() => ({}))
       if (res.ok) {
-        toast({ title: "Import Successful" });
+        // Needs Review slice: a download of an issue the library already has closes its request
+        // without filing a second copy - the note says where the download is.
+        toast(data.filed === false ? { title: "Already in the library", description: data.message } : { title: "Import Successful" });
         fetchAll();
-      } else toast({ title: "Import Failed", variant: "destructive" });
+      } else toast({ title: "Import Failed", description: data.error, variant: "destructive" });
     } catch (e) { toast({ title: "Error", variant: "destructive" }); } finally { setImporting(null); }
   }
 
@@ -1132,8 +1138,8 @@ const mappedRequests = requests.map(req => {
                                         <option value="">Link to request...</option>
                                         {requests.map(r => (
                                             <option key={r.id} value={r.id}>
-                                                {/* 15C: a request parked waiting for its issue says so. */}
-                                                {r.seriesName} ({r.userName}){LINKABLE_WAITING.includes(r.status) ? ` - ${requestStatusLabel(r.status)}` : ''}
+                                                {/* 15C: a request parked waiting for its issue says so; so does one that needs review. */}
+                                                {r.seriesName} ({r.userName}){LINKABLE_LABELLED.includes(r.status) ? ` - ${requestStatusLabel(r.status)}` : ''}
                                             </option>
                                         ))}
                                     </select>

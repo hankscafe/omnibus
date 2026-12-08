@@ -240,8 +240,10 @@ async function closeAsCompleted(req: ImportingRequest, tally: HandoffTally): Pro
     imageUrl: req.imageUrl,
     user: req.user?.username,
     email: req.user?.email,
+    // A review is not always about a pack (a second copy, a download of another issue, a trade with no
+    // entry), and the issue may have come in any way since: the re-check says it is there, not how.
     description: tally.reason === 'recheck'
-      ? `The pack has imported since the review — ${issueNumber ? `issue #${issueNumber} is` : 'your issue is'} now in your library and ready to read.`
+      ? `${issueNumber ? `Issue #${issueNumber}` : 'Your issue'} has reached your library since the review and is ready to read.`
       : `The download has finished importing — ${whatArrived(issueNumber, tally)} now in your library and ready to read.`,
     date: new Date().toLocaleString()
   }).catch(() => {});

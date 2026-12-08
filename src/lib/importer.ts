@@ -1098,18 +1098,49 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
       // #295: any other download of an issue whose file is still on disk is a second copy - a stale
       // download folder, a duplicate request, a file that came in another way meanwhile (nothing in
       // Omnibus asks for an issue it has). The library's file wins: the download isn't copied or
-      // moved anywhere, no row changes, and the request waits for a person. Not imported, so an
-      // admin's upload falls back to the watched folder, which parks it the same way.
+      // moved anywhere and no row changes. Not imported, so an admin's upload falls back to the
+      // watched folder, which parks it the same way.
+      // Needs Review slice: when that file is the issue the request asked for (by its number and its
+      // lane, as an import closes it; one that names no issue by what its download is), the request is
+      // done - closed here, with a note that says where the download is and an alert that says the
+      // issue was already there. It went to Needs Review, where the reconciler closed it a minute
+      // later, its note wiped and its alert saying a pack had imported. A request for another issue
+      // still waits for a person.
       if (sameNumberRow?.filePath && rowFileOnDisk && !keptOtherFile) {
           const downloadAt = unwrappedFrom ?? actualSourceFile;
-          Logger.log(`[Importer] Not filing ${path.basename(downloadAt)}: #${sameNumberRow.number} of ${series?.name ?? 'the series'} already has a file (${sameNumberRow.filePath}). The download stays where it is.`, 'warn');
+          const where = series?.name ?? 'the series';
+          const libraryFile = path.basename(sameNumberRow.filePath);
+          const issueLabel = laneLabel(sameNumberRow, sameNumberRow.number, (annualLane ?? collectedLane ?? specialLane)?.name);
+          Logger.log(`[Importer] Not filing ${path.basename(downloadAt)}: ${issueLabel} of ${where} already has a file (${sameNumberRow.filePath}). The download stays where it is.`, 'warn');
+          const fulfils = !requestedNum || (isSameIssue(requestedNum, sameNumberRow.number) && rowInRequestLane(sameNumberRow, req));
+          if (!fulfils) {
+              await prisma.request.update({
+                  where: { id: requestId },
+                  data: {
+                      status: 'NEEDS_REVIEW',
+                      statusNote: `${issueLabel} already has a file in the library (${libraryFile}), so this download wasn't filed as a second copy. It is still at ${downloadAt}. The request is for ${laneLabel(req, requestedNum as string)}.`,
+                  },
+              });
+              return false;
+          }
           await prisma.request.update({
               where: { id: requestId },
               data: {
-                  status: 'NEEDS_REVIEW',
-                  statusNote: `#${sameNumberRow.number} already has a file in the library (${path.basename(sameNumberRow.filePath)}), so this download wasn't filed as a second copy. It is still at ${downloadAt}.`,
+                  status: 'COMPLETED', progress: 100, notified: false,
+                  statusNote: `${issueLabel} was already in the library (${libraryFile}), so this download wasn't filed as a second copy. It is still at ${downloadAt}.`,
               },
           });
+          Logger.log(`[Importer] Request ${requestId} is COMPLETED: ${issueLabel} of ${where} was already in the library.`, 'info');
+          await SystemNotifier.sendAlert('comic_available', {
+              title: req.activeDownloadName || series?.name || 'Unknown Comic',
+              imageUrl: req.imageUrl,
+              user: req.user?.username,
+              email: req.user?.email,
+              description: `${issueLabel} of ${where} is already in your library and ready to read.`,
+              publisher: series?.publisher,
+              year: series?.year?.toString(),
+              date: new Date().toLocaleString(),
+          }).catch(() => {});
           return false;
       }
 

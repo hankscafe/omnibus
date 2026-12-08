@@ -498,9 +498,9 @@ describe('File System: Importer Engine', () => {
             writers: null, artists: null, characters: null, metadataId: '900001', metadataSource: 'COMICVINE', matchState: 'MATCHED',
             attachedVolumeId: null, filePath: '/library/comics/DC Comics/Batman (2016)/Batman #001.cbz', status: 'DOWNLOADED', ...over,
         });
-        const download = async (rows: unknown[], comicInfo: Record<string, unknown> | null) => {
+        const download = async (rows: unknown[], comicInfo: Record<string, unknown> | null, request: Record<string, unknown> = {}) => {
             mocks.findUniqueRequest.mockResolvedValueOnce({
-                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date(),
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date(), ...request,
             });
             mocks.parseComicInfo.mockResolvedValueOnce(comicInfo);
             mocks.findFirstSeries.mockResolvedValueOnce({
@@ -547,8 +547,14 @@ describe('File System: Importer Engine', () => {
         // #295: a download of the issue a row already has on disk is a second copy (a stale download
         // folder, a duplicate request, a file that came in another way meanwhile) - nothing in Omnibus
         // asks for an issue it has. The library's file wins, as in match-series (#293): the download
-        // isn't copied or moved anywhere, no row changes, and the request waits for a person.
-        it("keeps the row's file when the download is the same issue: nothing copied, Needs Review naming both (#295)", async () => {
+        // isn't copied or moved anywhere and no row changes.
+        // Needs Review slice: when the library's file is the issue the request asked for, the request is
+        // done - closed at once, with a note that lasts (a review was closed by the reconciler a minute
+        // later, its note wiped and its alert saying a pack had imported) and an alert that says the issue
+        // was already there. A request for another issue still waits for a person.
+        const availableAlerts = () => notifierSendAlert.mock.calls.filter((c: any[]) => c[0] === 'comic_available');
+
+        it("keeps the row's file when the download is the same issue: nothing copied, the request closed with a lasting note (#295)", async () => {
             vi.mocked(fs.copy).mockClear();
             vi.mocked(fs.move).mockClear();
             const { filled, created, statuses } = await download([runRow({})],
@@ -557,12 +563,45 @@ describe('File System: Importer Engine', () => {
             expect(created).toEqual([]);
             expect(fs.copy).not.toHaveBeenCalled();
             expect(fs.move).not.toHaveBeenCalled();
-            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+            expect(statuses[0]).toMatchObject({ progress: 100, notified: false });
             expect(statuses[0].statusNote).toContain('#1');
             expect(statuses[0].statusNote).toContain('Batman #001.cbz');
             expect(statuses[0].statusNote).toContain('Batman 01.cbz');
-            expect(notifierSendAlert.mock.calls.some((c: any[]) => c[0] === 'comic_available')).toBe(false);
+            expect(statuses[0].statusNote).toMatch(/already in the library/);
             expect(loggerLog.mock.calls.some((c: any[]) => /already has a file/.test(String(c[0])))).toBe(true);
+        });
+
+        it('tells the requester once that the issue was already in the library - not that something imported', async () => {
+            await download([runRow({})], { series: 'Batman', number: '1' }, { user: { username: 'reader', email: 'r@example.test' } });
+            expect(availableAlerts()).toHaveLength(1);
+            const [, alert] = availableAlerts()[0];
+            expect(alert).toMatchObject({ user: 'reader', email: 'r@example.test' });
+            expect(alert.description).toMatch(/#1 of Batman is already in your library/);
+            expect(alert.description).not.toMatch(/pack|imported|since the review/i);
+        });
+
+        it('closes a request that asked for that very issue by its stored number', async () => {
+            const { statuses } = await download([runRow({})], { series: 'Batman', number: '1' }, { issueNumber: '1' });
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+            expect(availableAlerts()).toHaveLength(1);
+        });
+
+        it('leaves a request for another issue at Needs Review, saying which issue it is for', async () => {
+            const { filled, created, statuses } = await download([runRow({})], { series: 'Batman', number: '1' }, { issueNumber: '2' });
+            expect(filled).toEqual([]);
+            expect(created).toEqual([]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses[0].statusNote).toContain('Batman #001.cbz');
+            expect(statuses[0].statusNote).toMatch(/The request is for #2\./);
+            expect(availableAlerts()).toHaveLength(0);
+        });
+
+        it("leaves a request for Annual #1 at Needs Review when the run's #1 is the one in the library (15D)", async () => {
+            const { statuses } = await download([runRow({})], { series: 'Batman', number: '1' }, { issueNumber: '1', isAnnual: true, attachedVolumeId: null });
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses[0].statusNote).toMatch(/The request is for Annual #1\./);
+            expect(availableAlerts()).toHaveLength(0);
         });
 
         it('says the download was not imported, so an admin upload falls back to the watched folder', async () => {
@@ -588,7 +627,7 @@ describe('File System: Importer Engine', () => {
                 const { filled, created, statuses } = await download([runRow({})], ci);
                 expect(filled).toEqual([]);
                 expect(created).toEqual([]);
-                expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+                expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
             }
         });
 
@@ -604,7 +643,7 @@ describe('File System: Importer Engine', () => {
                 { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
             expect(filled).toEqual([]);
             expect(created).toEqual([]);
-            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
         });
 
         it("an annual download is kept out of an annual row that has its file, the same way", async () => {
@@ -613,7 +652,9 @@ describe('File System: Importer Engine', () => {
                 { series: 'Batman', number: '1', format: 'Annual' });
             expect(filled).toEqual([]);
             expect(created).toEqual([]);
-            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            // A request that names no issue is done by what its download is, as an import would close it.
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+            expect(statuses[0].statusNote).toMatch(/^Annual #1 was already in the library/);
         });
 
         it("a run download beside an annual row with a file still fills the run's own empty row", async () => {

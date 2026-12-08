@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
     markRequestsCompleted: vi.fn(),
     getJob: vi.fn(),
     removeJob: vi.fn(),
+    requeueWithNextRelease: vi.fn(),
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -33,6 +34,7 @@ vi.mock('next-auth/next', () => ({ getServerSession: vi.fn() }));
 vi.mock('@/app/api/auth/[...nextauth]/options', () => ({ getAuthOptions: vi.fn(async () => ({})) }));
 vi.mock('@/lib/request-fulfilment', () => ({ markRequestsCompleted: mocks.markRequestsCompleted }));
 vi.mock('@/lib/queue', () => ({ omnibusQueue: { getJob: mocks.getJob } }));
+vi.mock('@/lib/requeue', () => ({ requeueWithNextRelease: mocks.requeueWithNextRelease }));
 
 import { GET, PATCH } from '@/app/api/admin/requests/route';
 import { prisma } from '@/lib/db';
@@ -194,4 +196,65 @@ describe('PATCH /api/admin/requests (Mark completed)', () => {
         expect(res.status).toBe(200);
         expect(auditLog).toHaveBeenCalled();
     });
+});
+
+// Needs Review slice: Request Management's "Search again (skip this release)". A request that needs
+// review got a download that wasn't its issue, or never reached the library; Retry would fetch the same
+// link again. This blocks the release it got and searches again (requeue.ts), in the admin's name.
+describe('PATCH /api/admin/requests (Search again)', () => {
+    const patch = (body: unknown) => PATCH(new Request('http://localhost/api/admin/requests', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }));
+    const reviewed = (id: string) => ({
+        id, retryCount: 1, failedLinks: '[]', downloadLink: `https://dl.example/${id}.cbz`, volumeId: '796',
+        activeDownloadName: `Batman 037 (${id}).cbz`, issueNumber: '37', isAnnual: false, attachedVolumeId: null,
+    });
+
+    beforeEach(() => {
+        vi.mocked(getServerSession).mockResolvedValue({ user: { id: 'u_admin', name: 'adam', role: 'ADMIN' } } as never);
+        mocks.requeueWithNextRelease.mockReset().mockResolvedValue('requeued');
+    });
+
+    it('refuses anyone but an admin', async () => {
+        vi.mocked(getServerSession).mockResolvedValueOnce({ user: { id: 'u1', name: 'reader', role: 'USER' } } as never);
+
+        expect((await patch({ action: 'search_again', ids: ['r1'] })).status).toBe(403);
+        expect(mocks.requeueWithNextRelease).not.toHaveBeenCalled();
+    });
+
+    it('refuses a body that names no requests', async () => {
+        const res = await patch({ action: 'search_again', ids: [] });
+        expect(res.status).toBe(400);
+        expect((await res.json()).error).toBe('Name the requests to search again.');
+    });
+
+    it('searches again for each named request that needs review, skipping the release it got, in the admin\'s name', async () => {
+        vi.mocked(prisma.request.findMany).mockResolvedValueOnce([reviewed('r1'), reviewed('r2')] as never);
+
+        const res = await patch({ action: 'search_again', ids: ['r1', 'r2', 'r9'] });
+
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ success: true, searching: 2, skipped: ['r9'] });
+        expect(vi.mocked(prisma.request.findMany).mock.calls.at(-1)?.[0]).toMatchObject({
+            where: { id: { in: ['r1', 'r2', 'r9'] }, status: 'NEEDS_REVIEW' },
+        });
+        expect(mocks.requeueWithNextRelease).toHaveBeenCalledTimes(2);
+        expect(mocks.requeueWithNextRelease).toHaveBeenCalledWith(reviewed('r1'), { title: 'Batman 037 (r1).cbz' }, { byAdmin: true });
+        expect(mocks.requeueWithNextRelease).toHaveBeenCalledWith(reviewed('r2'), { title: 'Batman 037 (r2).cbz' }, { byAdmin: true });
+        expect(auditLog).toHaveBeenCalledWith('SEARCH_AGAIN_REQUEST', {
+            requestIds: ['r1', 'r2'], titles: ['Batman 037 (r1).cbz', 'Batman 037 (r2).cbz'],
+        }, 'u_admin');
+    });
+
+    it('says so when none of them needs review', async () => {
+        vi.mocked(prisma.request.findMany).mockResolvedValueOnce([] as never);
+
+        const res = await patch({ action: 'search_again', ids: ['r1'] });
+
+        expect(res.status).toBe(409);
+        expect((await res.json()).error).toBe('Only a request that needs review can be searched again here.');
+        expect(mocks.requeueWithNextRelease).not.toHaveBeenCalled();
+    });
+    // The answer never waits on the queue: an admin's requeue fires its search without waiting for it
+    // (requeue.test.ts, "answers while the queue does not").
 });

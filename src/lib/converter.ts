@@ -13,6 +13,7 @@ import { CACHE_DIR } from '@/lib/utils/paths';
 import { IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { countArchivePages } from '@/lib/utils/archive-pages';
+import { cappedName, tempSibling } from '@/lib/utils/temp-names';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,12 +39,7 @@ async function readFileSignature(filePath: string): Promise<Buffer> {
  * watched-folder walk takes it for a comic. Nothing in the app deletes it.
  */
 export function keptOriginalPath(original: string): string {
-    let short = '';
-    for (const ch of path.basename(original)) {
-        if (Buffer.byteLength(short + ch) > 120) break;
-        short += ch;
-    }
-    return path.join(path.dirname(original), `.${short}.original-${crypto.randomBytes(6).toString('hex')}`);
+    return path.join(path.dirname(original), `.${cappedName(original)}.original-${crypto.randomBytes(6).toString('hex')}`);
 }
 
 export async function convertCbrToCbz(cbrPath: string): Promise<string | null> {
@@ -83,8 +79,9 @@ export async function convertCbrToCbz(cbrPath: string): Promise<string | null> {
 
     // --- THE FIX: Safe local fallback path to /config/cache ---
     const tempDir = path.join(CACHE_DIR, `cbr_${crypto.randomBytes(8).toString('hex')}`);
-    // The new archive is built beside the original under this name, then moved into place.
-    const tempCbzPath = `${cbzPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    // The new archive is built beside the original under this name, then moved into place. Hidden, in
+    // the engine's shape, so the daily temp sweep (temp-sweep.ts) knows it if a crash leaves it.
+    const tempCbzPath = tempSibling(cbzPath, 'convert');
     try {
         await fs.ensureDir(tempDir);
         Logger.log(`[Converter] Starting conversion for: ${path.basename(cbrPath)}`, 'info');

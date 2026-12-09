@@ -665,8 +665,25 @@ export function initWorker() {
                         Logger.log(`[Cache Cleanup] MetadataCache purge failed: ${getErrorMessage(e)}`, 'warn');
                     }
 
-                    if (dbDeletedCount > 0 || memDeletedCount > 0 || metaCacheDeleted > 0) {
-                        Logger.log(`[Cache Cleanup] Purged ${dbDeletedCount} DB entries, ${memDeletedCount} memory entries, and ${metaCacheDeleted} metadata-cache responses.`, 'success');
+                    // beta.029: temp files and folders a crash or restart left behind over a day ago (temp-sweep.ts).
+                    let tempSwept = 0;
+                    try {
+                        const { sweepTempLeftovers } = await import('@/lib/temp-sweep');
+                        const swept = await sweepTempLeftovers();
+                        tempSwept = swept.files + swept.folders;
+                        if (tempSwept > 0) {
+                            Logger.log(`[Cache Cleanup] Removed ${swept.files} temp file(s) and ${swept.folders} temp folder(s) a crash or restart left behind over a day ago.`, 'info');
+                        }
+                        if (swept.failed > 0) {
+                            Logger.log(`[Cache Cleanup] ${swept.failed} leftover temp file(s) or folder(s) couldn't be removed; the next cleanup tries again.`, 'warn');
+                        }
+                    } catch (e) {
+                        Logger.log(`[Cache Cleanup] The temp-file sweep failed: ${getErrorMessage(e)}`, 'warn');
+                    }
+
+                    const cleanupSummary = `Purged ${dbDeletedCount} DB entries, ${memDeletedCount} memory entries, ${metaCacheDeleted} metadata-cache responses and ${tempSwept} leftover temp files and folders.`;
+                    if (dbDeletedCount > 0 || memDeletedCount > 0 || metaCacheDeleted > 0 || tempSwept > 0) {
+                        Logger.log(`[Cache Cleanup] ${cleanupSummary}`, 'success');
                     } else {
                         Logger.log(`[Cache Cleanup] No expired cache entries found to purge.`, 'info');
                     }
@@ -676,11 +693,11 @@ export function initWorker() {
                             jobType: 'CACHE_CLEANUP',
                             status: 'COMPLETED',
                             durationMs: Date.now() - startTime,
-                            message: `Cache cleanup finished. Purged ${dbDeletedCount} DB entries, ${memDeletedCount} memory entries, and ${metaCacheDeleted} metadata-cache responses.`
+                            message: `Cache cleanup finished. ${cleanupSummary}`
                         }
                     });
 
-                    SystemNotifier.sendAlert('job_cache_cleanup', { description: `Cache cleanup finished. Purged ${dbDeletedCount} DB entries, ${memDeletedCount} memory entries, and ${metaCacheDeleted} metadata-cache responses.` }).catch(() => {});
+                    SystemNotifier.sendAlert('job_cache_cleanup', { description: `Cache cleanup finished. ${cleanupSummary}` }).catch(() => {});
                     break;
                 }
                 

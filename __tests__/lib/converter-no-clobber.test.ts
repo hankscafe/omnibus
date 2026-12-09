@@ -27,6 +27,7 @@ vi.mock('@/lib/utils/paths', async (importOriginal) => ({ ...(await importOrigin
 vi.mock('@/lib/logger', () => ({ Logger: { log: vi.fn() } }));
 
 import { convertCbrToCbz } from '@/lib/converter';
+import { isTempFileName } from '@/lib/temp-sweep';
 
 let dir: string;
 const tmpLeftovers = () => fs.readdirSync(dir).filter(n => n.endsWith('.tmp'));
@@ -89,5 +90,19 @@ describe('convertCbrToCbz never clobbers an existing .cbz', () => {
         expect(fs.readFileSync(cbz, 'utf8')).toBe('arrived mid-conversion');
         expect(fs.existsSync(cbr)).toBe(true);
         expect(tmpLeftovers()).toEqual([]);
+    });
+
+    it('builds under a hidden temp name shaped like the engine one, which the daily temp sweep knows (beta.029)', async () => {
+        const move = vi.spyOn(fs, 'move');
+        try {
+            const cbr = writeCbr('Batman #004.cbr');
+            expect(await convertCbrToCbz(cbr)).toBe(path.join(dir, 'Batman #004.cbz'));
+            const builtUnder = String(move.mock.calls[0][0]);
+            expect(path.dirname(builtUnder)).toBe(dir);
+            expect(path.basename(builtUnder)).toMatch(/^\.Batman #004\.cbz\.convert-[0-9a-f]{12}\.tmp$/);
+            expect(isTempFileName(path.basename(builtUnder), false)).toBe(true);
+        } finally {
+            move.mockRestore();
+        }
     });
 });

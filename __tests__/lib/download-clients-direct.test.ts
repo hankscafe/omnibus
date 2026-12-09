@@ -2,7 +2,7 @@
 // (cancelled in My Requests, marked completed in Request Management). downloadDirectFile writes the
 // request's status as it goes - Downloading as it starts, Stalled when it fails - and used to write
 // it whatever the request had become, then alerted "download failed" for a request nobody wanted.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import os from 'os';
 import path from 'path';
 import { discordSendAlert, loggerLog } from '../helpers/setup-global';
@@ -100,6 +100,54 @@ describe('downloadDirectFile and a request closed meanwhile', () => {
 // #277 follow-up: an Anna's Archive link the resolver can't turn into a fast download is held for a
 // manual download - and the request now says why (a refused key, no membership, no downloads left
 // today...), in Request Management and the log, instead of always "needs a premium API key".
+// beta.024: a direct download says it is running - a stamp as it starts, a beat every 5 minutes while
+// it runs, cleared as it finishes - so one nothing runs any more (the app restarted mid-download) is
+// found by its stale stamp and downloaded again (stuck-downloads.ts).
+describe('a direct download says it is running', () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    const beats = () => mocks.updateMany.mock.calls.filter(([args]: any[]) =>
+        args?.where?.status === 'DOWNLOADING' && Object.keys(args.data ?? {}).join() === 'directDownloadAt');
+
+    it('stamps its request as it starts, and clears the stamp once the file is down', async () => {
+        engineAnswers({ success: true });
+
+        expect(await download()).toBe(true);
+
+        expect(mocks.updateMany).toHaveBeenCalledWith({
+            where: openRequest('req_1'),
+            data: expect.objectContaining({ status: 'DOWNLOADING', directDownloadAt: expect.any(Date) }),
+        });
+        expect(mocks.updateMany).toHaveBeenLastCalledWith({ where: openRequest('req_1'), data: { directDownloadAt: null } });
+    });
+
+    it('beats every 5 minutes while the engine streams, and stops when the download ends', async () => {
+        vi.useFakeTimers();
+        let finish: (v: unknown) => void = () => {};
+        mocks.engineFetchLong.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+
+        const running = download();
+        await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+        expect(beats()).toHaveLength(2);
+        expect(beats()[0][0]).toEqual({ where: { id: 'req_1', status: 'DOWNLOADING' }, data: { directDownloadAt: expect.any(Date) } });
+
+        finish({ ok: true, status: 200, json: async () => ({ success: true }) });
+        expect(await running).toBe(true);
+        await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+        expect(beats()).toHaveLength(2);
+    });
+
+    it('stops beating when the download fails', async () => {
+        vi.useFakeTimers();
+        engineAnswers({ success: false, error: 'connection reset' });
+
+        await expect(download()).rejects.toThrow('connection reset');
+        await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+
+        expect(beats()).toHaveLength(0);
+    });
+});
+
 describe("an Anna's Archive link held for a manual download", () => {
     const AA_LINK = 'https://annas-archive.gl/md5/d6e1dc51a50726f00ec438af21952a45';
     const aaDownload = () => DownloadService.downloadDirectFile(AA_LINK, 'Saga 061', target, 'req_1', 'annas_archive');

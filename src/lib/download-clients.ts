@@ -14,6 +14,7 @@ import { assertSafeFetchUrl, assertSafeRedirect, isTrustedConfiguredOrigin } fro
 import { looksLikeHtmlPage } from './utils/content-sniff';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
 import { writeUnlessClosed } from '@/lib/request-guard';
+import { startDirectDownloadHeartbeat } from '@/lib/stuck-downloads';
 import { createTransmissionRpc, getTransmissionTorrents, mapTransmissionDownloads } from '@/lib/transmission';
 
 async function getNetworkHeaders() {
@@ -336,6 +337,10 @@ export const DownloadService = {
 
       let finalDownloadUrl = url;
 
+      // beta.024: while the download runs it says so on its request every few minutes; each Downloading
+      // write below stamps it too. A stamp gone stale means nothing runs it any more (the app restarted
+      // mid-download), and the download check parks it to be downloaded again (stuck-downloads.ts).
+      const stopHeartbeat = startDirectDownloadHeartbeat(requestId);
       try {
           try {
               if (!fs.existsSync(getComicsFolder)) {
@@ -352,7 +357,7 @@ export const DownloadService = {
           if (hoster && !isGetComics && hoster !== 'unknown') {
               // beta.011: every status write here is skipped for a request closed meanwhile (cancelled,
               // marked completed) - and a download whose request is closed doesn't start.
-              if (!(await writeUnlessClosed(requestId, { status: 'DOWNLOADING', progress: 0 }))) return false;
+              if (!(await writeUnlessClosed(requestId, { status: 'DOWNLOADING', progress: 0, directDownloadAt: new Date() }))) return false;
 
               // #209: a mirror button behind GetComics' own /dls/ redirect arrives as that redirect
               // link; follow it through the engine (Cloudflare-aware) before the hoster's resolver,
@@ -401,7 +406,7 @@ export const DownloadService = {
               // not a URL fetch. The Rust engine re-validates internally, but block here too so a poisoned
               // scrape never even reaches the engine call.
               assertSafeFetchUrl(finalDownloadUrl);
-              if (!(await writeUnlessClosed(requestId, { activeDownloadName: finalFilename, status: 'DOWNLOADING', progress: 0, downloadLink: url }))) {
+              if (!(await writeUnlessClosed(requestId, { activeDownloadName: finalFilename, status: 'DOWNLOADING', progress: 0, downloadLink: url, directDownloadAt: new Date() }))) {
                   Logger.log(`[Internal DL] Not downloading ${finalFilename}: its request was closed.`, 'info');
                   return false;
               }
@@ -435,6 +440,8 @@ export const DownloadService = {
               }
 
               Logger.log(`[Internal DL] Download complete (engine). Handing off to Importer...`, 'success');
+              // Done: the importer owns the request from here, however long it takes.
+              await writeUnlessClosed(requestId, { directDownloadAt: null }).catch(() => {});
               return true;
           }
 
@@ -442,7 +449,7 @@ export const DownloadService = {
               try { fs.unlinkSync(partFilePath); } catch (e) {}
           }
 
-          if (!(await writeUnlessClosed(requestId, { activeDownloadName: finalFilename, status: 'DOWNLOADING', progress: 0, downloadLink: url }))) {
+          if (!(await writeUnlessClosed(requestId, { activeDownloadName: finalFilename, status: 'DOWNLOADING', progress: 0, downloadLink: url, directDownloadAt: new Date() }))) {
               Logger.log(`[Internal DL] Not downloading ${finalFilename}: its request was closed.`, 'info');
               return false;
           }
@@ -513,6 +520,7 @@ export const DownloadService = {
           }
 
           Logger.log(`[Internal DL] Download complete. Handing off to Importer...`, 'success');
+          await writeUnlessClosed(requestId, { directDownloadAt: null }).catch(() => {});
           return true;
       } catch (error: unknown) {
           if (fs.existsSync(partFilePath)) try { fs.unlinkSync(partFilePath); } catch (e) {}
@@ -536,6 +544,8 @@ export const DownloadService = {
           });
           
           throw error;
+      } finally {
+          stopHeartbeat();
       }
   },
 

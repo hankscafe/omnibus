@@ -76,6 +76,15 @@ export function initCronJobs() {
         if (healed > 0) Logger.log(`[Cron] Auto-healed ${healed} stuck job log(s) (server restart likely).`, 'warn');
       } catch { /* next tick retries */ }
 
+      // beta.024: our own direct downloads that nothing runs any more (the app restarted mid-download)
+      // are parked Stalled, so the retry below downloads them again instead of leaving them Downloading.
+      try {
+        const { reconcileStuckDirectDownloads } = await import('@/lib/stuck-downloads');
+        await reconcileStuckDirectDownloads();
+      } catch (e: unknown) {
+        Logger.log(`[Cron] Stuck-download check failed: ${getErrorMessage(e)}`, 'warn');
+      }
+
       const stalledRequests = await prisma.request.findMany({
         where: { status: 'STALLED', retryCount: { lt: 3 } }
       });

@@ -15,7 +15,12 @@ const mocks = vi.hoisted(() => ({
     sendAlert: vi.fn().mockResolvedValue(true),
     fetch: vi.fn(),
     unmatchedReachable: vi.fn().mockResolvedValue(false),
-    createdOnFirstSweep: vi.fn().mockResolvedValue(false)
+    createdOnFirstSweep: vi.fn().mockResolvedValue(false),
+    getAllActiveDownloads: vi.fn().mockResolvedValue([])
+}));
+
+vi.mock('@/lib/download-clients', () => ({
+    DownloadService: { getAllActiveDownloads: mocks.getAllActiveDownloads }
 }));
 
 vi.mock('@/lib/utils/ingest-folders', () => ({
@@ -437,6 +442,54 @@ describe('System Health & Diagnostics', () => {
             expect(stalled?.status).toBe('ok');
             expect(stalled?.message).toContain('disabled');
             expect(result.status).toBe('HEALTHY');
+        });
+
+        // beta.024: a download client's download the client no longer lists stays Downloading and is
+        // never imported. The client list swallows each client's errors, so this only warns.
+        describe('downloads no client lists', () => {
+            const quietQuery = () => mocks.findManyRequests.mock.calls.map(([a]: any[]) => a).find((a: any) => a?.where?.status === 'DOWNLOADING');
+
+            it('warns about a request Downloading for a day that no download client lists', async () => {
+                routeRequestsByStatus({ DOWNLOADING: [
+                    { id: 'r5', activeDownloadName: 'Saga 061', downloadLink: 'gone-hash' },
+                    { id: 'r6', activeDownloadName: 'Paper Girls 01', downloadLink: 'abc123' },
+                ] });
+                mocks.getAllActiveDownloads.mockResolvedValueOnce([{ id: 'ABC123', name: 'Paper.Girls.01' }]);
+
+                const result = await runSystemHealthCheck();
+
+                const quiet = result.checks.find(c => c.id === 'quiet_downloads');
+                expect(quiet?.status).toBe('warning');
+                expect(quiet?.message).toContain('1 request(s) have been Downloading for over 24 h and no download client lists their download');
+                expect(quiet?.details).toEqual(['Saga 061']);
+                expect(quiet?.items).toEqual([{ id: 'r5', name: 'Saga 061' }]);
+                expect(result.status).toBe('WARNING');
+            });
+
+            it('is satisfied when a client lists each one', async () => {
+                routeRequestsByStatus({ DOWNLOADING: [{ id: 'r6', activeDownloadName: 'Paper Girls 01', downloadLink: 'abc123' }] });
+                mocks.getAllActiveDownloads.mockResolvedValueOnce([{ id: 'abc123', name: 'Paper Girls 01' }]);
+
+                const result = await runSystemHealthCheck();
+
+                expect(result.checks.find(c => c.id === 'quiet_downloads')?.status).toBe('ok');
+                expect(result.status).toBe('HEALTHY');
+            });
+
+            it('asks no client when nothing has been Downloading a day, and leaves our own direct downloads out', async () => {
+                routeRequestsByStatus({});
+                const before = Date.now();
+                const result = await runSystemHealthCheck();
+
+                expect(result.checks.find(c => c.id === 'quiet_downloads')?.status).toBe('ok');
+                expect(mocks.getAllActiveDownloads).not.toHaveBeenCalled();
+                const where = quietQuery()?.where;
+                expect(where).toMatchObject({ status: 'DOWNLOADING', directDownloadAt: null, downloadLink: { not: null, notIn: ['', 'PENDING_MATCH'] } });
+                const quietSince = where.updatedAt.lt.getTime();
+                expect(quietSince).toBeLessThanOrEqual(before - 24 * 60 * 60 * 1000 + 5000);
+                expect(quietSince).toBeGreaterThan(before - 24 * 60 * 60 * 1000 - 60000);
+                expect(where.OR).toBeDefined();
+            });
         });
     });
 

@@ -236,4 +236,47 @@ describe('Cron Logic: Automated Download Checker', () => {
         expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
     });
 
+    // beta.024: a direct download left Downloading with nothing running it (the app restarted
+    // mid-download) is parked Stalled by the tick, so the retry downloads it again.
+    it('parks a direct download whose request stopped hearing from it', async () => {
+        mocks.requestFindMany.mockImplementation(async (args) => {
+            if (args.where.status === 'DOWNLOADING' && args.where.directDownloadAt) {
+                return [{ id: 'req_restart', activeDownloadName: 'Saga 061.cbz', retryCount: 0 }];
+            }
+            return [];
+        });
+        mocks.requestUpdateMany.mockResolvedValue({ count: 1 });
+        mocks.systemSettingFindMany.mockResolvedValue([{ key: 'download_path', value: '/downloads' }]);
+        mocks.getAllActiveDownloads.mockResolvedValue([]);
+
+        initCronJobs();
+        await mocks.cronCb.current();
+
+        expect(mocks.requestUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+            where: expect.objectContaining({ id: 'req_restart', status: 'DOWNLOADING' }),
+            data: expect.objectContaining({ status: 'STALLED', progress: 0 })
+        }));
+    });
+
+    it('carries on with the tick when the stuck-download check fails', async () => {
+        const pastDate = new Date(Date.now() - 10 * 60 * 1000);
+        mocks.requestFindMany.mockImplementation(async (args) => {
+            if (args.where.directDownloadAt) throw new Error('database is locked');
+            if (args.where.status === 'STALLED' && args.where.retryCount?.lt === 3) return [{
+                id: 'req_stalled_2', status: 'STALLED', retryCount: 0, updatedAt: pastDate,
+                downloadLink: 'http://getcomics/file2.cbz', activeDownloadName: 'Batman 02'
+            }];
+            return [];
+        });
+        mocks.systemSettingFindUnique.mockImplementation(async (args) => args.where.key === 'download_retry_delay' ? { value: '5' } : null);
+        mocks.systemSettingFindMany.mockResolvedValue([{ key: 'download_path', value: '/downloads' }]);
+        mocks.getAllActiveDownloads.mockResolvedValue([]);
+
+        initCronJobs();
+        await mocks.cronCb.current();
+
+        expect(loggerLog).toHaveBeenCalledWith(expect.stringContaining('Stuck-download check failed: database is locked'), 'warn');
+        expect(mocks.downloadDirectFile).toHaveBeenCalledWith('http://getcomics/file2.cbz', 'Batman 02', '/downloads', 'req_stalled_2');
+    });
+
 });

@@ -13,6 +13,7 @@ import { WAITING_STATUSES } from '@/lib/request-status';
 import { describeMetronHealth, metronCalls24h, type MetronSnapshot } from '@/lib/metron/health';
 import { metronCredentialKind } from '@/lib/metron/credentials';
 import { IMPORTING_STALE_MS } from '@/lib/import-handoff';
+import { CLIENT_DOWNLOAD_QUIET_MS, unlistedDownloads } from '@/lib/stuck-downloads';
 import { createdOnFirstSweep, unmatchedReachableFromWatched } from '@/lib/utils/ingest-folders';
 
 export interface HealthCheckResult {
@@ -518,6 +519,43 @@ export async function runSystemHealthCheck() {
         }
     } catch (e) {
         Logger.log(`[Health Check Debug] Import handoff check failed: ${getErrorMessage(e)}`, 'debug');
+    }
+
+    // 14. Downloads no download client lists (beta.024). A download client's download is imported when
+    // the client lists it as finished; one the client no longer lists (removed from it, a client reset,
+    // a job past SABnzbd's recent history) stays Downloading and is never imported. The client list is
+    // read with each client's errors swallowed, so this is a reason to look, never to act: a warning,
+    // the requests as they are. Our own direct downloads are watched by the download check instead.
+    try {
+        const quiet = await prisma.request.findMany({
+            where: {
+                status: 'DOWNLOADING',
+                directDownloadAt: null,
+                downloadLink: { not: null, notIn: ['', 'PENDING_MATCH'] },
+                updatedAt: { lt: new Date(Date.now() - CLIENT_DOWNLOAD_QUIET_MS) },
+                ...notSnoozed,
+            },
+            select: { id: true, activeDownloadName: true, downloadLink: true },
+        });
+        const unlisted = quiet.length > 0
+            ? unlistedDownloads(quiet, await (await import('@/lib/download-clients')).DownloadService.getAllActiveDownloads())
+            : [];
+        const quietHours = Math.round(CLIENT_DOWNLOAD_QUIET_MS / 3600000);
+        if (unlisted.length > 0) {
+            results.push({
+                id: 'quiet_downloads',
+                name: 'Downloads No Client Lists',
+                status: 'warning',
+                message: `${unlisted.length} request(s) have been Downloading for over ${quietHours} h and no download client lists their download, so nothing will import it. Check the download client (a download removed from it, or a job past SABnzbd's recent history), then use Retry or cancel the requests.`,
+                actionLink: '/requests',
+                details: unlisted.map(r => r.activeDownloadName || `Request ID: ${r.id}`),
+                items: unlisted.map(r => ({ id: r.id, name: r.activeDownloadName || `Request ID: ${r.id}` })),
+            });
+        } else {
+            results.push({ id: 'quiet_downloads', name: 'Downloads No Client Lists', status: 'ok', message: 'Every download in progress is listed by a download client' });
+        }
+    } catch (e) {
+        Logger.log(`[Health Check Debug] Quiet-download check failed: ${getErrorMessage(e)}`, 'debug');
     }
 
     let overallStatus: 'HEALTHY' | 'WARNING' | 'DEGRADED' = 'HEALTHY';

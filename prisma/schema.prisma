@@ -106,6 +106,12 @@ model Request {
   // reconciler's re-check and the Series Monitor would close it within a minute, its note with it; they
   // leave a held one. Any later status write without it lets it go (status-note.ts).
   reviewHeld         Boolean  @default(false)
+  // beta.024: when our own direct download of this request last showed it is running - stamped as it
+  // starts and every 5 minutes while it runs (download-clients.ts), cleared as it finishes and by any
+  // status write that doesn't carry it (status-note.ts). Downloading with a stamp 30 minutes old:
+  // nothing runs it (the app restarted mid-download), and the download check parks it Stalled to be
+  // downloaded again (stuck-downloads.ts).
+  directDownloadAt   DateTime?
   indexer            String?
   downloadLink       String?
   activeDownloadName String?

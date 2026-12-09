@@ -7,7 +7,7 @@ import { withImportCountRule, withStatusNoteRule, plainNote } from '@/lib/status
 
 describe('statusNote rule', () => {
     it('clears the note when a write changes the status without one', () => {
-        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null, reviewHeld: false });
+        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null, reviewHeld: false, directDownloadAt: null });
     });
 
     // beta.023: a review held for a person (Request.reviewHeld) is held by the status written with it.
@@ -18,6 +18,19 @@ describe('statusNote rule', () => {
 
     it('leaves the hold alone on a write that keeps the status', () => {
         expect(withStatusNoteRule({ statusNote: 'one more word' })).not.toHaveProperty('reviewHeld');
+    });
+
+    // beta.024: a running direct download's stamp (Request.directDownloadAt) belongs to its status too.
+    it('drops a direct download\'s stamp with any status write that does not stamp it again', () => {
+        expect(withStatusNoteRule({ status: 'STALLED', progress: 0 })).toMatchObject({ directDownloadAt: null });
+        const at = new Date('2026-12-09T10:00:00Z');
+        expect(withStatusNoteRule({ status: 'DOWNLOADING', directDownloadAt: at })).toMatchObject({ directDownloadAt: at });
+    });
+
+    it('leaves the stamp alone on a write that keeps the status', () => {
+        expect(withStatusNoteRule({ progress: 40 })).not.toHaveProperty('directDownloadAt');
+        const at = new Date('2026-12-09T10:05:00Z');
+        expect(withStatusNoteRule({ directDownloadAt: at })).toEqual({ directDownloadAt: at });
     });
 
     it('stamps a note written with its status', () => {

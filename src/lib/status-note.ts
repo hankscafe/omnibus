@@ -11,7 +11,7 @@
 /** What a NOT_FOUND request says when the engine sent no per-source summary (an older engine). */
 export const NOT_FOUND_FALLBACK_NOTE = 'Searched every enabled source; none had it.';
 
-type WithNote<T> = T & { statusNote?: string | null; statusNoteAt?: Date | null; reviewHeld?: boolean };
+type WithNote<T> = T & { statusNote?: string | null; statusNoteAt?: Date | null; reviewHeld?: boolean; directDownloadAt?: Date | null };
 
 export function withStatusNoteRule<T>(data: T): WithNote<T> {
     if (!data || typeof data !== 'object') return data as WithNote<T>;
@@ -24,6 +24,9 @@ export function withStatusNoteRule<T>(data: T): WithNote<T> {
     }
     // beta.023: a review held for a person (Request.reviewHeld) is held by the status written with it.
     if ('status' in out && !('reviewHeld' in out)) out.reviewHeld = false;
+    // beta.024: so is a running direct download's stamp (Request.directDownloadAt): a request that moved
+    // on is never taken for a download nothing runs (stuck-downloads.ts).
+    if ('status' in out && !('directDownloadAt' in out)) out.directDownloadAt = null;
     return out as WithNote<T>;
 }
 

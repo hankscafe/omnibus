@@ -32,6 +32,20 @@ async function readFileSignature(filePath: string): Promise<Buffer> {
     }
 }
 
+/**
+ * beta.028: where a damaged original is kept: ".<name>.original-<12 hex>" beside it, the engine's
+ * kept_original_path (converter.rs). Hidden, and never a comic's extension, so no scan or
+ * watched-folder walk takes it for a comic. Nothing in the app deletes it.
+ */
+export function keptOriginalPath(original: string): string {
+    let short = '';
+    for (const ch of path.basename(original)) {
+        if (Buffer.byteLength(short + ch) > 120) break;
+        short += ch;
+    }
+    return path.join(path.dirname(original), `.${short}.original-${crypto.randomBytes(6).toString('hex')}`);
+}
+
 export async function convertCbrToCbz(cbrPath: string): Promise<string | null> {
     if (!cbrPath || !cbrPath.toLowerCase().match(/\.(cbr|rar|cb7)$/)) return null;
     const cbzPath = cbrPath.replace(/\.(cbr|rar|cb7)$/i, '.cbz');
@@ -221,8 +235,17 @@ export async function convertCbrToCbz(cbrPath: string): Promise<string | null> {
             throw moveErr;
         }
 
+        // beta.028: when unrar exited non-zero yet every page it listed came out, the conversion went
+        // ahead - the CBZ holds what unrar could read, and the original is the only copy of anything
+        // it couldn't. So it is kept beside the CBZ under a hidden name, never removed.
         if (fs.existsSync(cbrPath)) {
-            await fs.remove(cbrPath);
+            if (unrarExitError) {
+                const kept = keptOriginalPath(cbrPath);
+                await fs.move(cbrPath, kept, { overwrite: false });
+                Logger.log(`[Converter] unrar reported damage in ${path.basename(cbrPath)} though every page it listed came out: the original is kept beside the CBZ as ${path.basename(kept)}`, 'warn');
+            } else {
+                await fs.remove(cbrPath);
+            }
         }
         
         const existingIssue = await prisma.issue.findFirst({ where: { filePath: cbrPath } });

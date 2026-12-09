@@ -243,6 +243,13 @@ fn extraction_temp_base() -> PathBuf {
 /// * The name part is capped, so a long comic name plus the suffix stays inside the 255-byte
 ///   filename limit.
 pub(crate) fn temp_sibling(target: &Path, tag: &str) -> PathBuf {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    target.with_file_name(format!(".{}.{}-{}.tmp", capped_name(target), tag, &token[..12]))
+}
+
+/// `target`'s file name cut to at most 120 bytes, on a character boundary, so a hidden name built
+/// from it plus a suffix stays inside the 255-byte filename limit.
+fn capped_name(target: &Path) -> String {
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut short = String::new();
     for ch in name.chars() {
@@ -251,8 +258,55 @@ pub(crate) fn temp_sibling(target: &Path, tag: &str) -> PathBuf {
         }
         short.push(ch);
     }
+    short
+}
+
+/// beta.028: where a damaged original is kept: ".<name>.original-<12 hex>" beside it. Hidden, and
+/// its extension is "original-...", never a comic's, so no scan or watched-folder walk takes it for
+/// a comic. Nothing in the app deletes it: whether the CBZ is good enough is the owner's call.
+pub(crate) fn kept_original_path(original: &Path) -> PathBuf {
     let token = uuid::Uuid::new_v4().simple().to_string();
-    target.with_file_name(format!(".{}.{}-{}.tmp", short, tag, &token[..12]))
+    original.with_file_name(format!(".{}.original-{}", capped_name(original), &token[..12]))
+}
+
+/// beta.028: the original of a conversion, once the CBZ is in place under another name. After a
+/// clean extraction it is removed, as before. When unrar didn't finish cleanly (`damage`: it exited
+/// non-zero, yet every page it listed came out, so the conversion went ahead) it is kept, renamed to
+/// kept_original_path: the CBZ holds what unrar could read, and the original is the only copy of
+/// anything it couldn't.
+fn retire_original(original: &Path, damage: Option<&str>) -> std::io::Result<()> {
+    let Some(detail) = damage else { return fs::remove_file(original) };
+    let kept = kept_original_path(original);
+    fs::rename(original, &kept)?;
+    warn_kept(original, &kept, detail);
+    Ok(())
+}
+
+/// beta.028: the same rule for a damaged original rebuilt under its own name (a RAR or 7z wearing a
+/// .cbz name, #276): before the rebuild replaces it, it gets a second name at kept_original_path - a
+/// hard link, or a copy where the mount has none. That name comes back so the caller can remove it if
+/// the rebuild ends up replacing nothing.
+fn keep_before_in_place_rebuild(original: &Path, damage: Option<&str>) -> Result<Option<PathBuf>> {
+    if damage.is_none() {
+        return Ok(None);
+    }
+    let kept = kept_original_path(original);
+    if fs::hard_link(original, &kept).is_err() {
+        if let Err(e) = fs::copy(original, &kept) {
+            let _ = fs::remove_file(&kept);
+            anyhow::bail!("unrar reported damage in {:?} and a copy of it couldn't be kept, so it was left as it is: {}", original.file_name().unwrap_or_default(), e);
+        }
+    }
+    Ok(Some(kept))
+}
+
+fn warn_kept(original: &Path, kept: &Path, detail: &str) {
+    log::warn!(
+        "[Converter] unrar reported damage in {:?} ({}) though every page it listed came out: the original is kept beside the CBZ as {:?}",
+        original.file_name().unwrap_or_default(),
+        detail,
+        kept.file_name().unwrap_or_default()
+    );
 }
 
 /// The name a file takes when its own is already taken: "<stem> (copy N).<ext>", the same rule as
@@ -460,6 +514,18 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(e);
     }
+    let damage = extraction.unrar_exit_detail.as_deref();
+    let kept_in_place = if in_place {
+        match keep_before_in_place_rebuild(cbr_path, damage) {
+            Ok(kept) => kept,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
 
     // 2. Build the new ZIP beside the original under a temp name, then rename it into place: an
     // interrupted run never leaves a half-written .cbz, and no existing file is ever written into.
@@ -479,14 +545,21 @@ pub fn convert_cbr_to_cbz(cbr_path: &Path) -> Result<PathBuf> {
     if let Err(e) = built {
         let _ = fs::remove_file(&temp_cbz);
         let _ = fs::remove_dir_all(&temp_dir);
+        if let Some(kept) = &kept_in_place {
+            let _ = fs::remove_file(kept);
+        }
         return Err(e);
     }
 
-    // 4. Cleanup the temporary folder and the original CBR file (a file rebuilt under its own name
-    // has no original left to retire).
+    // 4. Cleanup the temporary folder and retire the original CBR file - kept aside, not removed,
+    // when unrar reported damage (a file rebuilt under its own name has no original left to retire;
+    // a damaged one was kept above).
     fs::remove_dir_all(&temp_dir)?;
+    if let Some(kept) = &kept_in_place {
+        warn_kept(cbr_path, kept, damage.unwrap_or_default());
+    }
     if !in_place {
-        fs::remove_file(cbr_path)?;
+        retire_original(cbr_path, damage)?;
     }
 
     Ok(cbz_path)
@@ -700,6 +773,18 @@ pub fn process_archive(
         fs::remove_dir_all(&temp_dir)?;
         anyhow::bail!("Archive contained no valid images after extraction.");
     }
+    let damage = extraction.unrar_exit_detail.as_deref();
+    let kept_in_place = if in_place {
+        match keep_before_in_place_rebuild(source_path, damage) {
+            Ok(kept) => kept,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     // Natural sort (numeric-aware, case-insensitive) so page2 < page10 — parity with Node's localeCompare(numeric).
     images.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     log::debug!("[Converter Debug] Found {} images in {:?}", images.len(), source_path.file_name().unwrap_or_default());
@@ -768,10 +853,17 @@ pub fn process_archive(
     if let Err(e) = built {
         let _ = fs::remove_file(&temp_output_path);
         let _ = fs::remove_dir_all(&temp_dir);
+        if let Some(kept) = &kept_in_place {
+            let _ = fs::remove_file(kept);
+        }
         return Err(e);
     }
+    if let Some(kept) = &kept_in_place {
+        warn_kept(source_path, kept, damage.unwrap_or_default());
+    }
     if !in_place && source_path.exists() {
-        fs::remove_file(source_path)?; // Delete original CBR if we made a CBZ
+        // The original CBR goes once the CBZ is made - kept aside instead when unrar reported damage.
+        retire_original(source_path, damage)?;
     }
     fs::remove_dir_all(&temp_dir)?;
 
@@ -1581,14 +1673,18 @@ pub fn insert_cover_into_archive(path: &Path, image: &[u8], ext: &str) -> Result
     // that temp in place, 3. verify, 4. move into place and retire the original.
     let empty: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let repack = if is_7z_signature(&sig) {
-        repack_7z_without_pages(path, &empty, expected_existing, &tmp_path)
+        repack_7z_without_pages(path, &empty, expected_existing, &tmp_path).map(|()| None)
     } else {
         repack_rar_without_pages(path, &empty, expected_existing, &tmp_path)
     };
-    if let Err(e) = repack {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    // What unrar reported when it didn't finish cleanly: the original is then kept (beta.028).
+    let damage = match repack {
+        Ok(damage) => damage,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
     let inserted = insert_cover_into_cbz(&tmp_path, image, ext);
     let (entry_name, new_count) = match inserted {
         Ok(v) => v,
@@ -1598,15 +1694,28 @@ pub fn insert_cover_into_archive(path: &Path, image: &[u8], ext: &str) -> Result
         }
     };
 
+    let kept_in_place = if final_path == path {
+        keep_before_in_place_rebuild(path, damage.as_deref()).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?
+    } else {
+        None
+    };
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
+        if let Some(kept) = &kept_in_place {
+            let _ = fs::remove_file(kept);
+        }
         anyhow::anyhow!("Failed to move the rewritten archive into place: {}", e)
     })?;
-    // The original RAR/7z is retired only after the verified CBZ is in place (a failed delete
-    // leaves both files — noisy but safe).
+    if let Some(kept) = &kept_in_place {
+        warn_kept(path, kept, damage.as_deref().unwrap_or_default());
+    }
+    // The original RAR/7z is retired only after the verified CBZ is in place - kept aside instead
+    // when unrar reported damage (a failed delete leaves both files — noisy but safe).
     if final_path != path {
-        if let Err(e) = fs::remove_file(path) {
-            log::warn!("[Converter] Embedded a cover into {:?} as {:?} but could not remove the original: {}", file_name, final_path.file_name().unwrap_or_default(), e);
+        if let Err(e) = retire_original(path, damage.as_deref()) {
+            log::warn!("[Converter] Embedded a cover into {:?} as {:?} but could not retire the original: {}", file_name, final_path.file_name().unwrap_or_default(), e);
         }
     }
     Ok((final_path, entry_name, new_count))
@@ -1668,14 +1777,18 @@ pub fn remove_pages_from_archive(path: &Path, entry_names: &[String]) -> Result<
     let tmp_path = temp_sibling(path, "pages");
 
     let result = if is_7z_signature(&sig) {
-        repack_7z_without_pages(path, &remove_set, expected_remaining, &tmp_path)
+        repack_7z_without_pages(path, &remove_set, expected_remaining, &tmp_path).map(|()| None)
     } else {
         repack_rar_without_pages(path, &remove_set, expected_remaining, &tmp_path)
     };
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    // What unrar reported when it didn't finish cleanly: the original is then kept (beta.028).
+    let damage = match result {
+        Ok(damage) => damage,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
 
     // Verify the repack before it becomes the real file.
     let verify = (|| -> Result<()> {
@@ -1692,15 +1805,29 @@ pub fn remove_pages_from_archive(path: &Path, entry_names: &[String]) -> Result<
         return Err(e);
     }
 
+    let kept_in_place = if final_path == path {
+        keep_before_in_place_rebuild(path, damage.as_deref()).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?
+    } else {
+        None
+    };
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
+        if let Some(kept) = &kept_in_place {
+            let _ = fs::remove_file(kept);
+        }
         anyhow::anyhow!("Failed to move the rewritten archive into place: {}", e)
     })?;
-    // The original RAR/7z is retired only after the verified CBZ is in place. A failed delete
-    // leaves both files — noisy but safe (the duplicate detector will flag it for cleanup).
+    if let Some(kept) = &kept_in_place {
+        warn_kept(path, kept, damage.as_deref().unwrap_or_default());
+    }
+    // The original RAR/7z is retired only after the verified CBZ is in place - kept aside instead
+    // when unrar reported damage. A failed delete leaves both files — noisy but safe (the duplicate
+    // detector will flag it for cleanup).
     if final_path != path {
-        if let Err(e) = fs::remove_file(path) {
-            log::warn!("[Converter] Rewrote {:?} as {:?} but could not remove the original: {}", file_name, final_path.file_name().unwrap_or_default(), e);
+        if let Err(e) = retire_original(path, damage.as_deref()) {
+            log::warn!("[Converter] Rewrote {:?} as {:?} but could not retire the original: {}", file_name, final_path.file_name().unwrap_or_default(), e);
         }
     }
     Ok((final_path, expected_remaining))
@@ -1838,11 +1965,13 @@ fn repack_7z_without_pages(path: &Path, remove_set: &std::collections::HashSet<&
 
 /// RAR → CBZ repack minus the marked pages via one native extraction pass (unrar/unar — the same
 /// decoders conversion trusts), then a rezip of everything that survived.
-fn repack_rar_without_pages(path: &Path, remove_set: &std::collections::HashSet<&str>, expected_remaining: usize, tmp_path: &Path) -> Result<()> {
+/// Ok carries what unrar reported when it didn't finish cleanly though every page came out
+/// (beta.028: the caller then keeps the original).
+fn repack_rar_without_pages(path: &Path, remove_set: &std::collections::HashSet<&str>, expected_remaining: usize, tmp_path: &Path) -> Result<Option<String>> {
     let temp_dir = extraction_temp_base().join(format!("omnibus_pages_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&temp_dir).context("Failed to create temp directory")?;
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Option<String>> {
         let extraction = extract_archive_native(path, &temp_dir)?;
         validate_extraction(&extraction, find_images(&temp_dir)?.len())?;
 
@@ -1862,7 +1991,7 @@ fn repack_rar_without_pages(path: &Path, remove_set: &std::collections::HashSet<
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zip_tree(&mut writer, &temp_dir, options)?;
         writer.finish()?;
-        Ok(())
+        Ok(extraction.unrar_exit_detail)
     })();
 
     let _ = fs::remove_dir_all(&temp_dir);
@@ -3546,6 +3675,184 @@ mod tests {
         let bytes = fs::read(dest.join("Comic A 001 (copy 1).cbz")).unwrap();
         assert!(is_zip_signature(&bytes[..4.min(bytes.len())]));
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    // ==== beta.028: a RAR unrar calls damaged, though every page came out, converts - and its
+    // original is kept beside the CBZ under a hidden name, never deleted. Fixture:
+    // tests/fixtures/damaged_extra.cbr = reader_pages.cbr's three pages + a stored notes.txt whose
+    // checksum is broken (make_damaged_rar_fixture.py): unrar extracts the pages and exits 3.
+
+    fn damaged_rar_fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/damaged_extra.cbr")
+    }
+
+    /// The hidden "<name>.original-..." files in `dir`.
+    fn kept_originals(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut kept: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(".original-"))
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    #[test]
+    fn a_kept_original_is_hidden_and_never_a_comic_name() {
+        let kept = kept_original_path(Path::new("/lib/Batman/Batman 001.cbr"));
+        let name = kept.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(kept.parent(), Some(Path::new("/lib/Batman")));
+        let token = name.strip_prefix(".Batman 001.cbr.original-").expect(&name);
+        assert_eq!(token.len(), 12);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{}", name);
+        let ext = kept.extension().unwrap().to_string_lossy().to_lowercase();
+        assert!(!["cbz", "cbr", "zip", "rar", "cb7", "epub", "tmp"].contains(&ext.as_str()), "{}", name);
+        assert_ne!(kept_original_path(Path::new("/lib/a.cbr")), kept_original_path(Path::new("/lib/a.cbr")), "each keep gets its own name");
+
+        let long = format!("{}.cbr", "é".repeat(200));
+        let kept_long = kept_original_path(&Path::new("/lib").join(&long));
+        assert!(kept_long.file_name().unwrap().len() <= 255);
+    }
+
+    #[test]
+    fn a_damaged_cbr_converts_and_keeps_its_original_hidden() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Damaged 001.cbr");
+        fs::copy(damaged_rar_fixture(), &cbr).unwrap();
+
+        let cbz = convert_cbr_to_cbz(&cbr).expect("every page came out, so it converts");
+        assert_eq!(cbz, dir.join("Damaged 001.cbz"));
+        let mut archive = zip::ZipArchive::new(File::open(&cbz).unwrap()).unwrap();
+        assert_eq!(sorted_image_entries(&mut archive), vec!["01.png", "02.png", "10.png"]);
+
+        assert!(!cbr.exists(), "the original's own name is free: a scan sees only the CBZ");
+        let kept = kept_originals(&dir);
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert!(kept[0].file_name().unwrap().to_string_lossy().starts_with(".Damaged 001.cbr.original-"));
+        assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap(), "the original, byte for byte");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clean_cbr_conversion_keeps_nothing_aside() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Clean 001.cbr");
+        fs::copy(reader_rar_fixture(), &cbr).unwrap();
+
+        convert_cbr_to_cbz(&cbr).unwrap();
+        assert!(!cbr.exists());
+        assert_eq!(kept_originals(&dir), Vec::<std::path::PathBuf>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_rar_wearing_a_cbz_name_is_rebuilt_and_still_kept() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let wearing = dir.join("Wearing 001.cbz");
+        fs::copy(damaged_rar_fixture(), &wearing).unwrap();
+
+        let out = convert_cbr_to_cbz(&wearing).unwrap();
+        assert_eq!(out, wearing, "rebuilt under its own name");
+        assert!(is_zip_signature(&read_file_signature(&wearing)), "the name now holds a real ZIP");
+        let kept = kept_originals(&dir);
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_rewrite_of_a_damaged_rar_wearing_a_cbz_name_keeps_it() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        type Rewrite = (&'static str, fn(&Path));
+        let rewrites: [Rewrite; 3] = [
+            ("processed", |p| { process_archive(p, false, 80.0).unwrap(); }),
+            ("pages removed", |p| { remove_pages_from_archive(p, &["10.png".to_string()]).unwrap(); }),
+            ("cover added", |p| { insert_cover_into_archive(p, b"cover", "jpg").unwrap(); }),
+        ];
+        for (what, rewrite) in rewrites {
+            let dir = scratch_dir();
+            let wearing = dir.join("Wearing 002.cbz");
+            fs::copy(damaged_rar_fixture(), &wearing).unwrap();
+
+            rewrite(&wearing);
+            assert!(is_zip_signature(&read_file_signature(&wearing)), "{what}: the name now holds a real ZIP");
+            let kept = kept_originals(&dir);
+            assert_eq!(kept.len(), 1, "{what}: {:?}", kept);
+            assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap(), "{what}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn processing_a_damaged_cbr_keeps_its_original_too() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Processed 001.cbr");
+        fs::copy(damaged_rar_fixture(), &cbr).unwrap();
+
+        let cbz = process_archive(&cbr, false, 80.0).unwrap();
+        assert_eq!(cbz, dir.join("Processed 001.cbz"));
+        assert!(!cbr.exists());
+        let kept = kept_originals(&dir);
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_pages_from_a_damaged_cbr_keeps_its_original() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Pages 001.cbr");
+        fs::copy(damaged_rar_fixture(), &cbr).unwrap();
+
+        let (final_path, remaining) = remove_pages_from_archive(&cbr, &["10.png".to_string()]).unwrap();
+        assert_eq!((final_path, remaining), (dir.join("Pages 001.cbz"), 2));
+        assert!(!cbr.exists());
+        let kept = kept_originals(&dir);
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cover_added_to_a_damaged_cbr_keeps_its_original() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Cover 001.cbr");
+        fs::copy(damaged_rar_fixture(), &cbr).unwrap();
+
+        let (final_path, _, count) = insert_cover_into_archive(&cbr, b"cover", "jpg").unwrap();
+        assert_eq!((final_path, count), (dir.join("Cover 001.cbz"), 4));
+        assert!(!cbr.exists());
+        let kept = kept_originals(&dir);
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+        assert_eq!(fs::read(&kept[0]).unwrap(), fs::read(damaged_rar_fixture()).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_pages_from_a_clean_cbr_keeps_nothing_aside() {
+        if !test_support::unrar_or_skip() { return; }
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = scratch_dir();
+        let cbr = dir.join("Pages 002.cbr");
+        fs::copy(reader_rar_fixture(), &cbr).unwrap();
+
+        remove_pages_from_archive(&cbr, &["10.png".to_string()]).unwrap();
+        assert!(!cbr.exists());
+        assert_eq!(kept_originals(&dir), Vec::<std::path::PathBuf>::new());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

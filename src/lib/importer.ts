@@ -23,7 +23,7 @@ import { ANNUAL_FILE_PATTERN, SPECIAL_FILE_PATTERN, filePatternForIssue, seriesT
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { readZipEntryNames } from '@/lib/utils/archive-pages';
 import { fixMagicNumberSync, signatureComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
-import { storedFolderProblem } from '@/lib/utils/stored-folder';
+import { storedFolderProblem, storedFolderWriteProblem } from '@/lib/utils/stored-folder';
 import { requeueWithNextRelease } from '@/lib/requeue';
 import { dropPendingHandoff, newImportBatchId, recordImportHandoff, recordPendingHandoff, rekeyPendingHandoff, watchedRelativePath } from '@/lib/import-handoff';
 import { getErrorMessage, errorCode } from '@/lib/utils/error';
@@ -124,6 +124,95 @@ async function noteImportBlocked(requestId: string, note: string): Promise<void>
     } catch { /* the note is a courtesy: never let it break the import's own bookkeeping */ }
 }
 
+// beta.022: an import that ran and failed. A client's download is imported again by the cron at every
+// check while its request is DOWNLOADING, and each failure used to leave nothing on the request and
+// send another "download failed" alert - its text the series' synopsis. Each failure now writes its
+// reason as the request's note; the third in a row parks the request STALLED with retryCount 3 - out
+// of the cron's import loop and its download retry, and counted by System Health - with one alert that
+// says why. A download nothing imports again on its own (our own direct download, an admin's upload)
+// is parked at its first failure: it would otherwise sit at DOWNLOADING with no one coming back to it.
+export const IMPORT_FAILURE_LIMIT = 3;
+
+type FailingRequest = {
+    id: string;
+    volumeId?: string | null;
+    metadataSource?: string | null;
+    activeDownloadName?: string | null;
+    downloadLink?: string | null;
+    imageUrl?: string | null;
+    importFailures?: number | null;
+    user?: { username?: string | null } | null;
+};
+
+// Whether the cron imports this request's download again on its own: a download client's job, which
+// it checks every minute. Our own direct downloads and an admin's upload are imported once.
+function importedAgainOnItsOwn(req: { downloadLink?: string | null }, opts?: { sourcePathOverride?: string }): boolean {
+    return !!req.downloadLink && !req.downloadLink.startsWith('http') && !opts?.sourcePathOverride;
+}
+
+// What an import's error means, in words: a permission problem reached the log as a bare
+// "EACCES: permission denied, mkdir ..." and the request not at all.
+function importFailureReason(e: unknown): string {
+    const err = e as { path?: unknown; dest?: unknown } | null;
+    const target = typeof err?.dest === 'string' ? err.dest : typeof err?.path === 'string' ? err.path : null;
+    const at = target ? ` (${target})` : '';
+    switch (errorCode(e)) {
+        case 'EACCES':
+        case 'EPERM':
+            return `permission denied${at}: the user Omnibus runs as can't write there. Give that user write access to the folder (in Docker, the user the container runs as).`;
+        case 'EROFS': return `the folder is on a read-only file system${at}.`;
+        case 'ENOSPC': return `the disk is full${at}.`;
+        case 'EDQUOT': return `the disk quota is used up${at}.`;
+        default: return getErrorMessage(e);
+    }
+}
+
+async function recordImportFailure(req: FailingRequest, reason: string, importedAgain: boolean): Promise<void> {
+    const failures = (req.importFailures ?? 0) + 1;
+    const parked = !importedAgain || failures >= IMPORT_FAILURE_LIMIT;
+    try {
+        await prisma.request.update({
+            where: { id: req.id },
+            data: parked
+                ? {
+                    // The count is kept: Retry reads it as "the import stopped" and imports again.
+                    status: 'STALLED', retryCount: 3, importFailures: failures,
+                    statusNote: `${reason} The import was tried ${failures === 1 ? 'once' : `${failures} times`} and stopped: fix the cause, then use Retry.`,
+                }
+                : {
+                    importFailures: failures,
+                    statusNote: `${reason} (Import try ${failures} of ${IMPORT_FAILURE_LIMIT}: it is tried again at the next download check.)`,
+                },
+        });
+    } catch (e) {
+        Logger.log(`[Importer] Couldn't record the failed import of request ${req.id}: ${getErrorMessage(e)}`, 'warn');
+    }
+    if (!parked) return;
+    try {
+        const series = req.volumeId && req.volumeId !== '0'
+            ? await prisma.series.findFirst({ where: { metadataId: req.volumeId, metadataSource: req.metadataSource || 'COMICVINE' } })
+            : null;
+        await SystemNotifier.sendAlert('download_failed', {
+            title: req.activeDownloadName || series?.name || 'Unknown Comic',
+            imageUrl: req.imageUrl,
+            user: req.user?.username,
+            description: reason,
+            publisher: series?.publisher,
+            year: series?.year?.toString(),
+        });
+    } catch (e) {
+        Logger.log(`[Importer] Couldn't send the failed-import alert for request ${req.id}: ${getErrorMessage(e)}`, 'warn');
+    }
+}
+
+// An import that lands starts the count over.
+async function clearImportFailures(req: { id: string; importFailures?: number | null }): Promise<void> {
+    if (!req.importFailures) return;
+    try {
+        await prisma.request.update({ where: { id: req.id }, data: { importFailures: 0 } });
+    } catch { /* the count is a courtesy: the import itself landed */ }
+}
+
 // After a series folder moved from `from` to `to`, its issues' files are there too: each path under
 // the old folder takes the new one.
 async function repointSeriesFiles(seriesId: string, from: string, to: string): Promise<void> {
@@ -209,6 +298,16 @@ export const Importer = {
     const scratch: string[] = [];
     try {
       return await runImport(requestId, opts, scratch);
+    } catch (e) {
+      // beta.022: an error outside the import's own handling (a database write, a pack's routing) used
+      // to go up to the caller - the cron's tick - and leave the request as it was. It is a failed
+      // import like any other.
+      Logger.log(`[Importer] Import Failed: ${getErrorMessage(e)}`, 'error');
+      try {
+        const req = await prisma.request.findUnique({ where: { id: requestId }, include: { user: true } });
+        if (req) await recordImportFailure(req, `Downloaded, but the import failed: ${importFailureReason(e)}`, importedAgainOnItsOwn(req, opts));
+      } catch { /* the failure is in the log; the request is read again at the next check */ }
+      return false;
     } finally {
       for (const dir of scratch) await fs.remove(dir).catch(() => {});
     }
@@ -237,6 +336,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     let isFromClient = false;
     const downloadRoot = config.download_path || './downloads';
     const trackingHash = req.downloadLink && !req.downloadLink.startsWith('http') ? req.downloadLink : null;
+    const importedAgain = importedAgainOnItsOwn(req, opts);
+    const fail = (reason: string) => recordImportFailure(req, reason, importedAgain);
 
     // Issue #198: usenet downloads are COPIED into the library (the torrent seed-preservation
     // path), stranding the original in the client's category folder. When the toggle is on and
@@ -393,6 +494,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             Logger.log(`[Importer] Extracted single archive from folder: ${path.basename(actualSourceFile)}`, "info");
         } else {
             Logger.log(`[Importer] No valid comic archive found inside folder: ${sourcePath}`, "error");
+            await fail(`Downloaded "${req.activeDownloadName || path.basename(sourcePath)}", but its folder holds no comic file (.cbz, .cbr, .cb7, .zip, .rar): ${sourcePath}.`);
             return false;
         }
     }
@@ -493,8 +595,17 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         Logger.log(`[Importer] Batch download detected. Routing to WATCHED folder...`, 'info');
         
         const watchedDir = WATCHED_DIR;
-        await fs.ensureDir(watchedDir);
+        const packLabel = req.activeDownloadName || path.basename(actualSourceFile);
+        try {
+            await fs.ensureDir(watchedDir);
+        } catch (e) {
+            Logger.log(`[Importer] Can't route "${packLabel}": the watched folder ${watchedDir} can't be made (${getErrorMessage(e)}).`, 'error');
+            await fail(`Downloaded "${packLabel}", a pack, but the watched folder it goes through (${watchedDir}) can't be made: ${importFailureReason(e)}`);
+            return false;
+        }
         let moveSuccessCount = 0;
+        // The first file that couldn't be routed, for the note when none could.
+        let firstRouteError: unknown = null;
         // The files this batch actually handed over, named relative to the watched folder
         // (#240 PR B): the engine stamps each one's outcome under exactly this key.
         const routedRelPaths: string[] = [];
@@ -553,6 +664,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                     // never stamp (that is the "batch never reported back" verdict, over a file that
                     // was never handed over).
                     await dropPendingHandoff(batchId, plannedRel);
+                    firstRouteError ??= err;
                     Logger.log(`[Importer Debug] Failed to route ${path.basename(file)} to Watched folder: ${getErrorMessage(err)}`, 'warn');
                 }
             }
@@ -579,6 +691,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 // wrong — NOT a path-mapping/permissions red herring (issue #174) — and leave the
                 // download in place so the next import cycle retries once the engine is back.
                 Logger.log(`[Importer] Pack "${path.basename(actualSourceFile)}" downloaded but could not be split into issues (RAR extraction failed or engine unavailable). Leaving the download for the next import cycle.`, 'error');
+                await fail(`Downloaded "${path.basename(actualSourceFile)}", a pack of ${nestedArchiveCount} comics, but it couldn't be split into issues: the engine couldn't extract the RAR (it may be down, or the archive damaged).`);
                 return false;
             } else {
                 try {
@@ -620,6 +733,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                     // the requests are left to the download checker with nothing half-promised.
                     for (const rel of routedRelPaths) await dropPendingHandoff(batchId, rel);
                     Logger.log(`[Importer] Failed to extract batch archive: ${getErrorMessage(err)}`, 'error');
+                    await fail(`Downloaded "${path.basename(actualSourceFile)}", a pack, but it couldn't be extracted into the watched folder: ${importFailureReason(err)}`);
                     return false;
                 }
             }
@@ -634,6 +748,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         // coming.
         if (moveSuccessCount === 0) {
             Logger.log(`[Importer] Batch of "${req.activeDownloadName || requestId}" routed 0 files — not handing anything to the watched folder.`, 'error');
+            await fail(`Downloaded "${packLabel}", but none of its ${totalItems} comics could be moved into the watched folder (${watchedDir})${firstRouteError ? `: ${importFailureReason(firstRouteError)}` : '.'}`);
             return false;
         }
 
@@ -688,6 +803,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             await deleteUsenetSource({ clientType: sourceClientType, clientRoot: sourceClientRoot, sourcePath, reason: 'imported' });
         }
 
+        await clearImportFailures(req);
         return true;
     }
 
@@ -839,6 +955,15 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     if (rootProblem) {
       Logger.log(`[Importer] Can't import into library "${targetLibrary.name || 'Unnamed'}": ${rootProblem} Fix its Root Path in Settings → Library & Files.`, "error");
       await noteImportBlocked(req.id, `Downloaded, but library "${targetLibrary.name || 'Unnamed'}" can't be used: ${rootProblem} Fix its Root Path in Settings → Library & Files.`);
+      return false;
+    }
+
+    // beta.022: a Root Path that exists but can't be written to (the folder belongs to another user, a
+    // volume mounted read-only) failed deep in the copy with a bare EACCES. Name it before anything moves.
+    const writeProblem = storedFolderWriteProblem(libraryRoot);
+    if (writeProblem) {
+      Logger.log(`[Importer] Can't import into library "${targetLibrary.name || 'Unnamed'}": ${writeProblem}`, "error");
+      await noteImportBlocked(req.id, `Downloaded, but library "${targetLibrary.name || 'Unnamed'}" can't be imported into: ${writeProblem}`);
       return false;
     }
 
@@ -1151,10 +1276,13 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
       }
       
       let moveSuccess = false;
+      let vanished = false;
+      let lastLockError: unknown = null;
       for (let attempt = 1; attempt <= 5; attempt++) {
           try {
               if (!fs.existsSync(actualSourceFile)) {
                   Logger.log(`[Importer] Source file vanished before move: ${actualSourceFile}`, "error");
+                  vanished = true;
                   break; 
               }
 
@@ -1169,7 +1297,11 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
               moveSuccess = true;
               break; 
           } catch (err) {
-              if (errorCode(err) === 'ENOENT' || errorCode(err) === 'EBUSY' || errorCode(err) === 'EPERM') {
+              // EPERM is a lock only on Windows (a file another program has open); on Linux it is a
+              // permission refusal, and five tries 3 s apart changed nothing.
+              const code = errorCode(err);
+              if (code === 'ENOENT' || code === 'EBUSY' || (code === 'EPERM' && process.platform === 'win32')) {
+                  lastLockError = err;
                   Logger.log(`[Importer] Network File Lock detected (Attempt ${attempt}/5). Retrying in 3s...`, "info");
                   await new Promise(r => setTimeout(r, 3000));
               } else {
@@ -1178,7 +1310,11 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           }
       }
 
-      if (!moveSuccess) throw new Error("Failed to move file after multiple attempts due to network locks.");
+      if (!moveSuccess) {
+          throw new Error(vanished
+              ? `the downloaded file disappeared before it could be moved into the library (${actualSourceFile})`
+              : `the file stayed locked after 5 tries (${getErrorMessage(lastLockError)})`);
+      }
 
       // #240 follow-up: the comic came out of a wrapper and is in the library now. Our own direct
       // download's wrapper goes with it (a plain download is moved, so it goes too); a download
@@ -1450,52 +1586,19 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           } catch (ignoreErr) { }
       }
 
-      // A request held for review (#291, 15D) isn't "available" either.
-      let shouldNotify = !keptOtherFile && (!requestedNum || (isSameIssue(requestedNum, issueNum) && rowInRequestLane(filed, req)));
-      let notificationTitle = req.activeDownloadName || series?.name || "Unknown Comic";
-      let notificationDesc = series?.description;
-
-      if (req.volumeId && req.volumeId !== "0") {
-          const activeStatuses = ['PENDING', 'DOWNLOADING', 'MANUAL_DDL', 'PENDING_APPROVAL', 'IMPORTING'];
-          const pendingInVolume = await prisma.request.count({
-              where: {
-                  userId: req.userId,
-                  volumeId: req.volumeId,
-                  status: { in: activeStatuses }
-              }
-          });
-
-          if (pendingInVolume > 0) {
-              Logger.log(`[Importer] Delaying notification for ${req.activeDownloadName}. ${pendingInVolume} issues still active in volume.`, "info");
-              shouldNotify = false;
-          } else {
-              const twoHoursBefore = new Date(req.createdAt.getTime() - 2 * 60 * 60 * 1000);
-              const twoHoursAfter = new Date(req.createdAt.getTime() + 2 * 60 * 60 * 1000);
-
-              const batchCount = await prisma.request.count({
-                  where: {
-                      userId: req.userId,
-                      volumeId: req.volumeId,
-                      status: { in: ['COMPLETED', 'IMPORTED'] },
-                      createdAt: { gte: twoHoursBefore, lte: twoHoursAfter }
-                  }
-              });
-
-              if (batchCount > 1) {
-                  notificationTitle = `${series?.name || "Series"} - ${batchCount} Issues Available!`;
-                  notificationDesc = `All ${batchCount} requested issues for ${series?.name || "this series"} have finished downloading and are now available in your library.\n\n${series?.description || ""}`;
-              }
-          }
-      }
+      // A request held for review (#291, 15D) isn't "available" either. beta.022: the alert goes when the
+      // issue lands. It used to be held while the same user had any other request open in the volume -
+      // and nothing sent it later, so one stuck request muted the volume's alerts for good.
+      const shouldNotify = !keptOtherFile && (!requestedNum || (isSameIssue(requestedNum, issueNum) && rowInRequestLane(filed, req)));
 
       if (shouldNotify) {
           // --- UPDATED: USING UNIFIED SYSTEM NOTIFIER ---
           await SystemNotifier.sendAlert('comic_available', {
-              title: notificationTitle,
+              title: req.activeDownloadName || series?.name || "Unknown Comic",
               imageUrl: req.imageUrl,
               user: req.user?.username,
               email: req.user?.email,
-              description: notificationDesc,
+              description: series?.description,
               publisher: series?.publisher,
               year: series?.year?.toString(),
               date: new Date().toLocaleString()
@@ -1508,30 +1611,13 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           await deleteUsenetSource({ clientType: sourceClientType, clientRoot: sourceClientRoot, sourcePath, reason: 'imported' });
       }
 
+      await clearImportFailures(req);
       Logger.log(`[Importer] Successfully imported to: ${destFolder}`, "success");
       return true;
 
     } catch (e) {
       Logger.log(`[Importer] Import Failed: ${getErrorMessage(e)}`, "error");
-      if (req) {
-          // --- FIX: Safely route the failed Series metadata mapping ---
-          const failedSeries = req.volumeId !== "0" ? await prisma.series.findFirst({ 
-              where: { 
-                  metadataId: req.volumeId, 
-                  metadataSource: req.metadataSource || 'COMICVINE' 
-              } 
-          }) : null;
-
-          // --- UPDATED: USING UNIFIED SYSTEM NOTIFIER ---
-          await SystemNotifier.sendAlert('download_failed', {
-              title: req.activeDownloadName || failedSeries?.name || "Unknown Comic",
-              imageUrl: req.imageUrl,
-              user: req.user?.username,
-              description: failedSeries?.description,
-              publisher: failedSeries?.publisher,
-              year: failedSeries?.year?.toString()
-          });
-      }
+      await fail(`Downloaded, but the import failed: ${importFailureReason(e)}`);
       return false;
     }
 }

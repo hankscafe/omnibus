@@ -123,6 +123,58 @@ describe('API Route: Request Retry (engine recovery search)', () => {
         expect(remove).toHaveBeenCalled();
     });
 
+    // beta.022: an import stopped after failing (importer.ts) is of a download that is done.
+    describe('a request whose import was stopped', () => {
+        const stopped = (over: Record<string, unknown>) => mocks.requestFindUnique.mockResolvedValue({
+            id: 'req_1', userId: 'user_1', activeDownloadName: 'Batman 001', volumeId: '0', failedLinks: '[]',
+            status: 'STALLED', retryCount: 3, ...over,
+        });
+
+        it('imports a download client\'s finished download again instead of searching', async () => {
+            stopped({ downloadLink: 'abc123hash', importFailures: 3 });
+
+            const data = await (await retryRequest()).json();
+
+            expect(data).toEqual({ success: true, message: expect.stringMatching(/imported again at the next download check/) });
+            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'req_1' }, data: { status: 'DOWNLOADING', retryCount: 0, importFailures: 0 } });
+            expect(mocks.fetch).not.toHaveBeenCalled();
+            expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+        });
+
+        it('searches again for a stall of another kind: three releases tried, nothing imported', async () => {
+            stopped({ downloadLink: 'abc123hash', importFailures: 0 });
+
+            await retryRequest();
+
+            expect(mocks.fetch).toHaveBeenCalled();
+            expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ importFailures: 0 }) }));
+        });
+
+        it('downloads a direct download again: nothing of it is left to import', async () => {
+            stopped({ downloadLink: 'https://files.example/batman-001.cbz', importFailures: 1 });
+
+            await retryRequest();
+
+            expect(mocks.downloadDirectFile).toHaveBeenCalledWith('https://files.example/batman-001.cbz', 'Batman 001', '/downloads', 'req_1');
+        });
+
+        it('leaves a request that waits on a match alone', async () => {
+            stopped({ downloadLink: 'PENDING_MATCH', importFailures: 2 });
+
+            await retryRequest();
+
+            expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ importFailures: 0 }) }));
+        });
+
+        it('searches again for a request that is not stalled', async () => {
+            stopped({ status: 'NEEDS_REVIEW', downloadLink: 'abc123hash', importFailures: 3 });
+
+            await retryRequest();
+
+            expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ importFailures: 0 }) }));
+        });
+    });
+
     it('returns the lost-link error when the engine is unreachable', async () => {
         const res = await retryRequest();
         expect(res.status).toBe(400);

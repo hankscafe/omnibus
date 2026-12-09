@@ -8,6 +8,7 @@ import crypto from 'crypto';
 import { getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
 import { storedFolderProblem } from '@/lib/utils/stored-folder';
+import path from 'path';
 
 export async function POST(request: Request) {
     try {
@@ -152,6 +153,30 @@ export async function POST(request: Request) {
             if (typeof client?.localPath !== 'string' || !client.localPath.trim()) continue;
             const problem = storedFolderProblem(client.localPath, { example: '/data/downloads' });
             if (problem) warnings.push(`Local Path of download client "${client.name || 'Unnamed'}": ${problem}`);
+        }
+        // beta.022: the series folders and issue files a backup brings back from another layout (a native
+        // Windows install, other mount points) point outside every library: they can't be opened until a
+        // library scan finds the files where the libraries are. Counted, with one example. Those under a
+        // Root Path that is itself wrong are covered by that Root Path's warning.
+        // Separator-blind: a Windows backup's C:\ paths are compared as they are, on a Linux server too.
+        const comparable = (p: string) => path.posix.normalize(p.trim().replace(/\\/g, '/')).replace(/\/+$/, '').toLowerCase();
+        const roots = (Array.isArray(data.libraries) ? data.libraries : [])
+            .map((lib: unknown) => (isRow(lib) && typeof lib.path === 'string' ? comparable(lib.path) : ''))
+            .filter(Boolean);
+        const underARoot = (p: string) => roots.some((root: string) => { const c = comparable(p); return c === root || c.startsWith(`${root}/`); });
+        const outside = (rows: unknown, key: string) => (Array.isArray(rows) ? rows : [])
+            .map((row: unknown) => (isRow(row) && typeof row[key] === 'string' ? row[key] as string : ''))
+            .filter(p => p.trim() && !underARoot(p));
+        const seriesOutside = outside(data.series, 'folderPath');
+        const filesOutside = outside(data.issues, 'filePath');
+        if (roots.length > 0 && (seriesOutside.length > 0 || filesOutside.length > 0)) {
+            const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+            const parts = [
+                seriesOutside.length ? count(seriesOutside.length, 'series folder', 'series folders') : '',
+                filesOutside.length ? count(filesOutside.length, 'issue file', 'issue files') : '',
+            ].filter(Boolean).join(' and ');
+            const verb = seriesOutside.length + filesOutside.length === 1 ? 'points' : 'point';
+            warnings.push(`${parts} ${verb} outside every library's Root Path, for example "${seriesOutside[0] ?? filesOutside[0]}". They can't be opened from there: once the Root Paths are right, a library scan finds the files in the libraries.`);
         }
         if (warnings.length > 0) {
             Logger.log(`[Database Restore] Restored, but these folders need fixing in Settings → Library & Files: ${warnings.join(' ')}`, 'warn');

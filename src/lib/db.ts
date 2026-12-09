@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client'
 import { SECRET_SETTING_KEYS } from './secret-keys'
 import { tunedSqliteUrl } from './sqlite-url'
-import { withStatusNoteRule } from './status-note'
+import { withImportCountRule, withStatusNoteRule } from './status-note'
 
 // Transparently decrypt SystemSetting credential values on read, so every consumer across the app
 // (~35 call sites) gets plaintext without per-site changes. Values are encrypted at rest by the
@@ -51,16 +51,17 @@ function createPrismaClient() {
         },
       },
       // Request.statusNote belongs to the status it was written with: a write that changes the
-      // status without a note of its own clears it (status-note.ts), so no call site has to.
+      // status without a note of its own clears it (status-note.ts), so no call site has to. And a
+      // write that points it at another download starts its failed-import count over (beta.022).
       request: {
         async update({ args, query }) {
-          return query({ ...args, data: withStatusNoteRule(args.data) })
+          return query({ ...args, data: withStatusNoteRule(withImportCountRule(args.data)) })
         },
         async updateMany({ args, query }) {
-          return query({ ...args, data: withStatusNoteRule(args.data) })
+          return query({ ...args, data: withStatusNoteRule(withImportCountRule(args.data)) })
         },
         async upsert({ args, query }) {
-          return query({ ...args, update: withStatusNoteRule(args.update) })
+          return query({ ...args, update: withStatusNoteRule(withImportCountRule(args.update)) })
         },
       },
     },

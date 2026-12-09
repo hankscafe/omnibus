@@ -2,11 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // db.ts instantiates a PrismaClient at module load; stub @prisma/client so importing the module
 // doesn't require a generated client or a DB connection.
+// The extension it is given is kept, to run its request write rules.
 vi.mock('@prisma/client', () => ({
-    PrismaClient: class { $extends() { return this; } }
+    PrismaClient: class { $extends(ext: unknown) { mocks.extension = ext; return this; } }
 }));
 
-const mocks = vi.hoisted(() => ({ decryptSecret: vi.fn() }));
+const mocks = vi.hoisted(() => ({ decryptSecret: vi.fn(), extension: null as unknown }));
 vi.mock('@/lib/encryption', () => ({ decryptSecret: mocks.decryptSecret }));
 
 import { decryptSettingRow } from '@/lib/db';
@@ -56,5 +57,28 @@ describe('db: SystemSetting decrypt-on-read extension', () => {
     it('uses the keyHint when the row carries no key (findUnique/findFirst path)', async () => {
         const out = await decryptSettingRow({ value: 'enc:v2:x' }, 'cv_api_key');
         expect(out.value).toBe('PLAIN(enc:v2:x)');
+    });
+});
+
+// Every request write goes through the rules in status-note.ts: a status change without a note clears
+// the old note, and (beta.022) a write that points the request at another download starts its
+// failed-import count over.
+describe('db: request write rules', () => {
+    type Handler = (a: { args: Record<string, unknown>; query: (args: unknown) => unknown }) => unknown;
+    const request = () => (mocks.extension as { query: { request: Record<string, Handler> } }).query.request;
+    const sent = (method: string, args: Record<string, unknown>) => {
+        const query = vi.fn((a: unknown) => a);
+        request()[method]({ args, query });
+        return query.mock.calls[0][0] as Record<string, Record<string, unknown>>;
+    };
+
+    it('starts the import count over on update, updateMany and upsert that change the download', () => {
+        expect(sent('update', { where: { id: 'r1' }, data: { downloadLink: 'hash_2' } }).data).toEqual({ downloadLink: 'hash_2', importFailures: 0 });
+        expect(sent('updateMany', { where: {}, data: { downloadLink: 'hash_2' } }).data).toEqual({ downloadLink: 'hash_2', importFailures: 0 });
+        expect(sent('upsert', { where: { id: 'r1' }, create: {}, update: { downloadLink: 'hash_2' } }).update).toEqual({ downloadLink: 'hash_2', importFailures: 0 });
+    });
+
+    it('still clears the note of a status change', () => {
+        expect(sent('update', { where: { id: 'r1' }, data: { status: 'DOWNLOADING' } }).data).toEqual({ status: 'DOWNLOADING', statusNote: null, statusNoteAt: null });
     });
 });

@@ -95,6 +95,11 @@ model Request {
   // sweep and from the notification list.
   progress           Int      @default(0)
   retryCount         Int      @default(0)
+  // beta.022: the failed imports in a row of the download this request is on (src/lib/importer.ts
+  // recordImportFailure). The third parks the request STALLED, the count kept: Retry reads it as "the
+  // import stopped" and imports the download again. An import that lands, a Retry, or a write that
+  // points the request at another download (status-note.ts withImportCountRule) starts it over.
+  importFailures     Int      @default(0)
   indexer            String?
   downloadLink       String?
   activeDownloadName String?

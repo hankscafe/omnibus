@@ -6,6 +6,7 @@ import fs from 'fs-extra';
 import { omnibusQueue } from '@/lib/queue';
 import { loggerLog } from '../helpers/setup-global';
 import { notifierSendAlert } from '../helpers/setup-global';
+import { pinPlatform } from '../helpers/platform';
 
 // 1. Hoist the mocks
 const mocks = vi.hoisted(() => ({
@@ -41,6 +42,8 @@ const mocks = vi.hoisted(() => ({
     requeue: vi.fn().mockResolvedValue('requeued'),
     // The saved-folder check (its own real-fs tests live in stored-folder.test.ts) - fine by default.
     storedFolderProblem: vi.fn().mockReturnValue(null),
+    // beta.022: whether Omnibus can write to the library folder - writable by default.
+    storedFolderWriteProblem: vi.fn().mockReturnValue(null),
 }));
 
 // 2. Deeply Mock Dependencies to save RAM and prevent OOM crashes
@@ -117,7 +120,7 @@ vi.mock('@/lib/utils/archive-pages', async (importOriginal) => ({
     readZipEntryNames: mocks.readZipEntryNames,
 }));
 vi.mock('@/lib/requeue', () => ({ requeueWithNextRelease: mocks.requeue }));
-vi.mock('@/lib/utils/stored-folder', () => ({ storedFolderProblem: mocks.storedFolderProblem }));
+vi.mock('@/lib/utils/stored-folder', () => ({ storedFolderProblem: mocks.storedFolderProblem, storedFolderWriteProblem: mocks.storedFolderWriteProblem }));
 
 describe('File System: Importer Engine', () => {
     beforeEach(() => {
@@ -143,6 +146,8 @@ describe('File System: Importer Engine', () => {
         mocks.findFirstClient.mockResolvedValue(null);
         mocks.storedFolderProblem.mockReset();
         mocks.storedFolderProblem.mockReturnValue(null);
+        mocks.storedFolderWriteProblem.mockReset();
+        mocks.storedFolderWriteProblem.mockReturnValue(null);
     });
 
     // beta.018 follow-up: a Root Path saved before Settings checked it (a Windows path under Docker,
@@ -1984,5 +1989,229 @@ describe('File System: Importer Engine', () => {
         expect(result).toBe(true);
         expect(fs.copy).toHaveBeenCalled();
         expect(fs.remove).not.toHaveBeenCalled();
+    });
+
+    // ==== beta.022: an import that fails says why, and stops ====
+    // A thrown error used to leave the request at DOWNLOADING with nothing on it, and send a "download
+    // failed" alert whose text was the series' synopsis - for a client's download once a minute, since
+    // the cron imports it again on every check. The pack exits (no comic in the folder, a RAR pack the
+    // engine couldn't split, a zip pack that couldn't be extracted, nothing routed) only logged.
+    describe('a failed import (beta.022)', () => {
+        const BATMAN = { id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false, description: 'The Dark Knight returns.' };
+        const clientRequest = (over: Record<string, unknown> = {}) => ({
+            id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123',
+            downloadLink: 'hash_1', createdAt: new Date(), importFailures: 0, ...over,
+        });
+        const denied = (target: string) => Object.assign(new Error(`EACCES: permission denied, mkdir '${target}'`), { code: 'EACCES', path: target });
+        const failedAlert = () => notifierSendAlert.mock.calls.find(([kind]) => kind === 'download_failed')?.[1];
+        const writes = () => mocks.updateRequest.mock.calls.map(([args]) => args.data);
+
+        it('a client download that fails writes why on the request, counts the try, and sends no alert yet', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            vi.mocked(fs.ensureDir).mockRejectedValueOnce(denied('/library/comics/DC Comics/Batman (2016)'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({
+                importFailures: 1,
+                statusNote: expect.stringMatching(/permission denied.*\/library\/comics\/DC Comics\/Batman \(2016\).*Give that user write access.*try 1 of 3/),
+            });
+            expect(writes().some(d => d.status)).toBe(false);
+            expect(failedAlert()).toBeUndefined();
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('a second failure counts on from the first', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ importFailures: 1 }));
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            vi.mocked(fs.ensureDir).mockRejectedValueOnce(denied('/library/comics/DC Comics/Batman (2016)'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({ importFailures: 2, statusNote: expect.stringMatching(/try 2 of 3/) });
+            expect(failedAlert()).toBeUndefined();
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('an error outside the import\'s own handling is a failed import too, not a throw into the cron', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest()).mockResolvedValueOnce(clientRequest());
+            mocks.findManySettings.mockRejectedValueOnce(new Error('database is locked'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({ importFailures: 1, statusNote: expect.stringMatching(/import failed: database is locked.*try 1 of 3/) });
+        });
+
+        it('the third failure in a row parks it Stalled, out of every retry, with one alert that says why', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ importFailures: 2 }));
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            vi.mocked(fs.ensureDir).mockRejectedValueOnce(denied('/library/comics/DC Comics/Batman (2016)'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            // The count is kept, for Retry to tell an import that stopped from a search that did.
+            expect(writes()).toContainEqual({
+                status: 'STALLED', retryCount: 3, importFailures: 3,
+                statusNote: expect.stringMatching(/permission denied.*3 times/),
+            });
+            expect(failedAlert()?.description).toMatch(/permission denied/);
+            expect(failedAlert()?.description).not.toContain('Dark Knight');
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('a download nothing imports again on its own is parked Stalled at its first failure', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ downloadLink: 'https://getcomics.org/dls/batman-1' }));
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            vi.mocked(fs.ensureDir).mockRejectedValueOnce(denied('/library/comics/DC Comics/Batman (2016)'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual(expect.objectContaining({ status: 'STALLED', retryCount: 3, importFailures: 1, statusNote: expect.stringMatching(/tried once and stopped/) }));
+            expect(failedAlert()?.description).toMatch(/permission denied/);
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('a full disk and a read-only folder are named as such', async () => {
+            for (const [code, words] of [['ENOSPC', /disk is full/], ['EROFS', /read-only/]] as const) {
+                mocks.updateRequest.mockClear();
+                mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+                mocks.findFirstSeries.mockResolvedValue(BATMAN);
+                vi.mocked(fs.copy).mockRejectedValueOnce(Object.assign(new Error(code), { code, dest: '/library/comics/DC Comics/Batman (2016)/Batman #001.cbz' }));
+
+                expect(await Importer.importRequest('req_1')).toBe(false);
+                expect(writes()).toContainEqual(expect.objectContaining({ statusNote: expect.stringMatching(words) }));
+            }
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('on Linux a permission error on the copy is not taken for a network lock and tried five times', async () => {
+            const restore = pinPlatform('linux');
+            try {
+                mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+                mocks.findFirstSeries.mockResolvedValue(BATMAN);
+                vi.mocked(fs.copy).mockClear();
+                vi.mocked(fs.copy).mockRejectedValueOnce(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM', dest: '/library/comics/x.cbz' }));
+
+                expect(await Importer.importRequest('req_1')).toBe(false);
+
+                expect(fs.copy).toHaveBeenCalledTimes(1);
+                expect(writes()).toContainEqual(expect.objectContaining({ statusNote: expect.stringMatching(/permission denied.*Give that user write access/) }));
+            } finally {
+                restore();
+                mocks.findFirstSeries.mockReset();
+            }
+        });
+
+        it('a library folder Omnibus can\'t write to is named before anything moves, and the status is left alone', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            mocks.findManyLibraries.mockResolvedValue([{ id: 'lib_1', name: 'Standard Comics', path: '/library/comics', isManga: false, isDefault: true }]);
+            mocks.storedFolderWriteProblem.mockImplementation((p: string) =>
+                p === '/library/comics' ? 'Omnibus can\'t write to "/library/comics": permission denied.' : null);
+            vi.mocked(fs.copy).mockClear();
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(fs.copy).not.toHaveBeenCalled();
+            expect(writes()).toEqual([{ statusNote: expect.stringMatching(/library "Standard Comics".*can't write to "\/library\/comics"/) }]);
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('a download folder that holds no comic says so', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ activeDownloadName: 'Batman Extras' }));
+            vi.mocked(fs.statSync).mockImplementation(((p: string) => ({
+                isDirectory: () => !/\.[a-z0-9]{2,4}$/i.test(p), size: 1000000,
+            })) as unknown as typeof fs.statSync);
+            vi.mocked(fs.promises.readdir).mockResolvedValue([{ name: 'readme.txt', isDirectory: () => false }] as unknown as never);
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({ importFailures: 1, statusNote: expect.stringMatching(/no comic file.*Batman Extras.*try 1 of 3/) });
+            releaseFolderBatchMocks();
+        });
+
+        it('a RAR pack the engine couldn\'t split says so', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ activeDownloadName: 'Batman 89 Echoes Pack.cbr' }));
+            mocks.fetch
+                .mockResolvedValueOnce({ ok: true, json: async () => ({ count: 6, entries: ['a.cbz'] }) })
+                .mockRejectedValueOnce(new Error('engine crashed'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({ importFailures: 1, statusNote: expect.stringMatching(/Batman 89 Echoes Pack\.cbr.*couldn't be split into issues.*try 1 of 3/) });
+        });
+
+        it('a zip pack that can\'t be extracted says why', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ activeDownloadName: 'Batman Pack.cbz' }));
+            mocks.readZipEntryNames.mockResolvedValueOnce(['Batman 01.cbz', 'Batman 02.cbz']);
+            mocks.zipGetEntries.mockReturnValueOnce([
+                { isDirectory: false, entryName: 'Batman 01.cbz', getData: () => Buffer.from('x') },
+                { isDirectory: false, entryName: 'Batman 02.cbz', getData: () => Buffer.from('y') },
+            ]);
+            vi.mocked(fs.writeFileSync).mockImplementationOnce(() => { throw denied('/watched/Batman 01.cbz'); });
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual({ importFailures: 1, statusNote: expect.stringMatching(/Batman Pack\.cbz.*couldn't be extracted.*permission denied.*try 1 of 3/) });
+        });
+
+        it('a pack none of whose comics could be routed says why', async () => {
+            armFolderBatch(['Invincible 01.cbz', 'Invincible 02.cbz']);
+            vi.mocked(fs.move).mockRejectedValueOnce(denied('/watched/Invincible 01.cbz')).mockRejectedValueOnce(denied('/watched/Invincible 02.cbz'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            // armFolderBatch's pack is our own direct download: nothing would import it again.
+            expect(writes()).toContainEqual(expect.objectContaining({
+                status: 'STALLED', statusNote: expect.stringMatching(/none of its 2 comics could be moved into the watched folder.*permission denied/),
+            }));
+            releaseFolderBatchMocks();
+        });
+
+        it('a watched folder that can\'t be made is a failure on the request, not an error out of the import', async () => {
+            armFolderBatch(['Invincible 01.cbz', 'Invincible 02.cbz']);
+            vi.mocked(fs.ensureDir).mockRejectedValueOnce(denied('/watched'));
+
+            expect(await Importer.importRequest('req_1')).toBe(false);
+
+            expect(writes()).toContainEqual(expect.objectContaining({ statusNote: expect.stringMatching(/watched folder.*permission denied/) }));
+            releaseFolderBatchMocks();
+        });
+
+        it('an import that lands after failed tries starts the count over', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest({ importFailures: 2 }));
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(writes()).toContainEqual({ importFailures: 0 });
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('an import with no failed tries behind it writes no count', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(writes().some(d => 'importFailures' in d)).toBe(false);
+            mocks.findFirstSeries.mockReset();
+        });
+
+        // The alert hold: another open request of the same user in the volume held a single import's
+        // "available" alert, and nothing ever sent it later - one stuck request muted the volume.
+        it('the "available" alert is sent whatever else the user has open in the volume', async () => {
+            const { prisma } = await import('@/lib/db');
+            vi.mocked(prisma.request.count).mockResolvedValue(2 as never);
+            mocks.findUniqueRequest.mockResolvedValueOnce(clientRequest());
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman 01.cbz' }));
+            vi.mocked(prisma.request.count).mockResolvedValue(0 as never);
+            mocks.findFirstSeries.mockReset();
+        });
     });
 });

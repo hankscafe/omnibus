@@ -82,7 +82,11 @@ describe('requeueWithNextRelease', () => {
             { title: 'Y.cbz' },
         );
         expect(outcome).toBe('stalled');
-        expect(mocks.updateRequest).toHaveBeenCalledWith({ where: { id: 'r3' }, data: { status: 'STALLED' } });
+        // beta.022: and says why - it used to be parked with no note.
+        expect(mocks.updateRequest).toHaveBeenCalledWith({ where: { id: 'r3' }, data: {
+            status: 'STALLED',
+            statusNote: expect.stringMatching(/3 releases were tried.*the last was "Y\.cbz".*Interactive Search/),
+        } });
         expect(mocks.searchAndDownload).not.toHaveBeenCalled();
     });
 

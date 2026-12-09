@@ -28,3 +28,23 @@ export function storedFolderProblem(
         return `"${raw}" doesn't exist on the server. Check that the folder is mapped into the container in your compose file.`;
     }
 }
+
+/**
+ * Why Omnibus can't write into a folder that exists (beta.022), or null when it can. An import into a
+ * library folder owned by another user, or on a volume mounted read-only, used to fail deep in the copy
+ * with a bare EACCES. Anything other than a refusal (the folder vanished in between) is left to the
+ * write itself to report.
+ */
+export function storedFolderWriteProblem(folder: string): string | null {
+    try {
+        fs.accessSync(folder, fs.constants.W_OK);
+        return null;
+    } catch (e) {
+        const code = (e as { code?: unknown } | null)?.code;
+        if (code === 'EACCES' || code === 'EPERM') {
+            return `Omnibus can't write to "${folder}": permission denied. Give the user Omnibus runs as (in Docker, the user the container runs as) write access to it.`;
+        }
+        if (code === 'EROFS') return `"${folder}" is on a read-only file system: mount it writable.`;
+        return null;
+    }
+}

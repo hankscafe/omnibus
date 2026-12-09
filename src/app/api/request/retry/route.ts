@@ -52,6 +52,18 @@ export async function POST(request: NextRequest) {
         }
         // -----------------------------
 
+        // beta.022: a download client's finished download whose import was stopped after failing (a
+        // permission problem, a full disk: importer.ts recordImportFailure) is imported again, not
+        // searched for again - it is done and still in the client. Back to DOWNLOADING with the count
+        // started over: the download check imports it within a minute, as it did the first time. A
+        // stall of any other kind (three releases tried, a file that never turned up) is searched again.
+        if (req.status === 'STALLED' && (req.importFailures ?? 0) > 0 && req.downloadLink
+            && !req.downloadLink.startsWith('http') && req.downloadLink !== 'PENDING_MATCH') {
+            await prisma.request.update({ where: { id }, data: { status: 'DOWNLOADING', retryCount: 0, importFailures: 0 } });
+            Logger.log(`[Retry] "${req.activeDownloadName || id}": its finished download is imported again at the next download check.`, 'info');
+            return NextResponse.json({ success: true, message: 'The finished download is imported again at the next download check, within a minute.' });
+        }
+
         const settings = await prisma.systemSetting.findMany();
         const config = Object.fromEntries(settings.map(s => [s.key, s.value]));
         const safeTitle = (req.activeDownloadName || "comic").replace(/[<>:"/\\|?*]/g, ' - ').replace(/\s+/g, ' ').trim();

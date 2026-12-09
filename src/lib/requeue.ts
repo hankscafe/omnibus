@@ -53,7 +53,11 @@ export async function requeueWithNextRelease(
     const label = req.activeDownloadName || req.id;
     if (!opts.byAdmin && (req.retryCount || 0) >= MAX_RETRIES) {
         Logger.log(`[Requeue] Request "${label}" failed ${MAX_RETRIES} times. Marking as STALLED.`, 'error');
-        await prisma.request.update({ where: { id: req.id }, data: { status: 'STALLED' } });
+        // beta.022: say why - it used to be parked with no note.
+        await prisma.request.update({ where: { id: req.id }, data: {
+            status: 'STALLED',
+            statusNote: `${MAX_RETRIES} releases were tried and none could be used; the last was "${blocked.title || label}". Pick one with Interactive Search, or use Retry to search again.`,
+        } });
         return 'stalled';
     }
 

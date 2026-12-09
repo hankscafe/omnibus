@@ -25,6 +25,15 @@ export function withStatusNoteRule<T>(data: T): WithNote<T> {
     return out as WithNote<T>;
 }
 
+// beta.022: Request.importFailures counts the failed imports of the download a request has (importer.ts).
+// A write that points the request at another download - a new downloadLink - without a count of its own
+// starts it over: those failures were the old download's. Applied by db.ts beside the note rule.
+export function withImportCountRule<T>(data: T): T & { importFailures?: number } {
+    if (!data || typeof data !== 'object') return data as T & { importFailures?: number };
+    if ('downloadLink' in data && !('importFailures' in data)) return { ...data, importFailures: 0 };
+    return data as T & { importFailures?: number };
+}
+
 /** A reason written for an alert (Markdown bold for Discord) as a plain note; null when there is none. */
 export function plainNote(text: string | null | undefined): string | null {
     const plain = (text ?? '').replace(/\*\*/g, '').trim();

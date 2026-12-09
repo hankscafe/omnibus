@@ -3,7 +3,7 @@
 // written with: any write that changes the status without a note of its own clears it (db.ts applies
 // this to every request write), so a request that moves on never carries a stale reason.
 import { describe, it, expect } from 'vitest';
-import { withStatusNoteRule, plainNote } from '@/lib/status-note';
+import { withImportCountRule, withStatusNoteRule, plainNote } from '@/lib/status-note';
 
 describe('statusNote rule', () => {
     it('clears the note when a write changes the status without one', () => {
@@ -29,6 +29,23 @@ describe('statusNote rule', () => {
 
     it('clears the stamp with a note set to null', () => {
         expect(withStatusNoteRule({ statusNote: null })).toEqual({ statusNote: null, statusNoteAt: null });
+    });
+});
+
+// beta.022: the failed imports a request counts are its download's.
+describe('import count rule', () => {
+    it('starts the count over when a write points the request at another download', () => {
+        expect(withImportCountRule({ downloadLink: 'hash_2', status: 'DOWNLOADING' })).toEqual({ downloadLink: 'hash_2', status: 'DOWNLOADING', importFailures: 0 });
+        expect(withImportCountRule({ downloadLink: null })).toEqual({ downloadLink: null, importFailures: 0 });
+    });
+
+    it('keeps a count the write sets itself', () => {
+        expect(withImportCountRule({ downloadLink: 'hash_2', importFailures: 2 })).toEqual({ downloadLink: 'hash_2', importFailures: 2 });
+    });
+
+    it('leaves a write that keeps the download alone', () => {
+        expect(withImportCountRule({ status: 'STALLED', retryCount: 3 })).toEqual({ status: 'STALLED', retryCount: 3 });
+        expect(withImportCountRule(undefined)).toBeUndefined();
     });
 });
 

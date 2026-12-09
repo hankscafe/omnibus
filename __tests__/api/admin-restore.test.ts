@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
         systemSetting: { upsert: vi.fn() },
         library: { upsert: vi.fn() },
         downloadClient: { upsert: vi.fn() },
+        series: { upsert: vi.fn() },
+        issue: { upsert: vi.fn() },
     },
 }));
 
@@ -87,6 +89,89 @@ describe('Backup restore: the folders it brings back', () => {
         expect(upsertedRow(mocks.tx.library, 'lib_1')).toMatchObject({ create: { path: 'C:\\Comics' } });
         // An empty Download Scan Root or an unmapped client isn't a problem (Settings allows both).
         expect(mocks.storedFolderProblem).not.toHaveBeenCalledWith(null, expect.anything());
+    });
+
+    // beta.022: series folders and issue files from another layout point outside every library and
+    // can't be opened; the restore only checked the Root Paths.
+    it('counts the series folders and issue files that point outside every library, with an example', async () => {
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: '/data/comics' }],
+            series: [
+                { id: 's1', folderPath: 'C:\\Comics\\Batman (2016)' },
+                { id: 's2', folderPath: '/data/comics/DC/Superman (2018)' },
+            ],
+            issues: [
+                { id: 'i1', filePath: 'C:\\Comics\\Batman (2016)\\Batman 001.cbz' },
+                { id: 'i2', filePath: 'C:\\Comics\\Batman (2016)\\Batman 002.cbz' },
+                { id: 'i3', filePath: '/data/comics/DC/Superman (2018)/Superman 001.cbz' },
+                { id: 'i4', filePath: null },
+            ],
+        });
+
+        expect(res.status).toBe(200);
+        expect((await res.json()).warnings).toEqual([
+            '1 series folder and 2 issue files point outside every library\'s Root Path, for example "C:\\Comics\\Batman (2016)". They can\'t be opened from there: once the Root Paths are right, a library scan finds the files in the libraries.',
+        ]);
+        // Restored all the same.
+        expect(mocks.tx.issue.upsert).toHaveBeenCalledTimes(4);
+    });
+
+    it('says nothing of paths under a Root Path that is itself wrong: its own warning covers them', async () => {
+        mocks.storedFolderProblem.mockImplementation((p: string) => (p === 'C:\\Comics' ? '"C:\\Comics" is a Windows path.' : null));
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: 'C:\\Comics' }],
+            series: [{ id: 's1', folderPath: 'C:\\Comics\\Batman (2016)' }],
+            issues: [{ id: 'i1', filePath: 'C:\\Comics\\Batman (2016)\\Batman 001.cbz' }],
+        });
+
+        expect((await res.json()).warnings).toEqual(['Root Path of library "Comics": "C:\\Comics" is a Windows path.']);
+    });
+
+    it('takes a series folder that is a Root Path itself as in its library', async () => {
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: '/data/comics' }],
+            series: [{ id: 's1', folderPath: '/data/comics' }],
+        });
+
+        expect((await res.json()).warnings).toEqual([]);
+    });
+
+    it('names an issue file as the example when no series folder is outside', async () => {
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: '/data/comics' }],
+            series: [{ id: 's1', folderPath: '/data/comics/Batman (2016)' }],
+            issues: [{ id: 'i1', filePath: '/old/Batman (2016)/Batman 001.cbz' }],
+        });
+
+        expect((await res.json()).warnings).toEqual([expect.stringMatching(/^1 issue file points outside .*for example "\/old\/Batman \(2016\)\/Batman 001\.cbz"/)]);
+    });
+
+    it('takes a folder beside a Root Path that starts with its name as outside it', async () => {
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: '/data/comics' }],
+            series: [{ id: 's1', folderPath: '/data/comics-old/Batman (2016)' }],
+        });
+
+        expect((await res.json()).warnings).toEqual([expect.stringMatching(/^1 series folder points outside/)]);
+    });
+
+    it('counts nothing when the backup has no libraries to compare with', async () => {
+        const res = await restore({
+            series: [{ id: 's1', folderPath: '/somewhere/Batman (2016)' }],
+            issues: [{ id: 'i1', filePath: '/somewhere/Batman (2016)/Batman 001.cbz' }],
+        });
+
+        expect((await res.json()).warnings).toEqual([]);
+    });
+
+    it('takes a folder spelled differently (trailing slash, case) as under its Root Path', async () => {
+        const res = await restore({
+            libraries: [{ id: 'lib_1', name: 'Comics', path: '/Data/Comics/' }],
+            series: [{ id: 's1', folderPath: '/data/comics/DC/Batman (2016)/' }],
+            issues: [{ id: 'i1', filePath: '/data/comics/DC/Batman (2016)/Batman 001.cbz' }],
+        });
+
+        expect((await res.json()).warnings).toEqual([]);
     });
 
     it('answers with no warnings when every restored folder is usable', async () => {

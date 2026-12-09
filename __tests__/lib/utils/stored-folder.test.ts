@@ -8,7 +8,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { storedFolderProblem } from '@/lib/utils/stored-folder';
+import { storedFolderProblem, storedFolderWriteProblem } from '@/lib/utils/stored-folder';
+import { vi } from 'vitest';
 import { pinPlatform } from '../../helpers/platform';
 
 let dir: string;
@@ -55,5 +56,42 @@ describe('storedFolderProblem', () => {
         } finally {
             restore();
         }
+    });
+});
+
+// beta.022: a folder that exists but can't be written to (another user's, a read-only volume) used to
+// fail deep in an import's copy with a bare EACCES.
+describe('storedFolderWriteProblem', () => {
+    const refused = (code: string) => vi.spyOn(fs, 'accessSync').mockImplementation(() => {
+        throw Object.assign(new Error(code), { code });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('accepts a folder Omnibus can write to', () => {
+        expect(storedFolderWriteProblem(dir)).toBeNull();
+    });
+
+    it('asks for write access, by permission refusal', () => {
+        for (const code of ['EACCES', 'EPERM']) {
+            refused(code);
+            expect(storedFolderWriteProblem('/data/comics')).toMatch(/can't write to "\/data\/comics": permission denied/);
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('names a read-only file system', () => {
+        refused('EROFS');
+        expect(storedFolderWriteProblem('/data/comics')).toMatch(/read-only file system/);
+    });
+
+    it('leaves anything else to the write itself', () => {
+        refused('ENOENT');
+        expect(storedFolderWriteProblem('/data/comics')).toBeNull();
+    });
+
+    it('asks for write access, not just a look', () => {
+        const spy = vi.spyOn(fs, 'accessSync');
+        storedFolderWriteProblem(dir);
+        expect(spy).toHaveBeenCalledWith(dir, fs.constants.W_OK);
     });
 });

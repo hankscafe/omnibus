@@ -41,6 +41,7 @@ import { requestNameFor, requestLaneFor } from "@/lib/utils/request-name"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
 import { dialogBookTypePayload, dialogChoice } from "@/lib/book-type"
 import { RefreshMetadataButton } from "@/components/refresh-metadata-button"
+import { RefillBlanksButton } from "@/components/refill-blanks-button"
 import type { AdminConfigResponse } from '@/types/api/config';
 import type { SeriesReply, SeriesIssue, OwnedSeriesIssue, CoveredIssue, DuplicateGroup } from '@/types/api/series';
 import type { LibraryIssueDetail, LibraryIssueDetailReply } from '@/types/api/library-issue';
@@ -1495,6 +1496,9 @@ function SeriesContent() {
                                 folderPath={folderPath}
                             />
                         )}
+
+                        {/* beta.031: fills blank fields from the files, then Inker/Editor/Translator from Metron; keeps every lock. */}
+                        {isAdmin && seriesInfo.id && <RefillBlanksButton seriesId={seriesInfo.id} />}
 
                         {isAdmin && (
                             <Button 

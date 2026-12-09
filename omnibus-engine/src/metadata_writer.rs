@@ -24,6 +24,25 @@ pub(crate) fn writes_comicinfo(setting: Option<&str>, asked: Option<bool>) -> bo
     asked.unwrap_or(setting != Some("false"))
 }
 
+/// Rewrites these issues' ComicInfo.xml through the usual embed when "Write metadata to ComicInfo.xml"
+/// is on (no setting = on), like every automatic write: (written, failed). None when it is off or
+/// there are none. Used by the #271 repair (scanner.rs) and Refill Blank Fields (refill.rs).
+pub(crate) async fn embed_issues_when_writing(db: &Db, issue_ids: Vec<String>) -> Option<anyhow::Result<(usize, usize)>> {
+    if issue_ids.is_empty() {
+        return None;
+    }
+    let setting: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'metadata_write_comicinfo'"#)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten();
+    if !writes_comicinfo(setting.as_deref(), None) {
+        return None;
+    }
+    let job = process_embed_job(db.clone(), EmbedRequest { series_id: None, issue_ids: Some(issue_ids) }).await;
+    Some(job.map(|(ok, fail, _)| (ok.max(0) as usize, fail.max(0) as usize)))
+}
+
 /// #251: what a metadata sync does to a series' files once its rows are refreshed - the full
 /// ComicInfo.xml embed (which writes series.json too), or, with ComicInfo writing off, series.json
 /// alone: it is its own setting, and it used to ride only inside the embed loop. Returns the embed

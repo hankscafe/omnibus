@@ -32,6 +32,7 @@ mod renamer;
 mod secret_crypto;
 mod server_paths;
 mod walk;
+mod refill;
 
 use axum::{routing::{get, post}, Router, Json, extract::{State, Request}, http::{StatusCode, header}, middleware::{self, Next}, response::Response};
 use serde::{Deserialize, Serialize};
@@ -850,6 +851,7 @@ async fn run(db_url: String, db_connections: u32) -> anyhow::Result<()> {
         .route("/api/metadata/embed", post(handle_metadata_embed))
         .route("/api/metadata/export-series-json", post(handle_export_series_json))
         .route("/api/metadata/attach-sync", post(handle_attach_sync))
+        .route("/api/metadata/refill-blanks", post(handle_refill_blanks))
         .route("/api/discover/sync", post(handle_discover_sync))
         .route("/api/discover/for-you", post(handle_for_you_sync))
         .route("/api/monitor/sync", post(handle_monitor_sync))
@@ -1735,6 +1737,30 @@ async fn handle_export_series_json(
     let (exported, total) = metadata_writer::run_series_json_export(&state.db, payload.series_ids).await;
     log::info!("series.json export complete. Wrote {} of {} series folders.", exported, total);
     Json(serde_json::json!({ "exported": exported, "total": total }))
+}
+
+#[derive(serde::Deserialize)]
+struct RefillBlanksRequest {
+    series_id: String,
+}
+
+/// beta.031 (item 30): a series' Refill Blank Fields (refill.rs). SYNCHRONOUS like attach-sync, so the
+/// button reports what it filled; the Metron half is the series' locked Metron issues missing a credit.
+async fn handle_refill_blanks(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RefillBlanksRequest>,
+) -> Json<serde_json::Value> {
+    let auth = metadata::metron_auth(&state.db.pool).await;
+    let client = reqwest::Client::new();
+    let base = scanner::metron_base_url();
+    let metron = auth.as_ref().map(|auth| refill::MetronAccess { client: &client, auth, base: &base });
+    match refill::refill_blank_fields(&state.db, &payload.series_id, metron).await {
+        Ok(summary) => Json(serde_json::json!({ "ok": true, "summary": summary })),
+        Err(e) => {
+            log::error!("❌ Refill Blank Fields failed for series {}: {:?}", payload.series_id, e);
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() }))
+        }
+    }
 }
 
 /// #203 Phase 1: import/refresh an attached volume's issues. SYNCHRONOUS on purpose — the attach

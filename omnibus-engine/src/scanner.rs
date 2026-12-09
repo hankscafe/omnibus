@@ -557,7 +557,7 @@ fn further_progress(a: (i64, bool), b: (i64, bool)) -> bool {
 /// list tags become JSON array strings; absent/empty fields stay None — never a literal '[]' — so
 /// the provider syncs' fill/never-clobber policies treat them as blanks to fill.
 #[derive(Default)]
-struct IssueFileMeta {
+pub(crate) struct IssueFileMeta {
     name: Option<String>,
     description: Option<String>,
     release_date: Option<String>,
@@ -991,22 +991,14 @@ pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> Vec<Str
 /// "Write metadata to ComicInfo.xml" on, the run rows' files are rewritten now; with it off they are
 /// left as they are, as every automatic write is.
 async fn reembed_repaired(db: &Db, run_ids: Vec<String>) {
-    if run_ids.is_empty() {
-        return;
-    }
-    let setting: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'metadata_write_comicinfo'"#)
-        .fetch_optional(&db.pool)
-        .await
-        .ok()
-        .flatten();
-    if !crate::metadata_writer::writes_comicinfo(setting.as_deref(), None) {
-        log::info!("[Scan] #271: ComicInfo.xml writing is off, so the {} repaired file(s) keep their old ComicInfo.xml (it still says Annual) until it is written.", run_ids.len());
-        return;
-    }
     let n = run_ids.len();
-    match crate::metadata_writer::process_embed_job(db.clone(), crate::metadata_writer::EmbedRequest { series_id: None, issue_ids: Some(run_ids) }).await {
-        Ok((ok, fail, _)) => log::info!("[Scan] #271: rewrote the ComicInfo.xml of {} of {} repaired file(s) as the run's ({} failed).", ok, n, fail),
-        Err(e) => log::warn!("[Scan] #271: the repaired files' ComicInfo.xml couldn't be rewritten: {:?}", e),
+    if n == 0 {
+        return;
+    }
+    match crate::metadata_writer::embed_issues_when_writing(db, run_ids).await {
+        None => log::info!("[Scan] #271: ComicInfo.xml writing is off, so the {} repaired file(s) keep their old ComicInfo.xml (it still says Annual) until it is written.", n),
+        Some(Ok((ok, fail))) => log::info!("[Scan] #271: rewrote the ComicInfo.xml of {} of {} repaired file(s) as the run's ({} failed).", ok, n, fail),
+        Some(Err(e)) => log::warn!("[Scan] #271: the repaired files' ComicInfo.xml couldn't be rewritten: {:?}", e),
     }
 }
 
@@ -1360,7 +1352,7 @@ async fn resolution_cache_set(key: String, value: i32) {
 fn cv_base_url() -> String {
     std::env::var("OMNIBUS_CV_BASE_URL").unwrap_or_else(|_| "https://comicvine.gamespot.com".to_string())
 }
-fn metron_base_url() -> String {
+pub(crate) fn metron_base_url() -> String {
     std::env::var("OMNIBUS_METRON_BASE_URL").unwrap_or_else(|_| "https://metron.cloud".to_string())
 }
 
@@ -1858,7 +1850,7 @@ async fn exec_issue_insert(
 
 /// Whether a parsed file offered ANY narrative value worth writing (guards the 5I heal from
 /// issuing no-op UPDATEs for files that carry no ComicInfo).
-fn issue_file_meta_has_any(fm: &IssueFileMeta) -> bool {
+pub(crate) fn issue_file_meta_has_any(fm: &IssueFileMeta) -> bool {
     fm.name.is_some() || fm.description.is_some() || fm.release_date.is_some()
         || fm.genres.is_some() || fm.writers.is_some() || fm.artists.is_some()
         || fm.cover_artists.is_some() || fm.colorists.is_some() || fm.letterers.is_some()
@@ -1918,6 +1910,46 @@ fn bare_issue_fill_sql(bw: &str, now: &str) -> String {
     )
 }
 
+/// A file's own ComicInfo values as the scan reads them (None: no file, or no ComicInfo.xml).
+pub(crate) fn file_meta_of(path: &Path) -> Option<IssueFileMeta> {
+    parse_comic_info(path).map(|info| issue_file_meta(Some(&info)))
+}
+
+/// One row's fill-blank write from its file (bare_issue_fill_sql, bound): the 5I heal's, and
+/// (beta.031) the Refill Blank Fields button's (refill.rs).
+pub(crate) fn bare_fill_query<'q>(db: &Db, fm: &'q IssueFileMeta, iid: &'q str) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments> {
+    let bw = match fm.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
+    sqlx::query(sqlx::AssertSqlSafe(bare_issue_fill_sql(bw, db.now_expr())))
+        .bind(&fm.name)
+        .bind(&fm.description)
+        .bind(&fm.release_date)
+        .bind(&fm.genres)
+        .bind(&fm.writers)
+        .bind(&fm.artists)
+        .bind(&fm.cover_artists)
+        .bind(&fm.colorists)
+        .bind(&fm.letterers)
+        .bind(&fm.characters)
+        .bind(&fm.teams)
+        .bind(&fm.locations)
+        .bind(&fm.story_arcs)
+        .bind(&fm.inker)
+        .bind(&fm.editor)
+        .bind(&fm.translator)
+        .bind(&fm.tags)
+        .bind(&fm.main_character_or_team)
+        .bind(&fm.alternate_series)
+        .bind(&fm.alternate_number)
+        .bind(fm.alternate_count)
+        .bind(&fm.story_arc_number)
+        .bind(&fm.gtin)
+        .bind(&fm.notes)
+        .bind(&fm.scan_information)
+        .bind(&fm.review)
+        .bind(fm.community_rating)
+        .bind(iid)
+}
+
 /// 5I (#203 field report): rows born OUTSIDE the scanner — the Node series-page reconciler
 /// registers newly-seen files as bare number+domain+file rows — never met their file's ComicInfo,
 /// so an annual's own title/synopsis/credits stayed invisible and views fell back to series
@@ -1971,37 +2003,7 @@ async fn heal_bare_issue_rows(db: &Db, library_id: &str, scan_workers: usize) ->
         let mut n = 0;
         let mut broken = false;
         for (iid, fm) in chunk {
-            let bw = match fm.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-            match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(bare_issue_fill_sql(bw, db.now_expr())))
-                .bind(&fm.name)
-                .bind(&fm.description)
-                .bind(&fm.release_date)
-                .bind(&fm.genres)
-                .bind(&fm.writers)
-                .bind(&fm.artists)
-                .bind(&fm.cover_artists)
-                .bind(&fm.colorists)
-                .bind(&fm.letterers)
-                .bind(&fm.characters)
-                .bind(&fm.teams)
-                .bind(&fm.locations)
-                .bind(&fm.story_arcs)
-                .bind(&fm.inker)
-                .bind(&fm.editor)
-                .bind(&fm.translator)
-                .bind(&fm.tags)
-                .bind(&fm.main_character_or_team)
-                .bind(&fm.alternate_series)
-                .bind(&fm.alternate_number)
-                .bind(fm.alternate_count)
-                .bind(&fm.story_arc_number)
-                .bind(&fm.gtin)
-                .bind(&fm.notes)
-                .bind(&fm.scan_information)
-                .bind(&fm.review)
-                .bind(fm.community_rating)
-                .bind(iid)
-                .execute(c))
+            match in_savepoint!(tx, |c| bare_fill_query(db, fm, iid).execute(c))
             {
                 Some(Ok(_)) => n += 1,
                 Some(Err(_)) => {}

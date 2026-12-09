@@ -16,7 +16,7 @@ use crate::db::Db;
 use crate::metadata::{
     cv_issue_credits, is_same_issue, json_num_string, merge_credit_json,
     metron_auth, metron_fetch, metron_issue_credits, metron_issue_name, next_match_state,
-    parse_date_ms, prefer_existing, resolve_synced_name,
+    parse_date_ms, prefer_existing, resolve_synced_name, synced_release_date,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -341,7 +341,7 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
                       CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata",
                       CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover",
                       writers, artists, "coverArtists", colorists, letterers, characters, teams, locations,
-                      inker, editor, translator, "coversIssues"
+                      inker, editor, translator, "filePath", "coversIssues"
                FROM "Issue" WHERE "attachedVolumeId" = $1 AND "metadataId" = $2 AND "seriesId" = $3"#,
         )
         .bind(attachment_id)
@@ -406,7 +406,11 @@ async fn apply_lane(db: &Db, lane: &Lane<'_>, volume: &LaneVolume, issues: &[Lan
 
         let name_val = resolve_synced_name(col("name"), issue.name.clone(), &issue.number, locked, file_priority);
         let desc_val = prefer_existing(col("description"), issue.description.clone(), locked, file_priority);
-        let release_val = if locked { col("releaseDate") } else { issue.release_date.clone() };
+        // beta.026: the sync's rule (metadata::synced_release_date): a locked book keeps its date; with
+        // file_metadata_priority on, a book with a file keeps its own (its ComicInfo cover date) and the
+        // provider only fills a blank; a skeleton takes the provider's, so it moves on the calendar.
+        let has_file = col("filePath").is_some_and(|p| !p.trim().is_empty());
+        let release_val = synced_release_date(col("releaseDate"), issue.release_date.clone(), locked, file_priority, has_file);
         let cover_val = if has_custom_cover { col("coverUrl") } else { issue.cover_url.clone() };
         let match_state_val = next_match_state(col("matchState"));
         let c = &issue.credits;
@@ -580,7 +584,7 @@ async fn find_unbound_by_id(
                   CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata",
                   CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover",
                   writers, artists, "coverArtists", colorists, letterers, characters, teams, locations,
-                  inker, editor, translator, "coversIssues"
+                  inker, editor, translator, "filePath", "coversIssues"
            FROM "Issue"
            WHERE "seriesId" = $1 AND "isAnnual" = true AND "attachedVolumeId" IS NULL
              AND "metadataId" = $2 AND "metadataSource" = $3"#,
@@ -601,7 +605,7 @@ async fn find_claim_candidate(db: &Db, series_id: &str, number: &str) -> anyhow:
                   CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata",
                   CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover",
                   writers, artists, "coverArtists", colorists, letterers, characters, teams, locations,
-                  inker, editor, translator, "coversIssues"
+                  inker, editor, translator, "filePath", "coversIssues"
            FROM "Issue"
            WHERE "seriesId" = $1 AND "isAnnual" = true AND "attachedVolumeId" IS NULL AND "filePath" IS NOT NULL"#,
     )
@@ -1434,5 +1438,61 @@ mod tests {
         let adopted: (String, Option<String>) = sqlx::query(r#"SELECT "seriesId", "attachedVolumeId" FROM "Issue" WHERE id = 'adopted'"#)
             .fetch_one(&db.pool).await.map(|r| (r.get("seriesId"), r.get("attachedVolumeId"))).unwrap();
         assert_eq!(adopted, ("child".to_string(), Some("att".to_string())), "untouched here — prepare_lane is what unbinds it");
+    }
+
+    // beta.026: a lane sync writes a book's release date by the sync's rule - it used to take the
+    // provider's for every unlocked book, filed or not.
+    async fn dated_lane(tag: &str) -> Db {
+        let db = fixture_prisma(tag).await;
+        seed_absolute_batman(&db, false).await;
+        add_issue(&db, "filed", "parent", "1", "9200001", Some("/c/DC Comics/Absolute Batman (2024)/Absolute Batman Vol. 001 (2025).cbz"), Some("att")).await;
+        add_issue(&db, "skeleton", "parent", "2", "9200002", None, Some("att")).await;
+        add_issue(&db, "locked", "parent", "3", "9200003", None, Some("att")).await;
+        for (id, date) in [("filed", "2025-06-30"), ("skeleton", "2025-07-01"), ("locked", "2025-07-02")] {
+            sqlx::query(r#"UPDATE "Issue" SET "releaseDate" = $1 WHERE id = $2"#).bind(date).bind(id).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"UPDATE "Issue" SET "hasCustomMetadata" = true WHERE id = 'locked'"#).execute(&db.pool).await.unwrap();
+        db
+    }
+
+    fn dated(id: &str, number: &str, date: &str) -> LaneIssue {
+        LaneIssue { release_date: Some(date.to_string()), ..lane_issue(id, number) }
+    }
+
+    async fn lane_dates(db: &Db) -> Vec<(String, Option<String>)> {
+        sqlx::query(r#"SELECT id, "releaseDate" FROM "Issue" ORDER BY id"#)
+            .fetch_all(&db.pool).await.unwrap()
+            .iter().map(|r| (r.get("id"), r.get("releaseDate"))).collect()
+    }
+
+    #[tokio::test]
+    async fn a_lane_sync_keeps_a_filed_books_own_date_and_moves_a_skeletons() {
+        let db = dated_lane("dates_priority").await;
+        let lane = Lane { file_priority: true, ..lane(false) };
+
+        apply_lane(&db, &lane, &LaneVolume::default(), &[
+            dated("9200001", "1", "2025-05-14"), dated("9200002", "2", "2025-08-20"), dated("9200003", "3", "2025-08-27"),
+        ]).await.unwrap();
+
+        assert_eq!(lane_dates(&db).await, vec![
+            ("filed".to_string(), Some("2025-06-30".to_string())),
+            ("locked".to_string(), Some("2025-07-02".to_string())),
+            ("skeleton".to_string(), Some("2025-08-20".to_string())),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn with_file_priority_off_a_lane_sync_dates_a_filed_book_as_before() {
+        let db = dated_lane("dates_open").await;
+
+        apply_lane(&db, &lane(false), &LaneVolume::default(), &[
+            dated("9200001", "1", "2025-05-14"), dated("9200002", "2", "2025-08-20"), dated("9200003", "3", "2025-08-27"),
+        ]).await.unwrap();
+
+        assert_eq!(lane_dates(&db).await, vec![
+            ("filed".to_string(), Some("2025-05-14".to_string())),
+            ("locked".to_string(), Some("2025-07-02".to_string())),
+            ("skeleton".to_string(), Some("2025-08-20".to_string())),
+        ]);
     }
 }

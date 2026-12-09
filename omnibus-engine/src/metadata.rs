@@ -165,6 +165,15 @@ async fn stamp_credits_synced_in(tx: &mut sqlx::Transaction<'_, sqlx::Any>, db: 
 /// book, a Refresh then "updated" the row inside the other series, and absorbing that series found
 /// the row as its own twin (delete, then update → "Record to update not found").
 /// Twin of the Node adoption lookups in metadata-fetcher.ts.
+/// beta.026: the columns of a row a ComicVine sync pairs an issue with - one of the series' own, or
+/// another series' it heals (cross_series_candidates). One list for both: the cross-series lookups had
+/// their own, without "filePath", so a filed issue found there read as a placeholder and the provider's
+/// date replaced its own (synced_release_date's "has a file" half).
+pub(crate) const CV_TARGET_COLUMNS: &str = r#"id, number, "seriesId", "metadataId", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", name, "releaseDate", genres, description, CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", "coverUrl", "matchState", writers, artists, "coverArtists", colorists, letterers, characters, teams, locations, "filePath""#;
+/// The same for a Metron sync. Its cross-series list also lacked "hasCustomCover" and "coverUrl": a
+/// custom cover set in the Smart Matcher on a row found there was replaced by Metron's.
+pub(crate) const METRON_TARGET_COLUMNS: &str = r#"id, number, "seriesId", "metadataId", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", name, "releaseDate", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", "coverUrl", "matchState", genres, "filePath""#;
+
 pub(crate) async fn cross_series_candidates(db: &Db, series_id: &str, source: &str, columns: &str, ids: &[String]) -> anyhow::Result<Vec<sqlx::any::AnyRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -1241,7 +1250,7 @@ async fn fetch_comicvine(
         let existing_issues = run_rows(
             db,
             series_id,
-            r#"id, number, "metadataId", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", name, "releaseDate", genres, description, CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", "coverUrl", "matchState", writers, artists, "coverArtists", colorists, letterers, characters, teams, locations, "filePath""#,
+            CV_TARGET_COLUMNS,
         )
         .await?;
 
@@ -1263,7 +1272,7 @@ async fn fetch_comicvine(
         let mut by_cv: std::collections::HashMap<String, sqlx::any::AnyRow> = std::collections::HashMap::new();
         let rows = cross_series_candidates(
             db, series_id, "COMICVINE",
-            r#"id, number, "seriesId", name, "releaseDate", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", genres, description, "metadataId", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", "coverUrl", "matchState", writers, artists, "coverArtists", colorists, letterers, characters, teams, locations"#,
+            CV_TARGET_COLUMNS,
             &page_cv_ids,
         ).await?;
         for row in rows {
@@ -1728,7 +1737,7 @@ async fn fetch_metron(
     let existing_issues = run_rows(
         db,
         series_id,
-        r#"id, number, "metadataId", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", name, "releaseDate", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", "coverUrl", "matchState", genres, "filePath""#,
+        METRON_TARGET_COLUMNS,
     )
     .await?;
 
@@ -1747,7 +1756,7 @@ async fn fetch_metron(
     let mut by_meta: std::collections::HashMap<String, sqlx::any::AnyRow> = std::collections::HashMap::new();
     let rows = cross_series_candidates(
         db, series_id, "METRON",
-        r#"id, number, name, "releaseDate", CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", "metadataId", "matchState", genres"#,
+        METRON_TARGET_COLUMNS,
         &all_meta_ids,
     ).await?;
     for row in rows {
@@ -4165,5 +4174,32 @@ mod tests {
             .execute(&pool).await.unwrap();
         assert_eq!(series_row(&pool, "legacy").await,
             (s("Name"), s("Pub"), Some(2001), s("desc"), s("cover"), s("Ended"), s("uni"), s("remote"), s("[\"g\"]"), s("TPB"), s("METRON")));
+    }
+
+    // beta.026: a row a sync finds in another series (a heal) is read with the same columns as one
+    // of its own - its file (the release-date guard) and its custom cover included.
+    #[tokio::test]
+    async fn a_row_found_in_another_series_reads_its_file_and_its_custom_cover() {
+        let db = Db::connect("sqlite::memory:", 1).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, number TEXT, "metadataId" TEXT, "metadataSource" TEXT,
+            "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, "hasCustomMetadata" BOOLEAN NOT NULL DEFAULT false,
+            "hasCustomCover" BOOLEAN NOT NULL DEFAULT false, name TEXT, "releaseDate" TEXT, genres TEXT, description TEXT, "coverUrl" TEXT,
+            "matchState" TEXT, writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT, characters TEXT,
+            teams TEXT, locations TEXT, "filePath" TEXT)"#).execute(&db.pool).await.unwrap();
+        for (id, source) in [("cv_row", "COMICVINE"), ("metron_row", "METRON")] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, "metadataId", "metadataSource", "hasCustomCover", "coverUrl", "releaseDate", "filePath")
+                VALUES ($1, 'other', '7', '900', $2, true, 'custom.jpg', '2017-06-30', '/lib/Saga 007.cbz')"#)
+                .bind(id).bind(source).execute(&db.pool).await.unwrap();
+        }
+
+        for (source, columns) in [("COMICVINE", CV_TARGET_COLUMNS), ("METRON", METRON_TARGET_COLUMNS)] {
+            let rows = cross_series_candidates(&db, "this", source, columns, &["900".to_string()]).await.unwrap();
+            assert_eq!(rows.len(), 1, "{source}");
+            let row = &rows[0];
+            assert_eq!(row.try_get::<Option<String>, _>("filePath").unwrap().as_deref(), Some("/lib/Saga 007.cbz"), "{source}");
+            assert_eq!(row.try_get::<i64, _>("hasCustomCover").unwrap(), 1, "{source}");
+            assert_eq!(row.try_get::<Option<String>, _>("coverUrl").unwrap().as_deref(), Some("custom.jpg"), "{source}");
+            assert_eq!(row.try_get::<Option<String>, _>("releaseDate").unwrap().as_deref(), Some("2017-06-30"), "{source}");
+        }
     }
 }

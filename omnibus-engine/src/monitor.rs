@@ -524,9 +524,23 @@ async fn insert_skeleton(
     }
 }
 
-async fn update_skeleton_release_date(db: &Db, issue_id: &str, release_date: &str) {
-    let _ = sqlx::query(r#"UPDATE "Issue" SET "releaseDate" = $1 WHERE id = $2"#)
-        .bind(release_date).bind(issue_id).execute(&db.pool).await;
+/// Moves the release date of a row the monitor found for an issue. beta.026: by the sync's rule
+/// (metadata::synced_release_date), in the UPDATE itself: a hand-edited row keeps its date, and with
+/// file_metadata_priority on a row with a file keeps its own non-empty date (the cover date read from
+/// its ComicInfo.xml). Phase 1 finds a row by number whether it has a file or not, and wrote over a
+/// filed issue's date on every run. Returns whether the date was written.
+async fn update_skeleton_release_date(db: &Db, issue_id: &str, release_date: &str) -> bool {
+    let file_priority = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = 'file_metadata_priority'"#)
+        .fetch_optional(&db.pool).await.ok().flatten().as_deref() == Some("true");
+    let keep_filed = if file_priority {
+        r#" AND ("filePath" IS NULL OR TRIM("filePath") = '' OR "releaseDate" IS NULL OR TRIM("releaseDate") = '')"#
+    } else {
+        ""
+    };
+    let sql = format!(r#"UPDATE "Issue" SET "releaseDate" = $1 WHERE id = $2 AND CAST("hasCustomMetadata" AS INTEGER) = 0{keep_filed}"#);
+    sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(release_date).bind(issue_id).execute(&db.pool).await
+        .is_ok_and(|r| r.rows_affected() > 0)
 }
 
 /// Loads every Series + its issues into memory (parity with `findMany({ include: { issues } })`),
@@ -940,8 +954,9 @@ async fn phase1_metron(
                 if let Some(date) = &issue_date {
                     if bucket[pos].release_date.as_deref() != Some(date.as_str()) {
                         let iid = bucket[pos].id.clone();
-                        update_skeleton_release_date(db, &iid, date).await;
-                        bucket[pos].release_date = Some(date.clone());
+                        if update_skeleton_release_date(db, &iid, date).await {
+                            bucket[pos].release_date = Some(date.clone());
+                        }
                     }
                 }
             }
@@ -1084,8 +1099,9 @@ async fn phase2_comicvine(
                         if let Some(date) = &issue_date {
                             if bucket[pos].release_date.as_deref() != Some(date.as_str()) {
                                 let iid = bucket[pos].id.clone();
-                                update_skeleton_release_date(db, &iid, date).await;
-                                bucket[pos].release_date = Some(date.clone());
+                                if update_skeleton_release_date(db, &iid, date).await {
+                                    bucket[pos].release_date = Some(date.clone());
+                                }
                             }
                         }
                     }
@@ -1229,7 +1245,7 @@ mod tests {
                 "metadataSource" TEXT, monitored INTEGER, "isManga" INTEGER DEFAULT 0, "coverUrl" TEXT, "metronId" INTEGER)"#,
             r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, number TEXT, "filePath" TEXT, "releaseDate" TEXT,
                 "isAnnual" INTEGER DEFAULT 0, "attachedVolumeId" TEXT, "coversIssues" TEXT, "metadataId" TEXT, "metadataSource" TEXT,
-                "coverUrl" TEXT)"#,
+                "coverUrl" TEXT, "hasCustomMetadata" INTEGER NOT NULL DEFAULT 0)"#,
             r#"CREATE TABLE "AttachedVolume" (id TEXT PRIMARY KEY, "seriesId" TEXT, kind TEXT)"#,
             r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
         ] {
@@ -1928,5 +1944,58 @@ mod tests {
         // Neither the failed series nor the ones not reached moved back in the rotation.
         let order: Vec<i64> = sqlx::query_scalar(r#"SELECT "updatedAt" FROM "Series" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
         assert_eq!(order, [1, 2, 3]);
+    }
+
+    // beta.026: a date the monitor moves onto a row it found follows the sync's rule.
+    async fn release_date_of(db: &Db, id: &str) -> Option<String> {
+        sqlx::query_scalar(r#"SELECT "releaseDate" FROM "Issue" WHERE id = $1"#).bind(id).fetch_one(&db.pool).await.unwrap()
+    }
+
+    async fn dated_rows(db: &Db) {
+        insert_series(db, "s1", "Saga", "Image", 2012, "900", "METRON", 1, None).await;
+        insert_issue(db, "filed", "s1", "1", Some("/lib/Saga 001.cbz"), 0, None, None, Some("m1"), Some("METRON")).await;
+        insert_issue(db, "filed_blank", "s1", "2", Some("/lib/Saga 002.cbz"), 0, None, None, Some("m2"), Some("METRON")).await;
+        insert_issue(db, "skeleton", "s1", "3", None, 0, None, None, Some("m3"), Some("METRON")).await;
+        insert_issue(db, "locked", "s1", "4", None, 0, None, None, Some("m4"), Some("METRON")).await;
+        for (id, date) in [("filed", Some("2017-06-30")), ("filed_blank", None), ("skeleton", Some("2017-07-01")), ("locked", Some("2017-07-02"))] {
+            sqlx::query(r#"UPDATE "Issue" SET "releaseDate" = $1 WHERE id = $2"#).bind(date).bind(id).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"UPDATE "Issue" SET "hasCustomMetadata" = 1 WHERE id = 'locked'"#).execute(&db.pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_moved_date_keeps_a_filed_issues_own_date_and_a_hand_edited_one() {
+        let db = fixture("dates_priority").await;
+        dated_rows(&db).await;
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('file_metadata_priority', 'true')"#).execute(&db.pool).await.unwrap();
+
+        let wrote: Vec<bool> = move_dates_to_april(&db, ["filed", "filed_blank", "skeleton", "locked"]).await;
+
+        assert_eq!(wrote, [false, true, true, false]);
+        assert_eq!(release_date_of(&db, "filed").await.as_deref(), Some("2017-06-30"), "the cover date read from the file stays");
+        assert_eq!(release_date_of(&db, "filed_blank").await.as_deref(), Some("2017-04-19"), "a blank is still filled");
+        assert_eq!(release_date_of(&db, "skeleton").await.as_deref(), Some("2017-04-19"), "a placeholder moves on the calendar");
+        assert_eq!(release_date_of(&db, "locked").await.as_deref(), Some("2017-07-02"), "a hand-edited issue keeps its date");
+    }
+
+    #[tokio::test]
+    async fn with_file_priority_off_a_filed_issue_takes_the_providers_date_as_before() {
+        let db = fixture("dates_open").await;
+        dated_rows(&db).await;
+
+        let wrote: Vec<bool> = move_dates_to_april(&db, ["filed", "skeleton", "locked"]).await;
+
+        assert_eq!(wrote, [true, true, false]);
+        assert_eq!(release_date_of(&db, "filed").await.as_deref(), Some("2017-04-19"));
+        assert_eq!(release_date_of(&db, "locked").await.as_deref(), Some("2017-07-02"));
+    }
+
+    /// Moves each row's date to 2017-04-19, one after another; what each call said it did.
+    async fn move_dates_to_april<const N: usize>(db: &Db, ids: [&str; N]) -> Vec<bool> {
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(update_skeleton_release_date(db, id, "2017-04-19").await);
+        }
+        out
     }
 }

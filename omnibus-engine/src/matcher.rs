@@ -16,7 +16,7 @@
 //   auto    — file IDs auto-apply; name-search auto-accepts only near-exact (>= 0.97 + year agrees).
 //   custom  — no automation at all; the admin matches by hand / custom ID.
 
-use crate::db::Db;
+use crate::db::{in_savepoint, Db};
 use sqlx::Row;
 use std::path::Path;
 
@@ -50,8 +50,11 @@ async fn flush_sweep_audit(db: &Db, rows: &[SweepAudit]) {
                 return;
             }
         };
+        // beta.027: each row in its own savepoint (db.rs in_savepoint!): on Postgres one that failed
+        // voided the chunk's transaction, and its commit reported success.
+        let mut broken = false;
         for r in chunk {
-            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "JobLog" (id, "jobType", status, "durationMs", message, "relatedItem", "createdAt", attempts)
                    VALUES ($1, 'SWEEP_MATCH', $2, 0, $3, $4, {now}, 1)"#,
                 now = db.now_expr()
@@ -60,11 +63,16 @@ async fn flush_sweep_audit(db: &Db, rows: &[SweepAudit]) {
             .bind(r.status)
             .bind(&r.message)
             .bind(&r.related_item)
-            .execute(&mut *tx)
-            .await
+            .execute(c))
             {
-                log::warn!("[Matcher] Could not write a sweep-audit row for \"{}\": {:?}", r.related_item, e);
+                Some(Ok(_)) => {}
+                Some(Err(e)) => log::warn!("[Matcher] Could not write a sweep-audit row for \"{}\": {:?}", r.related_item, e),
+                None => { broken = true; break; }
             }
+        }
+        if broken {
+            crate::db::abandon_chunk(tx, "The sweep audit", chunk.len()).await;
+            continue;
         }
         if let Err(e) = tx.commit().await {
             log::warn!("[Matcher] Sweep-audit commit failed ({} row(s) lost): {:?}", chunk.len(), e);

@@ -1,4 +1,4 @@
-use crate::db::{Db, Dialect};
+use crate::db::{in_savepoint, Db, Dialect};
 use sqlx::Row;
 use std::collections::{HashSet, HashMap};
 use std::fs::File;
@@ -1849,9 +1849,10 @@ async fn heal_bare_issue_rows(db: &Db, library_id: &str, scan_workers: usize) ->
     for chunk in updates.chunks(WRITE_CHUNK) {
         let Some(mut tx) = begin_write_tx(db, "5I bare-row heal").await else { continue };
         let mut n = 0;
+        let mut broken = false;
         for (iid, fm) in chunk {
             let bw = match fm.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-            if sqlx::query(sqlx::AssertSqlSafe(bare_issue_fill_sql(bw, db.now_expr())))
+            match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(bare_issue_fill_sql(bw, db.now_expr())))
                 .bind(&fm.name)
                 .bind(&fm.description)
                 .bind(&fm.release_date)
@@ -1880,12 +1881,16 @@ async fn heal_bare_issue_rows(db: &Db, library_id: &str, scan_workers: usize) ->
                 .bind(&fm.review)
                 .bind(fm.community_rating)
                 .bind(iid)
-                .execute(&mut *tx)
-                .await
-                .is_ok()
+                .execute(c))
             {
-                n += 1;
+                Some(Ok(_)) => n += 1,
+                Some(Err(_)) => {}
+                None => { broken = true; break; }
             }
+        }
+        if broken {
+            crate::db::abandon_chunk(tx, "The bare-row read-back", chunk.len()).await;
+            continue;
         }
         if tx.commit().await.is_ok() {
             healed += n;
@@ -2560,8 +2565,11 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // #203 Phase 1: the attachments themselves, restored from series.json before the issues that
         // point at them. A failure here costs the links, never the folder — the issues still index
         // (as plain annual rows) and a re-attach in the UI rebuilds the lane.
+        // beta.027: each write in its own savepoint (db.rs in_savepoint!) - on Postgres one that
+        // failed used to void the folder's whole transaction, while the log said it was indexed.
+        let mut broken = false;
         for (attachment_id, seed) in &attachment_seeds {
-            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name, "startYear", "issueCount", retained, "createdAt", "updatedAt")
                    VALUES ($1, $2, $3, $4, $5, $6, $7, 0, {retained}, {now}, {now})
                    ON CONFLICT DO NOTHING"#,
@@ -2576,10 +2584,11 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             .bind(&seed.kind)
             .bind(&seed.name)
             .bind(seed.start_year)
-            .execute(&mut *tx)
-            .await
+            .execute(c))
             {
-                log::warn!("[Scanner] Couldn't restore attached volume {} ({}) for {}: {:?}", seed.volume_id, seed.source, clean_name, e);
+                Some(Ok(_)) => {}
+                Some(Err(e)) => log::warn!("[Scanner] Couldn't restore attached volume {} ({}) for {}: {:?}", seed.volume_id, seed.source, clean_name, e),
+                None => { broken = true; break; }
             }
         }
         if !attachment_seeds.is_empty() {
@@ -2588,11 +2597,16 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
 
         let mut folder_issue_count = 0;
         for row in &issue_rows {
-            if let Err(e) = exec_issue_insert(&mut tx, &db, row).await {
-                log::error!("[Scanner Debug] Failed to insert issue for {}: {:?}", row.file, e);
-                continue;
+            if broken { break; }
+            match in_savepoint!(tx, |c| exec_issue_insert(c, &db, row)) {
+                Some(Ok(())) => folder_issue_count += 1,
+                Some(Err(e)) => log::error!("[Scanner Debug] Failed to insert issue for {}: {:?}", row.file, e),
+                None => broken = true,
             }
-            folder_issue_count += 1;
+        }
+        if broken {
+            crate::db::abandon_chunk(tx, &format!("Indexing the new folder {}", folder_path), 1 + attachment_seeds.len() + issue_rows.len()).await;
+            continue;
         }
 
         match tx.commit().await {
@@ -2894,13 +2908,14 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             }
         };
         let mut chunk_inserted = 0;
+        let mut broken = false;
         for write in chunk {
             match write {
                 PendingIssueWrite::Repoint { issue_id, file, page_count } => {
                     // Issue.fileAddedAt (#206 follow-up): a placeholder the scan fills is an
                     // arrival; a matched file renamed on disk (the ghost pass nulled its path)
                     // keeps its stamp.
-                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(format!(
                         r#"UPDATE "Issue" SET "filePath"=$1, status='DOWNLOADED',
                                "pageCount"=CASE WHEN $2 > 0 THEN $2 ELSE "pageCount" END,
                                {stamp},
@@ -2908,19 +2923,25 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                         stamp = crate::file_added::rescan_set(&db),
                         now = db.now_expr()
                     )))
-                    .bind(file).bind(*page_count).bind(issue_id).execute(&mut *tx).await
+                    .bind(file).bind(*page_count).bind(issue_id).execute(c))
                     {
-                        log::error!("[Scanner Debug] Failed to repoint existing issue {}: {:?}", file, e);
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => log::error!("[Scanner Debug] Failed to repoint existing issue {}: {:?}", file, e),
+                        None => { broken = true; break; }
                     }
                 }
                 PendingIssueWrite::Insert(row) => {
-                    if let Err(e) = exec_issue_insert(&mut tx, &db, row).await {
-                        log::error!("[Scanner Debug] Failed to append issue {}: {:?}", row.file, e);
-                    } else {
-                        chunk_inserted += 1;
+                    match in_savepoint!(tx, |c| exec_issue_insert(c, &db, row)) {
+                        Some(Ok(())) => chunk_inserted += 1,
+                        Some(Err(e)) => log::error!("[Scanner Debug] Failed to append issue {}: {:?}", row.file, e),
+                        None => { broken = true; break; }
                     }
                 }
             }
+        }
+        if broken {
+            crate::db::abandon_chunk(tx, "Adding new files to existing series", chunk.len()).await;
+            continue;
         }
         match tx.commit().await {
             Ok(()) => issues_inserted += chunk_inserted,
@@ -2977,12 +2998,19 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             for chunk in cover_updates.chunks(WRITE_CHUNK) {
                 let Some(mut tx) = begin_write_tx(&db, "5C cover").await else { continue };
                 let mut n = 0;
+                let mut broken = false;
                 for (id, url) in chunk {
-                    if sqlx::query(r#"UPDATE "Series" SET "coverUrl" = $1 WHERE id = $2"#)
-                        .bind(url).bind(id).execute(&mut *tx).await.is_ok()
+                    match in_savepoint!(tx, |c| sqlx::query(r#"UPDATE "Series" SET "coverUrl" = $1 WHERE id = $2"#)
+                        .bind(url).bind(id).execute(c))
                     {
-                        n += 1;
+                        Some(Ok(_)) => n += 1,
+                        Some(Err(_)) => {}
+                        None => { broken = true; break; }
                     }
+                }
+                if broken {
+                    crate::db::abandon_chunk(tx, "The cover backfill", chunk.len()).await;
+                    continue;
                 }
                 if tx.commit().await.is_ok() { covered += n; }
             }
@@ -3039,12 +3067,19 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         for chunk in count_updates.chunks(WRITE_CHUNK) {
             let Some(mut tx) = begin_write_tx(&db, "5D page-count").await else { continue };
             let mut n = 0;
+            let mut broken = false;
             for (id, count) in chunk {
-                if sqlx::query(r#"UPDATE "Issue" SET "pageCount" = $1 WHERE id = $2"#)
-                    .bind(count).bind(id).execute(&mut *tx).await.is_ok()
+                match in_savepoint!(tx, |c| sqlx::query(r#"UPDATE "Issue" SET "pageCount" = $1 WHERE id = $2"#)
+                    .bind(count).bind(id).execute(c))
                 {
-                    n += 1;
+                    Some(Ok(_)) => n += 1,
+                    Some(Err(_)) => {}
+                    None => { broken = true; break; }
                 }
+            }
+            if broken {
+                crate::db::abandon_chunk(tx, "The page-count backfill", chunk.len()).await;
+                continue;
             }
             if tx.commit().await.is_ok() { backfilled += n; }
         }
@@ -3093,14 +3128,21 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         for chunk in genre_updates.chunks(WRITE_CHUNK) {
             let Some(mut tx) = begin_write_tx(&db, "5E genres").await else { continue };
             let mut n = 0;
+            let mut broken = false;
             for (json, sid) in chunk {
                 // Blank-guard re-checked in the UPDATE — a concurrent sync writing real provider
                 // genres between our SELECT and now must not be clobbered.
-                if sqlx::query(r#"UPDATE "Series" SET genres = $1 WHERE id = $2 AND (genres IS NULL OR genres = '' OR genres = '[]')"#)
-                    .bind(json).bind(sid).execute(&mut *tx).await.is_ok()
+                match in_savepoint!(tx, |c| sqlx::query(r#"UPDATE "Series" SET genres = $1 WHERE id = $2 AND (genres IS NULL OR genres = '' OR genres = '[]')"#)
+                    .bind(json).bind(sid).execute(c))
                 {
-                    n += 1;
+                    Some(Ok(_)) => n += 1,
+                    Some(Err(_)) => {}
+                    None => { broken = true; break; }
                 }
+            }
+            if broken {
+                crate::db::abandon_chunk(tx, "The series genres fill", chunk.len()).await;
+                continue;
             }
             if tx.commit().await.is_ok() { genre_filled += n; }
         }
@@ -3160,11 +3202,12 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         for chunk in sj_updates.chunks(WRITE_CHUNK) {
             let Some(mut tx) = begin_write_tx(&db, "5F series.json").await else { continue };
             let mut n = 0;
+            let mut broken = false;
             for (sid, sj) in chunk {
                 // Per-column blank guards live in the UPDATE itself (same reasoning as 5E), so a
                 // concurrent provider sync writing a real value between our SELECT and now can't be
                 // clobbered.
-                match sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
+                match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(series_json_fill_blanks_sql()))
                 .bind(&sj.description)
                 .bind(&sj.status)
                 .bind(&sj.booktype)
@@ -3172,12 +3215,16 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 .bind(&sj.publisher)
                 .bind(sj.year)
                 .bind(sid)
-                .execute(&mut *tx)
-                .await
+                .execute(c))
                 {
-                    Ok(_) => n += 1,
-                    Err(e) => log::warn!("[Scan] 5F series.json fill failed for series {}: {}", sid, e),
+                    Some(Ok(_)) => n += 1,
+                    Some(Err(e)) => log::warn!("[Scan] 5F series.json fill failed for series {}: {}", sid, e),
+                    None => { broken = true; break; }
                 }
+            }
+            if broken {
+                crate::db::abandon_chunk(tx, "The series.json fill", chunk.len()).await;
+                continue;
             }
             match tx.commit().await {
                 Ok(_) => sj_filled += n,
@@ -3372,9 +3419,10 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         for chunk in ci_updates.chunks(WRITE_CHUNK) {
             let Some(mut tx) = begin_write_tx(&db, "5H comicinfo defaults").await else { continue };
             let mut n = 0;
+            let mut broken = false;
             for (sid, d) in chunk {
                 let bw = match d.black_and_white { Some(true) => "true", Some(false) => "false", None => "NULL" };
-                match sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_fill_sql(bw)))
+                match in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(comicinfo_defaults_fill_sql(bw)))
                     .bind(&d.imprint)
                     .bind(&d.tags_json)
                     .bind(&d.format)
@@ -3396,12 +3444,16 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                     .bind(d.book_type)
                     .bind(crate::book_type::source_for(d.book_type, "FILE"))
                     .bind(sid)
-                    .execute(&mut *tx)
-                    .await
+                    .execute(c))
                 {
-                    Ok(_) => n += 1,
-                    Err(e) => log::warn!("[Scan] 5H ComicInfo defaults fill failed for series {}: {}", sid, e),
+                    Some(Ok(_)) => n += 1,
+                    Some(Err(e)) => log::warn!("[Scan] 5H ComicInfo defaults fill failed for series {}: {}", sid, e),
+                    None => { broken = true; break; }
                 }
+            }
+            if broken {
+                crate::db::abandon_chunk(tx, "The ComicInfo series defaults fill", chunk.len()).await;
+                continue;
             }
             match tx.commit().await {
                 Ok(_) => ci_filled += n,

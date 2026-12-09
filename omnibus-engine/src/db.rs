@@ -119,6 +119,47 @@ impl Db {
     }
 }
 
+/// beta.027: one write of a chunked write transaction, in its own SAVEPOINT (sqlx's nested
+/// transaction). On Postgres a statement that fails aborts the whole transaction: every later write
+/// in it fails ("current transaction is aborted"), and its COMMIT then ends it with a rollback that
+/// reports success - so a scan chunk with one bad row lost every row and still counted and logged
+/// them as written. Rolling back to the savepoint undoes only the write that failed, on both backends,
+/// and the rest of the chunk lands. (SQLite never aborted, so it behaved; it takes the same path.)
+///
+/// `in_savepoint!(tx, |conn| <a future using conn: &mut AnyConnection>)` evaluates to
+/// `Some(result)` - the write's own result, or the savepoint's release error - or `None` when the
+/// transaction can't take a savepoint at all: it is broken, and the caller abandons it
+/// (`abandon_chunk`). A macro, so the write can borrow the caller's data and the connection freely.
+macro_rules! in_savepoint {
+    ($tx:expr, |$conn:ident| $write:expr) => {{
+        match sqlx::Acquire::begin(&mut $tx).await {
+            Ok(mut savepoint) => {
+                let res = {
+                    let $conn: &mut sqlx::AnyConnection = &mut *savepoint;
+                    $write.await
+                };
+                Some(match res {
+                    Ok(v) => savepoint.commit().await.map(|_| v),
+                    Err(e) => {
+                        let _ = savepoint.rollback().await;
+                        Err(e)
+                    }
+                })
+            }
+            Err(_) => None,
+        }
+    }};
+}
+pub(crate) use in_savepoint;
+
+/// A chunk whose transaction couldn't take a savepoint (`in_savepoint!` gave `None`): it is broken,
+/// so all of it is rolled back - never committed, which on Postgres would report success for writes
+/// that never landed - and the log says how many writes wait for the next run.
+pub(crate) async fn abandon_chunk(tx: sqlx::Transaction<'_, sqlx::Any>, what: &str, writes: usize) {
+    let _ = tx.rollback().await;
+    log::warn!("[DB] {what}: the write transaction broke, so {writes} write(s) were rolled back and wait for the next run.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +195,78 @@ mod tests {
         let version: String = sqlx::query_scalar("SELECT sqlite_version()").fetch_one(&db.pool).await.unwrap();
         let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
         assert!(parts.as_slice() >= &[3, 54, 0][..], "bundled SQLite {version} predates 3.54.0");
+    }
+
+    // beta.027: a failed write rolls back to its savepoint, alone, and the rest of the chunk lands.
+    async fn chunk_table() -> Db {
+        let db = Db::connect("sqlite::memory:", 1).await.unwrap();
+        sqlx::query(r#"CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE side (id INTEGER PRIMARY KEY)"#).execute(&db.pool).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_rolls_back_alone_and_the_rest_of_the_chunk_lands() {
+        let db = chunk_table().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let mut landed = Vec::new();
+        for (id, v) in [(1, Some("a")), (2, None), (3, Some("c"))] {
+            // id 2 fails (NOT NULL), after a first statement that must be undone with it.
+            let res = in_savepoint!(tx, |c| async {
+                sqlx::query("INSERT INTO side (id) VALUES ($1)").bind(id).execute(&mut *c).await?;
+                sqlx::query("INSERT INTO t (id, v) VALUES ($1, $2)").bind(id).bind(v).execute(&mut *c).await
+            });
+            match res {
+                Some(Ok(_)) => landed.push(id),
+                Some(Err(_)) => {}
+                None => panic!("the transaction took no savepoint"),
+            }
+        }
+        tx.commit().await.unwrap();
+
+        assert_eq!(landed, [1, 3]);
+        let t_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM t ORDER BY id").fetch_all(&db.pool).await.unwrap();
+        let side_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM side ORDER BY id").fetch_all(&db.pool).await.unwrap();
+        assert_eq!(t_ids, [1, 3]);
+        assert_eq!(side_ids, [1, 3], "the failed write's first statement was undone with it");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_chunk_keeps_nothing() {
+        let db = chunk_table().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let res = in_savepoint!(tx, |c| sqlx::query("INSERT INTO t (id, v) VALUES (1, 'a')").execute(c));
+        assert!(matches!(res, Some(Ok(_))));
+        abandon_chunk(tx, "test chunk", 1).await;
+
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// The Postgres half, where the bug lived: without the savepoint, the write after a failed one
+    /// fails too ("current transaction is aborted") and COMMIT keeps nothing. Opt-in like the scanner's
+    /// spike tests: OMNIBUS_SPIKE_PG=postgres://... (a throwaway database; the test makes its own table).
+    #[tokio::test]
+    async fn postgres_keeps_the_rest_of_a_chunk_after_a_failed_write() {
+        let Ok(url) = std::env::var("OMNIBUS_SPIKE_PG") else {
+            eprintln!("OMNIBUS_SPIKE_PG unset - skipping the Postgres savepoint test");
+            return;
+        };
+        let db = Db::connect(&url, 1).await.unwrap();
+        let table = format!("savepoint_probe_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, v TEXT NOT NULL)"))).execute(&db.pool).await.unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        let mut landed = Vec::new();
+        for (id, v) in [(1, Some("a")), (2, None), (3, Some("c"))] {
+            let sql = format!("INSERT INTO {table} (id, v) VALUES ($1, $2)");
+            if let Some(Ok(_)) = in_savepoint!(tx, |c| sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(id).bind(v).execute(c)) {
+                landed.push(id);
+            }
+        }
+        tx.commit().await.unwrap();
+        let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT id FROM {table} ORDER BY id"))).fetch_all(&db.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}"))).execute(&db.pool).await.unwrap();
+        assert_eq!(landed, [1, 3]);
+        assert_eq!(ids, [1, 3]);
     }
 }

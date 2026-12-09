@@ -420,7 +420,8 @@ export async function reconcileImportHandoffs(
 
   const reviewed = await prisma.request.findMany({
     // Recently touched rows only: see IMPORT_REVIEW_RECHECK_WINDOW_MS.
-    where: { status: 'NEEDS_REVIEW', updatedAt: { gte: new Date(now.getTime() - IMPORT_REVIEW_RECHECK_WINDOW_MS) } },
+    // beta.023: and not a review held for a person - the issue is in the library there by design.
+    where: { status: 'NEEDS_REVIEW', reviewHeld: false, updatedAt: { gte: new Date(now.getTime() - IMPORT_REVIEW_RECHECK_WINDOW_MS) } },
     select: {
       id: true,
       volumeId: true,

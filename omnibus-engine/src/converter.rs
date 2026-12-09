@@ -2065,8 +2065,9 @@ fn fix_magic_extension(path: &Path) -> PathBuf {
 }
 
 /// Extracts every nested comic archive out of a batch pack into `dest_dir`. Mirrors the importer's
-/// routing rules: flatten to the entry's basename, timestamp-prefix on name collision, then
-/// magic-fix the extension. Returns the final on-disk paths. Zip packs stream entry-by-entry
+/// routing rules: flatten to the entry's basename, " (copy N)" on a name already taken (`unique_dest`,
+/// beta.023 - a timestamp prefix went into the name, where the parser read it as part of the series),
+/// then magic-fix the extension. Nothing in `dest_dir` is ever replaced. Returns the final on-disk paths. Zip packs stream entry-by-entry
 /// (never holding the pack in memory); RAR packs (issue #174) unrar into a temp dir and move the
 /// nested comics across.
 pub fn extract_nested_archives(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -2084,16 +2085,13 @@ pub fn extract_nested_archives(archive_path: &Path, dest_dir: &Path) -> Result<V
         let Ok(name) = entry.name().map(String::from) else { continue };
         if entry.is_dir() || !is_comic_name(&name) { continue; }
         let file_name = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_string();
-        let mut dest = dest_dir.join(&file_name);
-        if dest.exists() {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            dest = dest_dir.join(format!("{}_{}", millis, file_name));
-        }
+        let Some(dest) = unique_dest(dest_dir, std::ffi::OsStr::new(&file_name)) else {
+            log::warn!("[Importer] No free name for {} in {}: left in the pack.", file_name, dest_dir.display());
+            continue;
+        };
         log::debug!("[Importer] Extracting nested archive from ZIP to Watched: {}", file_name);
-        let mut out = File::create(&dest)?;
+        // create_new: a file that appeared at the name since is never overwritten.
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
         std::io::copy(&mut entry, &mut out)?;
         drop(out);
         written.push(fix_magic_extension(&dest));
@@ -2134,14 +2132,10 @@ fn extract_nested_archives_rar(archive_path: &Path, dest_dir: &Path) -> Result<V
     for src in comics {
         let file_name = src.file_name().unwrap_or_default().to_string_lossy().to_string();
         if file_name.is_empty() { continue; }
-        let mut dest = dest_dir.join(&file_name);
-        if dest.exists() {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            dest = dest_dir.join(format!("{}_{}", millis, file_name));
-        }
+        let Some(dest) = unique_dest(dest_dir, std::ffi::OsStr::new(&file_name)) else {
+            log::warn!("[Importer] No free name for {} in {}: left in the pack.", file_name, dest_dir.display());
+            continue;
+        };
         log::debug!("[Importer] Extracting nested archive from RAR to Watched: {}", file_name);
         // rename fails across filesystems (temp base vs watched mount) → copy+delete fallback.
         if fs::rename(&src, &dest).is_err() {
@@ -3275,9 +3269,10 @@ mod tests {
         let written = extract_nested_archives(&pack_path, &dest).unwrap();
         assert_eq!(written.len(), 2);
 
-        // Collision → timestamp-prefixed name, original untouched; content is the real nested bytes.
+        // Collision → " (copy 1)" (beta.023: a timestamp prefix went into the name, where the parser read
+        // it as part of the series), original untouched; content is the real nested bytes.
         let first_name = written[0].file_name().unwrap().to_string_lossy().to_string();
-        assert!(first_name.ends_with("_Inner One.cbz") , "expected a prefixed collision name, got {}", first_name);
+        assert_eq!(first_name, "Inner One (copy 1).cbz");
         assert_eq!(fs::read(dest.join("Inner One.cbz")).unwrap(), b"pre-existing");
         assert_eq!(fs::read(&written[0]).unwrap(), inner_zip);
 
@@ -3377,6 +3372,28 @@ mod tests {
         assert_eq!(fs::read(dest.join("X.cbz")).unwrap(), real, "the real one is not replaced");
         assert_eq!(fs::read(dest.join("X (copy 1).cbz")).unwrap(), disguised);
         assert!(!dest.join("X.cbr").exists());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    // beta.023: two comics of a pack that flatten to one name - the same file name in two of the pack's
+    // folders - are both kept, the second as " (copy 1)". It took a timestamp prefix, which went into
+    // the name the watched folder's parser reads ("1733692800123_Batman 001.cbz").
+    #[test]
+    fn nested_pack_with_one_name_in_two_folders_keeps_both_as_copy() {
+        let first = stored_zip(&[("page1.jpg", b"the first")]);
+        let second = stored_zip(&[("page1.jpg", b"the second")]);
+        let pack = stored_zip(&[("a/Batman 001.cbz", first.as_slice()), ("b/Batman 001.cbz", second.as_slice())]);
+
+        let work = magic_fix_dir();
+        let pack_path = work.join("batch.zip");
+        fs::write(&pack_path, &pack).unwrap();
+        let dest = work.join("watched");
+
+        let written = extract_nested_archives(&pack_path, &dest).unwrap();
+
+        assert_eq!(written, vec![dest.join("Batman 001.cbz"), dest.join("Batman 001 (copy 1).cbz")]);
+        assert_eq!(fs::read(dest.join("Batman 001.cbz")).unwrap(), first);
+        assert_eq!(fs::read(dest.join("Batman 001 (copy 1).cbz")).unwrap(), second);
         fs::remove_dir_all(&work).unwrap();
     }
 
@@ -3508,6 +3525,26 @@ mod tests {
         let bytes = fs::read(dest.join("Comic B 002.cbz")).unwrap();
         assert!(is_zip_signature(&bytes[..4.min(bytes.len())]));
 
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    // beta.023: a RAR pack's comic whose name the watched folder already has lands beside it as
+    // " (copy 1)", the file there untouched (a timestamp prefix before).
+    #[test]
+    fn rar_pack_comic_with_a_taken_name_lands_as_copy() {
+        if !test_support::unrar_or_skip() { return; }
+
+        let work = std::env::temp_dir().join(format!("omnibus_rar_nested_{}", uuid::Uuid::new_v4()));
+        let dest = work.join("watched");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("Comic A 001.cbz"), b"already there").unwrap();
+
+        let written = extract_nested_archives(&rar_fixture(), &dest).unwrap();
+
+        assert!(written.contains(&dest.join("Comic A 001 (copy 1).cbz")), "{:?}", written);
+        assert_eq!(fs::read(dest.join("Comic A 001.cbz")).unwrap(), b"already there");
+        let bytes = fs::read(dest.join("Comic A 001 (copy 1).cbz")).unwrap();
+        assert!(is_zip_signature(&bytes[..4.min(bytes.len())]));
         fs::remove_dir_all(&work).unwrap();
     }
 

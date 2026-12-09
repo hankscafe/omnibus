@@ -11,7 +11,7 @@
 /** What a NOT_FOUND request says when the engine sent no per-source summary (an older engine). */
 export const NOT_FOUND_FALLBACK_NOTE = 'Searched every enabled source; none had it.';
 
-type WithNote<T> = T & { statusNote?: string | null; statusNoteAt?: Date | null };
+type WithNote<T> = T & { statusNote?: string | null; statusNoteAt?: Date | null; reviewHeld?: boolean };
 
 export function withStatusNoteRule<T>(data: T): WithNote<T> {
     if (!data || typeof data !== 'object') return data as WithNote<T>;
@@ -22,6 +22,8 @@ export function withStatusNoteRule<T>(data: T): WithNote<T> {
     } else if ('statusNote' in out && !('statusNoteAt' in out)) {
         out.statusNoteAt = out.statusNote == null ? null : new Date();
     }
+    // beta.023: a review held for a person (Request.reviewHeld) is held by the status written with it.
+    if ('status' in out && !('reviewHeld' in out)) out.reviewHeld = false;
     return out as WithNote<T>;
 }
 

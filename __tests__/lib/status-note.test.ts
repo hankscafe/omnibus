@@ -7,7 +7,17 @@ import { withImportCountRule, withStatusNoteRule, plainNote } from '@/lib/status
 
 describe('statusNote rule', () => {
     it('clears the note when a write changes the status without one', () => {
-        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null });
+        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null, reviewHeld: false });
+    });
+
+    // beta.023: a review held for a person (Request.reviewHeld) is held by the status written with it.
+    it('lets a held review go with any status write that does not hold it again', () => {
+        expect(withStatusNoteRule({ status: 'COMPLETED', statusNote: 'Matched in the Smart Matcher' })).toMatchObject({ reviewHeld: false });
+        expect(withStatusNoteRule({ status: 'NEEDS_REVIEW', statusNote: 'Check which one belongs', reviewHeld: true })).toMatchObject({ reviewHeld: true });
+    });
+
+    it('leaves the hold alone on a write that keeps the status', () => {
+        expect(withStatusNoteRule({ statusNote: 'one more word' })).not.toHaveProperty('reviewHeld');
     });
 
     it('stamps a note written with its status', () => {

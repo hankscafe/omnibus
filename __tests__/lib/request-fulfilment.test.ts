@@ -89,7 +89,7 @@ const seriesRow = (over: Row = {}): Row => ({
     metadataId: '1234', metadataSource: 'COMICVINE', cvId: null, metronId: null, ...over,
 });
 const requestRow = (id: string, over: Row = {}): Row => ({
-    id, status: 'NOT_FOUND', volumeId: '1234', metadataSource: 'COMICVINE', issueNumber: '37',
+    id, status: 'NOT_FOUND', reviewHeld: false, volumeId: '1234', metadataSource: 'COMICVINE', issueNumber: '37',
     activeDownloadName: 'Batman #37', imageUrl: null, ...nicolas, ...over,
 });
 const fileRow = (number: string, over: Row = {}): Row => ({
@@ -532,6 +532,19 @@ describe('closeFulfilledParkedRequests (the Series Monitor)', () => {
         db.issues = [fileRow('37')];
 
         expect(await closeFulfilledParkedRequests()).toBe(0);
+    });
+
+    // beta.023: a review held for a person (the import kept two files) has its issue in the library by
+    // design; a match is a person's act and closes it.
+    it('leaves a held review alone, which a match still closes', async () => {
+        db.requests = [requestRow('req_held', { status: 'NEEDS_REVIEW', reviewHeld: true })];
+        db.issues = [fileRow('37')];
+
+        expect(await closeFulfilledParkedRequests()).toBe(0);
+        expect(db.requests[0].status).toBe('NEEDS_REVIEW');
+
+        expect(await closeRequestsFulfilledBySeries('s_batman')).toBe(1);
+        expect(closedIds()).toEqual(['req_held']);
     });
 
     it('leaves a request with no series id alone (the Smart Matcher will offer those)', async () => {

@@ -23,6 +23,7 @@ import { ANNUAL_FILE_PATTERN, SPECIAL_FILE_PATTERN, filePatternForIssue, seriesT
 import { attachmentForFilename } from '@/lib/utils/attachment-name';
 import { readZipEntryNames } from '@/lib/utils/archive-pages';
 import { fixMagicNumberSync, signatureComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
+import { resolveUniquePathSync } from '@/lib/utils/unique-path';
 import { storedFolderProblem, storedFolderWriteProblem } from '@/lib/utils/stored-folder';
 import { requeueWithNextRelease } from '@/lib/requeue';
 import { dropPendingHandoff, newImportBatchId, recordImportHandoff, recordPendingHandoff, rekeyPendingHandoff, watchedRelativePath } from '@/lib/import-handoff';
@@ -635,10 +636,10 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         if (isBatchFolder) {
             for (const file of batchFiles) {
                 Logger.log(`[Importer Debug] Routing nested file to Watched: ${path.basename(file)}`, 'debug');
-                let finalDest = path.join(watchedDir, path.basename(file));
-                if (fs.existsSync(finalDest)) {
-                    finalDest = path.join(watchedDir, `${Date.now()}_${path.basename(file)}`);
-                }
+                // beta.023: a name already in the watched folder gets " (copy N)" - the one naming rule
+                // (unique-path.ts). The timestamp prefix it got went into the file's name, where the
+                // engine's parser read the leading number as part of the series name.
+                let finalDest = resolveUniquePathSync(watchedDir, path.basename(file));
                 // The row goes in BEFORE the file does (#240 review): a sweep that starts while the
                 // pack is still being routed finds it and stamps it. The other order leaves the sweep
                 // importing files whose row appears a moment later — and nothing ever settles it.
@@ -701,10 +702,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                         if (!entry.isDirectory && COMIC_EXT_REGEX.test(entry.entryName)) {
                             const fileName = path.basename(entry.entryName);
                             Logger.log(`[Importer Debug] Extracting nested archive from ZIP to Watched: ${fileName}`, 'debug');
-                            let finalDest = path.join(watchedDir, fileName);
-                            if (fs.existsSync(finalDest)) {
-                                finalDest = path.join(watchedDir, `${Date.now()}_${fileName}`);
-                            }
+                            // beta.023: " (copy N)" on a taken name, as the pack's folder above.
+                            let finalDest = resolveUniquePathSync(watchedDir, fileName);
                             // Same rule as the folder path above: the row is in place before the file
                             // is, so a sweep that starts mid-extraction stamps it instead of importing
                             // a file whose row lands afterwards and is never settled.
@@ -1271,8 +1270,17 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
 
       await fs.ensureDir(destFolder);
 
-      if (fs.existsSync(finalPath)) {
-        finalPath = path.join(destFolder, `${Date.now()}_${fileName}`);
+      // beta.023: a file already at the name - not this issue's (that one returned above): left there
+      // by hand, a file of another row, a copy no row links. Both are kept: the download is filed beside
+      // it as " (copy N)" (the one naming rule, unique-path.ts) and linked, and the request waits for a
+      // person to say which belongs. The download used to take a timestamp prefix and the request
+      // closed as if nothing had happened, two files for one issue in the folder.
+      let nameClash: string | null = null;
+      const freePath = resolveUniquePathSync(destFolder, fileName);
+      if (freePath !== finalPath) {
+        nameClash = finalPath;
+        finalPath = freePath;
+        Logger.log(`[Importer] ${path.basename(nameClash)} is already in ${destFolder} and isn't this issue's file: filing the download beside it as ${path.basename(finalPath)}.`, 'warn');
       }
       
       let moveSuccess = false;
@@ -1532,6 +1540,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 data: {
                     status: 'NEEDS_REVIEW',
                     statusNote: `The download's ComicInfo names a different issue than the #${keptOtherFile.number} already in the library, so it was added as its own entry and that issue's file was kept. Check which one belongs: ${fileName}.`,
+                    // beta.023: the issue is in the library, so nothing automatic may close this.
+                    reviewHeld: true,
                 },
             });
         } else {
@@ -1544,9 +1554,26 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 ? await prisma.request.findMany({ where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' }, include: { user: true } })
                 : [req];
             let volumeNames: Map<string, string | null> | null = null;
+            // beta.023: the file is filed and linked, but beside another of the same name: a person says
+            // which one belongs, and nothing automatic closes the request meanwhile (reviewHeld).
+            const clashNote = nameClash
+                ? `"${path.basename(nameClash)}" was already in the series folder and isn't linked to this issue, so the download was filed beside it as "${fileName}" and linked to the issue. Both are in ${destFolder}: check which one belongs.`
+                : null;
             for (const r of sharing) {
                 const asked = issueNumberOf(r);
                 if (!asked || (isSameIssue(asked, issueNum) && rowInRequestLane(filed, r))) {
+                    if (clashNote) {
+                        await prisma.request.update({ where: { id: r.id }, data: { status: 'NEEDS_REVIEW', statusNote: clashNote, reviewHeld: true } });
+                        await SystemNotifier.sendAlert('import_needs_review', {
+                            title: r.activeDownloadName || series?.name || 'Unknown Comic',
+                            imageUrl: r.imageUrl,
+                            user: r.user?.username,
+                            email: r.user?.email,
+                            description: clashNote,
+                            date: new Date().toLocaleString(),
+                        }).catch(() => {});
+                        continue;
+                    }
                     await prisma.request.update({ where: { id: r.id }, data: { status: 'COMPLETED', progress: 100, notified: false } });
                     continue;
                 }
@@ -1589,7 +1616,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
       // A request held for review (#291, 15D) isn't "available" either. beta.022: the alert goes when the
       // issue lands. It used to be held while the same user had any other request open in the volume -
       // and nothing sent it later, so one stuck request muted the volume's alerts for good.
-      const shouldNotify = !keptOtherFile && (!requestedNum || (isSameIssue(requestedNum, issueNum) && rowInRequestLane(filed, req)));
+      // beta.023: nor one filed beside a file of the same name: its review alert went above.
+      const shouldNotify = !keptOtherFile && !nameClash && (!requestedNum || (isSameIssue(requestedNum, issueNum) && rowInRequestLane(filed, req)));
 
       if (shouldNotify) {
           // --- UPDATED: USING UNIFIED SYSTEM NOTIFIER ---

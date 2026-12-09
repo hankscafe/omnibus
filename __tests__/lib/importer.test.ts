@@ -44,6 +44,9 @@ const mocks = vi.hoisted(() => ({
     storedFolderProblem: vi.fn().mockReturnValue(null),
     // beta.022: whether Omnibus can write to the library folder - writable by default.
     storedFolderWriteProblem: vi.fn().mockReturnValue(null),
+    // beta.023: where a file goes without replacing one (its own real-fs tests live in
+    // unique-path.test.ts) - the name is free by default.
+    resolveUniquePathSync: vi.fn(),
 }));
 
 // 2. Deeply Mock Dependencies to save RAM and prevent OOM crashes
@@ -121,6 +124,10 @@ vi.mock('@/lib/utils/archive-pages', async (importOriginal) => ({
 }));
 vi.mock('@/lib/requeue', () => ({ requeueWithNextRelease: mocks.requeue }));
 vi.mock('@/lib/utils/stored-folder', () => ({ storedFolderProblem: mocks.storedFolderProblem, storedFolderWriteProblem: mocks.storedFolderWriteProblem }));
+vi.mock('@/lib/utils/unique-path', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/lib/utils/unique-path')>()),
+    resolveUniquePathSync: mocks.resolveUniquePathSync,
+}));
 
 describe('File System: Importer Engine', () => {
     beforeEach(() => {
@@ -148,6 +155,8 @@ describe('File System: Importer Engine', () => {
         mocks.storedFolderProblem.mockReturnValue(null);
         mocks.storedFolderWriteProblem.mockReset();
         mocks.storedFolderWriteProblem.mockReturnValue(null);
+        mocks.resolveUniquePathSync.mockReset();
+        mocks.resolveUniquePathSync.mockImplementation((dir: string, name: string) => path.join(dir, name));
     });
 
     // beta.018 follow-up: a Root Path saved before Settings checked it (a Windows path under Docker,
@@ -537,6 +546,8 @@ describe('File System: Importer Engine', () => {
             expect(created[0]).toMatchObject({ number: '1', metadataId: '700777', metadataSource: 'COMICVINE' });
             expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
             expect(statuses[0].statusNote).toMatch(/#1/);
+            // beta.023: held - #1 is in the library, so the re-check would close it within a minute.
+            expect(statuses[0].reviewHeld).toBe(true);
             expect(notifierSendAlert.mock.calls.some((c: any[]) => c[0] === 'comic_available')).toBe(false);
         });
 
@@ -2212,6 +2223,86 @@ describe('File System: Importer Engine', () => {
             expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.objectContaining({ title: 'Batman 01.cbz' }));
             vi.mocked(prisma.request.count).mockResolvedValue(0 as never);
             mocks.findFirstSeries.mockReset();
+        });
+    });
+
+    // beta.023: a file already at the name the download is filed under, that isn't the issue's own (that
+    // one is "already in the library", #295). The download took a timestamp prefix - "1733692800123_
+    // Batman #001.cbz", a name the parser reads as part of the series - and the request closed as if
+    // nothing had happened, two files for one issue in the folder.
+    describe('a name the series folder already has (beta.023)', () => {
+        const BATMAN = { id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false };
+        const FOLDER = path.join('/library/comics', 'DC Comics', 'Batman (2016)');
+        const taken = (name: string) => mocks.resolveUniquePathSync.mockImplementation((dir: string, n: string) =>
+            path.join(dir, n === name ? n.replace(/(\.[^.]+)$/, ' (copy 1)$1') : n));
+        const writes = () => mocks.updateRequest.mock.calls.map(([args]) => args.data);
+        const alerts = (kind: string) => notifierSendAlert.mock.calls.filter(([k]) => k === kind);
+
+        it('files the download beside it as " (copy 1)", links it, and holds the request for a person', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({ id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date() });
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+            taken('Batman #001.cbz');
+            vi.mocked(fs.move).mockClear();
+            vi.mocked(fs.copy).mockClear();
+            mocks.createIssue.mockClear();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            const copy = path.join(FOLDER, 'Batman #001 (copy 1).cbz');
+            expect(mocks.resolveUniquePathSync).toHaveBeenCalledWith(FOLDER, 'Batman #001.cbz');
+            // Into the library under the free name - copied or moved, as the source allows.
+            expect([...vi.mocked(fs.move).mock.calls, ...vi.mocked(fs.copy).mock.calls].map(c => c[1])).toEqual([copy]);
+            expect(mocks.createIssue.mock.calls.at(-1)![0].data.filePath).toBe(copy);
+            expect(writes()).toContainEqual({
+                status: 'NEEDS_REVIEW', reviewHeld: true,
+                statusNote: expect.stringMatching(/"Batman #001\.cbz" was already in the series folder and isn't linked to this issue.*filed beside it as "Batman #001 \(copy 1\)\.cbz" and linked.*check which one belongs/),
+            });
+            expect(writes().some(d => d.status === 'COMPLETED')).toBe(false);
+            expect(alerts('import_needs_review')).toHaveLength(1);
+            expect(alerts('import_needs_review')[0][1].description).toMatch(/Batman #001 \(copy 1\)\.cbz/);
+            expect(alerts('comic_available')).toHaveLength(0);
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it('closes the request as before when the name is free', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({ id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date() });
+            mocks.findFirstSeries.mockResolvedValue(BATMAN);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(writes()).toContainEqual({ status: 'COMPLETED', progress: 100, notified: false });
+            expect(writes().some(d => d.reviewHeld)).toBe(false);
+            expect(alerts('comic_available')).toHaveLength(1);
+            mocks.findFirstSeries.mockReset();
+        });
+
+        it("a pack's comic whose name the watched folder already has goes in as \" (copy 1)\"", async () => {
+            armFolderBatch(['Invincible 01.cbz', 'Invincible 02.cbz']);
+            taken('Invincible 01.cbz');
+            vi.mocked(fs.move).mockClear();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            const dests = vi.mocked(fs.move).mock.calls.map(c => path.basename(String(c[1])));
+            expect(dests).toEqual(['Invincible 01 (copy 1).cbz', 'Invincible 02.cbz']);
+            expect(mocks.recordPendingHandoff.mock.calls.map(c => c[0].relativePath)).toEqual(['Invincible 01 (copy 1).cbz', 'Invincible 02.cbz']);
+            expect(dests.some(d => /^\d+_/.test(d))).toBe(false);
+            releaseFolderBatchMocks();
+        });
+
+        it("a zip pack's comic whose name the watched folder already has goes in as \" (copy 1)\"", async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({ id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman Pack.cbz', volumeId: 'cv_123', downloadLink: 'hash_1', createdAt: new Date() });
+            mocks.readZipEntryNames.mockResolvedValueOnce(['Batman 01.cbz', 'Batman 02.cbz']);
+            mocks.zipGetEntries.mockReturnValueOnce([
+                { isDirectory: false, entryName: 'Batman 01.cbz', getData: () => Buffer.from('x') },
+                { isDirectory: false, entryName: 'Batman 02.cbz', getData: () => Buffer.from('y') },
+            ]);
+            taken('Batman 02.cbz');
+            vi.mocked(fs.writeFileSync).mockClear();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(vi.mocked(fs.writeFileSync).mock.calls.map(c => path.basename(String(c[0])))).toEqual(['Batman 01.cbz', 'Batman 02 (copy 1).cbz']);
         });
     });
 });

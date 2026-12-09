@@ -79,6 +79,6 @@ describe('db: request write rules', () => {
     });
 
     it('still clears the note of a status change', () => {
-        expect(sent('update', { where: { id: 'r1' }, data: { status: 'DOWNLOADING' } }).data).toEqual({ status: 'DOWNLOADING', statusNote: null, statusNoteAt: null });
+        expect(sent('update', { where: { id: 'r1' }, data: { status: 'DOWNLOADING' } }).data).toEqual({ status: 'DOWNLOADING', statusNote: null, statusNoteAt: null, reviewHeld: false });
     });
 });

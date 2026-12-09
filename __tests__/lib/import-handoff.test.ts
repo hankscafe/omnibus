@@ -78,11 +78,12 @@ const reviewedRequest = (over: Record<string, unknown> = {}) =>
 // answered by the population it is not in — and a re-check window that stops asking is visible.
 const requestsAt = (rows: Record<string, unknown>[]) =>
     mocks.requestFindMany.mockImplementation(async (args: {
-        where?: { status?: string; updatedAt?: { gte?: Date }; downloadLink?: string; id?: { not?: string } };
+        where?: { status?: string; reviewHeld?: boolean; updatedAt?: { gte?: Date }; downloadLink?: string; id?: { not?: string } };
     }) => {
         const where = args?.where ?? {};
         return rows.filter(r => {
             if (where.status && r.status !== where.status) return false;
+            if (where.reviewHeld !== undefined && !!r.reviewHeld !== where.reviewHeld) return false;
             if (where.downloadLink && r.downloadLink !== where.downloadLink) return false;
             if (where.id?.not && r.id === where.id.not) return false;
             if (where.updatedAt?.gte && new Date(r.updatedAt as Date).getTime() < where.updatedAt.gte.getTime()) return false;
@@ -283,6 +284,18 @@ describe('reconcileImportHandoffs', () => {
         expect(description).toBe('Issue #37 has reached your library since the review and is ready to read.');
         // It was never an IMPORTING request, so no handoff row is consulted for it.
         expect(mocks.handoffFindMany).not.toHaveBeenCalled();
+    });
+
+    // beta.023: a review held for a person (the import kept two files) has its issue in the library by
+    // design: the re-check would close it within a minute, its note with it.
+    it('leaves a held review alone though its issue is in the library, and still closes the others', async () => {
+        requestsAt([reviewedRequest({ id: 'req_held', reviewHeld: true }), reviewedRequest({ id: 'req_open', reviewHeld: false })]);
+        mocks.issueIsInLibrary.mockResolvedValue(true);
+
+        await expect(reconcileImportHandoffs()).resolves.toEqual({ completed: 1, review: 0, waiting: 0 });
+
+        expect(mocks.requestUpdate).toHaveBeenCalledTimes(1);
+        expect(mocks.requestUpdate).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'req_open' } }));
     });
 
     it('leaves a NEEDS_REVIEW request alone while its issue is still not in the library', async () => {

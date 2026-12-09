@@ -456,9 +456,10 @@ export async function pickableRequests(volume: { metadataSource: string; volumeI
     return [...rows.filter(r => r.forSeries), ...rows.filter(r => !r.forSeries)];
 }
 
-/** The Series Monitor: close every parked request whose issue is in the library, before it re-searches any. */
+/** The Series Monitor: close every parked request whose issue is in the library, before it re-searches any.
+ *  beta.023: but a review held for a person (Request.reviewHeld) - its issue is in the library by design. */
 export async function closeFulfilledParkedRequests(): Promise<number> {
-    return closeFulfilled({ volumeId: { notIn: ['0', ''] } }, CLOSE_ON_MONITOR_STATUSES, 'monitor');
+    return closeFulfilled({ volumeId: { notIn: ['0', ''] }, reviewHeld: false }, CLOSE_ON_MONITOR_STATUSES, 'monitor');
 }
 
 /**

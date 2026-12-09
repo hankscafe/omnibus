@@ -100,6 +100,12 @@ model Request {
   // import stopped" and imports the download again. An import that lands, a Retry, or a write that
   // points the request at another download (status-note.ts withImportCountRule) starts it over.
   importFailures     Int      @default(0)
+  // beta.023: a NEEDS_REVIEW that waits for a person whatever the library holds - the import kept two
+  // files: a download filed beside a file of the same name (" (copy N)"), or a download whose ComicInfo
+  // names another issue than the file it would have replaced. The issue IS in the library, so the
+  // reconciler's re-check and the Series Monitor would close it within a minute, its note with it; they
+  // leave a held one. Any later status write without it lets it go (status-note.ts).
+  reviewHeld         Boolean  @default(false)
   indexer            String?
   downloadLink       String?
   activeDownloadName String?

@@ -342,10 +342,7 @@ async fn cv_get(db: &Db, client: &Client, api_key: &str, url: &str, query: &[(&s
     }
     let resp = client.execute(req).await.map_err(crate::comicvine_refusal::without_api_key)?;
     crate::api_usage::log(&db.pool, "comicvine", url).await;
-    if crate::metadata::is_cv_rate_limited(resp.status()) {
-        crate::metadata::mark_flag(db, "cv_rate_limit_time").await;
-        anyhow::bail!("ComicVine rate limited (429/420) on {}", url);
-    }
+    crate::comicvine_refusal::stop_on_rate_limit(&db.pool, resp.status(), url).await?;
     // Any other failure still fails the rebuild; its error names a 401/403 and, unlike reqwest's
     // error_for_status, never carries the request URL (it holds the api_key).
     if !resp.status().is_success() {

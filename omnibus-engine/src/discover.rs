@@ -99,7 +99,18 @@ pub(crate) struct DiscoverConfig {
     manga_publishers: Vec<String>,
 }
 
+/// ComicVine's API, for the Discover fetch (a test points it at a local server).
+const COMICVINE: &str = "https://comicvine.gamespot.com";
+
 impl DiscoverConfig {
+    /// beta.025: whether the filter reads an item's publisher or its volume's concepts - a blocked
+    /// publisher, or a manga mode that hides some manga. Both come from the volume lookup, so an item
+    /// whose volume ComicVine didn't describe can't be judged then, and is left out of the feed.
+    fn judges_publishers(&self) -> bool {
+        (self.filter_enabled && !self.blocked_publishers.is_empty())
+            || matches!(self.manga_filter_mode.as_str(), "HIDE_ALL" | "ALLOWED_ONLY")
+    }
+
     /// Blocklist portion shared by the ComicVine and Metron paths. Both args pre-lowercased;
     /// `haystack` is the keyword-scan text (title + synopsis).
     fn blocklist_allows(&self, pub_name: &str, haystack: &str) -> bool {
@@ -232,14 +243,14 @@ impl DiscoverConfig {
 
     /// Paginates ComicVine /api/issues/ for one sort order, enriching each item's volume with
     /// publisher+concepts (batched /api/volumes/), until 112 valid items or 15 API calls.
-    async fn fetch_category(&self, pool: &sqlx::AnyPool, client: &Client, sort: &str) -> Result<Vec<Value>> {
+    async fn fetch_category(&self, pool: &sqlx::AnyPool, client: &Client, cv_base: &str, sort: &str) -> Result<Vec<Value>> {
         let mut valid_items: Vec<Value> = Vec::new();
         let mut offset = 0i64;
         let mut api_calls = 0;
 
         while valid_items.len() < 112 && api_calls < 15 {
             let offset_str = offset.to_string();
-            let resp = client.get("https://comicvine.gamespot.com/api/issues/")
+            let resp = client.get(format!("{cv_base}/api/issues/"))
                 .query(&[
                     ("api_key", self.cv_api_key.as_str()),
                     ("format", "json"),
@@ -252,6 +263,7 @@ impl DiscoverConfig {
                 .send().await.map_err(crate::comicvine_refusal::without_api_key)?;
             api_calls += 1;
             crate::api_usage::log(pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
+            crate::comicvine_refusal::stop_on_rate_limit(pool, resp.status(), "Discover issues fetch").await?;
             // A failure names a 401/403 and, unlike reqwest's error_for_status, never carries the
             // request URL (it holds the api_key).
             if !resp.status().is_success() {
@@ -272,54 +284,59 @@ impl DiscoverConfig {
                     .collect()
             };
 
+            // beta.025: a volume lookup that fails fails the build, like an issues fetch that fails (the
+            // last good feed stays). It used to be skipped - a rate limit's or an error page's body
+            // read as no volumes - and every item on the page reached the feed with no publisher,
+            // past the publisher blocklist and the manga mode.
             let mut volumes_map: HashMap<i64, Value> = HashMap::new();
-            if !vol_ids.is_empty() {
-                'chunks: for chunk in vol_ids.chunks(50) {
-                    let vol_id_string = chunk.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("|");
-                    let filter = format!("id:{}", vol_id_string);
-                    match client.get("https://comicvine.gamespot.com/api/volumes/")
-                        .query(&[
-                            ("api_key", self.cv_api_key.as_str()),
-                            ("format", "json"),
-                            ("filter", filter.as_str()),
-                            ("field_list", "id,publisher,concepts"),
-                        ])
-                        .header("User-Agent", "Omnibus/1.0")
-                        .send().await
-                    {
-                        Ok(vr) => {
-                            api_calls += 1;
-                            crate::api_usage::log(pool, "comicvine", "https://comicvine.gamespot.com/api/volumes/").await;
-                            if let Ok(vd) = vr.json::<Value>().await {
-                                if let Some(results) = vd.get("results") {
-                                    let arr = if results.is_array() {
-                                        results.as_array().cloned().unwrap_or_default()
-                                    } else {
-                                        vec![results.clone()]
-                                    };
-                                    for v in arr {
-                                        if let Some(id) = v.get("id").and_then(|x| x.as_i64()) {
-                                            volumes_map.insert(id, v);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // Node wraps the whole chunk loop in one try/catch → first error abandons the rest.
-                        Err(_) => break 'chunks,
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for chunk in vol_ids.chunks(50) {
+                let vol_id_string = chunk.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("|");
+                let filter = format!("id:{}", vol_id_string);
+                let vr = client.get(format!("{cv_base}/api/volumes/"))
+                    .query(&[
+                        ("api_key", self.cv_api_key.as_str()),
+                        ("format", "json"),
+                        ("filter", filter.as_str()),
+                        ("field_list", "id,publisher,concepts"),
+                    ])
+                    .header("User-Agent", "Omnibus/1.0")
+                    .send().await.map_err(crate::comicvine_refusal::without_api_key)?;
+                api_calls += 1;
+                crate::api_usage::log(pool, "comicvine", "https://comicvine.gamespot.com/api/volumes/").await;
+                crate::comicvine_refusal::stop_on_rate_limit(pool, vr.status(), "Discover volumes fetch").await?;
+                if !vr.status().is_success() {
+                    return Err(crate::comicvine_refusal::cv_refusal_error(vr, "Discover volumes fetch").await);
                 }
+                let vd: Value = vr.json().await?;
+                if let Some(results) = vd.get("results") {
+                    let arr = if results.is_array() {
+                        results.as_array().cloned().unwrap_or_default()
+                    } else {
+                        vec![results.clone()]
+                    };
+                    for v in arr {
+                        if let Some(id) = v.get("id").and_then(|x| x.as_i64()) {
+                            volumes_map.insert(id, v);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
 
             for item in items.iter_mut() {
-                if let Some(vid) = item.pointer("/volume/id").and_then(|v| v.as_i64()) {
-                    if let Some(vol) = volumes_map.get(&vid) {
+                let vol = item.pointer("/volume/id").and_then(|v| v.as_i64()).and_then(|vid| volumes_map.get(&vid));
+                match vol {
+                    Some(vol) => {
                         if let Some(volume_obj) = item.get_mut("volume").and_then(|v| v.as_object_mut()) {
                             if let Some(pubv) = vol.get("publisher") { volume_obj.insert("publisher".to_string(), pubv.clone()); }
                             if let Some(con) = vol.get("concepts") { volume_obj.insert("concepts".to_string(), con.clone()); }
                         }
                     }
+                    None if self.judges_publishers() => {
+                        log::debug!("[Discover Sync Debug] Left out \"{}\": ComicVine didn't describe its volume, so its publisher can't be checked", item.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                        continue;
+                    }
+                    None => {}
                 }
                 if self.is_valid(item) {
                     valid_items.push(Self::format_item(item));
@@ -515,8 +532,8 @@ pub async fn run_discover_sync(db: Db) -> Result<(i32, String)> {
     } else {
         // Run both categories concurrently (parity with Promise.all). Either error fails the job.
         let (new_res, pop_res) = tokio::join!(
-            cfg.fetch_category(&db.pool, &client, "store_date:desc"),
-            cfg.fetch_category(&db.pool, &client, "cover_date:desc")
+            cfg.fetch_category(&db.pool, &client, COMICVINE, "store_date:desc"),
+            cfg.fetch_category(&db.pool, &client, COMICVINE, "cover_date:desc")
         );
         (new_res?, pop_res?)
     };
@@ -683,5 +700,122 @@ mod tests {
     fn dedup_take3_preserves_order_and_caps() {
         let v = vec!["a".into(), "b".into(), "a".into(), "c".into(), "d".into()];
         assert_eq!(dedup_take3(v), vec!["a", "b", "c"]);
+    }
+
+    // beta.025: Discover's volume lookup is read like its issues fetch - a rate limit marks the flag and
+    // fails the build, any other failure fails it - and an item whose volume ComicVine didn't describe
+    // is left out whenever the filter needs its publisher.
+    fn discover_cfg(filter_enabled: bool, blocked: &[&str], manga_mode: &str) -> DiscoverConfig {
+        DiscoverConfig {
+            cv_api_key: "KEY".to_string(),
+            filter_enabled,
+            blocked_publishers: blocked.iter().map(|s| s.to_string()).collect(),
+            blocked_keywords: Vec::new(),
+            manga_filter_mode: manga_mode.to_string(),
+            allowed_manga_pubs: Vec::new(),
+            manga_publishers: Vec::new(),
+        }
+    }
+
+    /// A local ComicVine: one page of three issues (volumes 10, 20, 30) answered with `issues_status`, and
+    /// a volume lookup answered with `volumes_status` - describing volumes 10 (Marvel) and 20 (Blocked
+    /// Press) only.
+    async fn discover_comicvine(issues_status: u16, volumes_status: u16) -> String {
+        use axum::{extract::Query, http::StatusCode, routing::get, Router};
+        let app = Router::new()
+            .route("/api/issues/", get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let results = if q.get("offset").map(String::as_str) == Some("0") {
+                    json!([
+                        {"id": 1, "issue_number": "1", "volume": {"id": 10, "name": "Alpha"}},
+                        {"id": 2, "issue_number": "1", "volume": {"id": 20, "name": "Beta"}},
+                        {"id": 3, "issue_number": "1", "volume": {"id": 30, "name": "Gamma"}},
+                    ])
+                } else {
+                    json!([])
+                };
+                (StatusCode::from_u16(issues_status).unwrap(), axum::Json(json!({ "results": results })))
+            }))
+            .route("/api/volumes/", get(move || async move {
+                let body = json!({ "results": [
+                    {"id": 10, "publisher": {"name": "Marvel"}},
+                    {"id": 20, "publisher": {"name": "Blocked Press"}},
+                ] });
+                (StatusCode::from_u16(volumes_status).unwrap(), axum::Json(body))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    async fn discover_pool() -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#).execute(&pool).await.unwrap();
+        pool
+    }
+
+    fn names(items: &[Value]) -> Vec<String> {
+        items.iter().map(|i| i["name"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_volume_lookup_marks_it_and_fails_the_build() {
+        let (base, pool) = (discover_comicvine(200, 420).await, discover_pool().await);
+
+        let err = discover_cfg(true, &["blocked press"], "SHOW_ALL")
+            .fetch_category(&pool, &Client::new(), &base, "store_date:desc").await.unwrap_err().to_string();
+
+        assert_eq!(err, "ComicVine rate limited (429/420) on Discover volumes fetch");
+        let flag: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cv_rate_limit_time'"#)
+            .fetch_optional(&pool).await.unwrap();
+        assert!(flag.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_issues_fetch_marks_it_too() {
+        let (base, pool) = (discover_comicvine(420, 200).await, discover_pool().await);
+
+        let err = discover_cfg(false, &[], "SHOW_ALL")
+            .fetch_category(&pool, &Client::new(), &base, "store_date:desc").await.unwrap_err().to_string();
+
+        assert_eq!(err, "ComicVine rate limited (429/420) on Discover issues fetch");
+        let flag: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cv_rate_limit_time'"#)
+            .fetch_optional(&pool).await.unwrap();
+        assert!(flag.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_volume_lookup_fails_the_build_instead_of_letting_the_page_through() {
+        let (base, pool) = (discover_comicvine(200, 500).await, discover_pool().await);
+
+        let err = discover_cfg(false, &[], "SHOW_ALL")
+            .fetch_category(&pool, &Client::new(), &base, "store_date:desc").await.unwrap_err().to_string();
+
+        assert!(err.contains("Discover volumes fetch"), "{err}");
+        assert!(!err.contains("KEY"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_issue_whose_volume_was_not_described_is_left_out_only_when_the_filter_needs_its_publisher() {
+        let base = discover_comicvine(200, 200).await;
+        let pool = discover_pool().await;
+        let client = Client::new();
+
+        let blocking = discover_cfg(true, &["blocked press"], "SHOW_ALL");
+        let hiding_manga = discover_cfg(false, &[], "HIDE_ALL");
+        let open = discover_cfg(false, &[], "SHOW_ALL");
+        let keywords_only = discover_cfg(true, &[], "SHOW_ALL");
+        let (a, b, c, d) = tokio::join!(
+            blocking.fetch_category(&pool, &client, &base, "store_date:desc"),
+            hiding_manga.fetch_category(&pool, &client, &base, "store_date:desc"),
+            open.fetch_category(&pool, &client, &base, "store_date:desc"),
+            keywords_only.fetch_category(&pool, &client, &base, "store_date:desc"),
+        );
+
+        assert_eq!(names(&a.unwrap()), ["Alpha #1"]);
+        assert_eq!(names(&b.unwrap()), ["Alpha #1", "Beta #1"]);
+        assert_eq!(names(&c.unwrap()), ["Alpha #1", "Beta #1", "Gamma #1"]);
+        assert_eq!(names(&d.unwrap()), ["Alpha #1", "Beta #1", "Gamma #1"]);
     }
 }

@@ -223,10 +223,7 @@ async fn fetch_cv_volume(db: &Db, client: &Client, api_key: &str, metadata_id: &
         None => {
             let vol_resp = client.execute(vol_req).await.map_err(crate::comicvine_refusal::without_api_key)?;
             crate::api_usage::log(&db.pool, "comicvine", &vol_url).await;
-            if is_cv_rate_limited(vol_resp.status()) {
-                mark_flag(db, "cv_rate_limit_time").await;
-                anyhow::bail!("ComicVine rate limited (429/420) on volume fetch");
-            }
+            crate::comicvine_refusal::stop_on_rate_limit(&db.pool, vol_resp.status(), "volume fetch").await?;
             if crate::comicvine_refusal::is_cv_refusal(vol_resp.status()) {
                 return Err(crate::comicvine_refusal::cv_refusal_error(vol_resp, "volume fetch").await);
             }
@@ -1208,10 +1205,7 @@ async fn fetch_comicvine(
             None => {
                 let issue_resp = client.execute(issue_req).await.map_err(crate::comicvine_refusal::without_api_key)?;
                 crate::api_usage::log(&db.pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
-                if is_cv_rate_limited(issue_resp.status()) {
-                    mark_flag(db, "cv_rate_limit_time").await;
-                    anyhow::bail!("ComicVine rate limited (429/420) on issues fetch");
-                }
+                crate::comicvine_refusal::stop_on_rate_limit(&db.pool, issue_resp.status(), "issues fetch").await?;
                 if crate::comicvine_refusal::is_cv_refusal(issue_resp.status()) {
                     return Err(crate::comicvine_refusal::cv_refusal_error(issue_resp, "issues fetch").await);
                 }
@@ -2157,13 +2151,18 @@ async fn resolve_cover(client: &Client, image_url: Option<&str>, folder_path: &s
 }
 
 pub(crate) async fn mark_flag(db: &Db, key: &str) {
+    mark_flag_on(&db.pool, key).await;
+}
+
+/// `mark_flag` for a caller that holds only the pool (Discover's fetch, the rate-limit helper).
+pub(crate) async fn mark_flag_on(pool: &sqlx::AnyPool, key: &str) {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis().to_string()).unwrap_or_default();
     let _ = sqlx::query(
         r#"INSERT INTO "SystemSetting" (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"#,
     )
     .bind(key)
     .bind(now_ms)
-    .execute(&db.pool)
+    .execute(pool)
     .await;
 }
 

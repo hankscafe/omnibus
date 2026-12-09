@@ -14,6 +14,19 @@
 //! URL and so the api_key. Node parity: src/lib/metadata/comicvine-refusal.ts, same rules, same words.
 //! A failed send (no reply at all) keeps the URL too; `without_api_key` takes the key out of it.
 
+/// beta.025: a ComicVine rate limit (a 429, or the 420 velocity block) on any engine call. It marks
+/// cv_rate_limit_time - System Health counts down from it, and the For-You rebuild backs off while it
+/// is fresh - and fails the call with an error that names it ("429" in it: the batch loops stop on that).
+/// Every call site reads its reply's status through this first; two of them failed the call without
+/// the mark, and the Series Monitor and Discover's volume lookup didn't see the limit at all.
+pub(crate) async fn stop_on_rate_limit(pool: &sqlx::AnyPool, status: reqwest::StatusCode, what: &str) -> anyhow::Result<()> {
+    if crate::metadata::is_cv_rate_limited(status) {
+        crate::metadata::mark_flag_on(pool, "cv_rate_limit_time").await;
+        anyhow::bail!("ComicVine rate limited (429/420) on {what}");
+    }
+    Ok(())
+}
+
 /// Whether a ComicVine reply is a refusal this module names (401/403). Every other status is left to
 /// the call site, exactly as before (a 404's JSON, a rate limit's own handling).
 pub(crate) fn is_cv_refusal(status: reqwest::StatusCode) -> bool {
@@ -219,5 +232,42 @@ mod tests {
         let before = err.to_string();
 
         assert_eq!(without_api_key(err).to_string(), before);
+    }
+
+    // beta.025: a rate limit marks cv_rate_limit_time and fails the call by name, at every call site.
+    async fn settings_pool() -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#).execute(&pool).await.unwrap();
+        pool
+    }
+
+    async fn rate_limit_flag(pool: &sqlx::AnyPool) -> Option<String> {
+        sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cv_rate_limit_time'"#)
+            .fetch_optional(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_marks_the_flag_and_fails_the_call_by_name() {
+        for status in [420u16, 429] {
+            let pool = settings_pool().await;
+            let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+
+            let err = stop_on_rate_limit(&pool, reqwest::StatusCode::from_u16(status).unwrap(), "the attached volume fetch")
+                .await.unwrap_err().to_string();
+
+            assert_eq!(err, "ComicVine rate limited (429/420) on the attached volume fetch", "{status}");
+            let at: u128 = rate_limit_flag(&pool).await.expect("the flag is marked").parse().unwrap();
+            assert!(at >= before, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_reply_passes_and_marks_nothing() {
+        let pool = settings_pool().await;
+        for status in [200u16, 401, 403, 404, 500, 503] {
+            assert!(stop_on_rate_limit(&pool, reqwest::StatusCode::from_u16(status).unwrap(), "volume fetch").await.is_ok(), "{status}");
+        }
+        assert_eq!(rate_limit_flag(&pool).await, None);
     }
 }

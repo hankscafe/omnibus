@@ -970,10 +970,20 @@ async fn phase1_metron(
     metron_issues.len()
 }
 
+/// ComicVine's API, for Phase 2 (a test points it at a local server).
+const COMICVINE: &str = "https://comicvine.gamespot.com";
+/// The pause between two series' ComicVine calls in Phase 2.
+const CV_SERIES_PAUSE: std::time::Duration = std::time::Duration::from_millis(2000);
+
 /// Phase 2 — ComicVine: for the 25 oldest monitored CV series, fetch their latest 30 issues, upsert
 /// skeletons for not-in-library issues, emit candidates, and bump the series' updatedAt (rotates the window).
+/// beta.025: a rate limit (429/420) marks cv_rate_limit_time and ends the phase; the series it didn't
+/// reach keep their place, oldest, so they come first next run. Any other failure skips the series, as
+/// before (Node swallowed them), but after the same pause as a series that worked: a run of failures
+/// used to ask ComicVine for the next series straight away, 25 times in a row.
+#[allow(clippy::too_many_arguments)]
 async fn phase2_comicvine(
-    db: &Db, client: &Client, cv_api_key: &str,
+    db: &Db, client: &Client, cv_base: &str, cv_api_key: &str,
     issues: &mut HashMap<String, Vec<IssueRec>>, coverage: &HashMap<String, Vec<String>>,
     skeletons_created: &mut i32, candidates: &mut Vec<MonitorCandidate>,
 ) -> Result<()> {
@@ -995,7 +1005,7 @@ async fn phase2_comicvine(
 
         let Some(cv_id) = cv_id else { continue };
 
-        let issue_req = match client.get("https://comicvine.gamespot.com/api/issues/")
+        let issue_req = match client.get(format!("{cv_base}/api/issues/"))
             .query(&[
                 ("api_key", cv_api_key),
                 ("format", "json"),
@@ -1020,15 +1030,22 @@ async fn phase2_comicvine(
             None => {
                 let resp = client.execute(issue_req).await;
                 crate::api_usage::log(&db.pool, "comicvine", "https://comicvine.gamespot.com/api/issues/").await;
+                if let Ok(r) = &resp {
+                    if let Err(e) = crate::comicvine_refusal::stop_on_rate_limit(&db.pool, r.status(), "the Series Monitor's issues fetch").await {
+                        log::warn!("[Monitor] {}: the series not asked yet this run wait for the next one.", e);
+                        return Err(e);
+                    }
+                }
                 match resp.and_then(|r| r.error_for_status()) {
                     Ok(r) => match r.json::<Value>().await {
                         Ok(d) => {
                             crate::metadata_cache::put(db, "comicvine", &full_url, &d).await;
                             d
                         }
-                        Err(_) => continue,
+                        Err(_) => { tokio::time::sleep(CV_SERIES_PAUSE).await; continue; }
                     },
-                    Err(_) => continue, // Node swallows per-series CV errors.
+                    // Node swallows per-series CV errors.
+                    Err(_) => { tokio::time::sleep(CV_SERIES_PAUSE).await; continue; }
                 }
             }
         };
@@ -1097,7 +1114,7 @@ async fn phase2_comicvine(
         }
 
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "Series" SET "updatedAt" = {} WHERE id = $1"#, db.now_expr()))).bind(&series_id).execute(&db.pool).await;
-        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        tokio::time::sleep(CV_SERIES_PAUSE).await;
     }
     Ok(())
 }
@@ -1129,7 +1146,7 @@ pub async fn run_series_monitor(db: Db) -> Result<MonitorOutput> {
         .fetch_optional(&db.pool).await?;
     let cv_api_key = crate::secret_crypto::decrypt_setting(&db.pool, cv_api_key).await.filter(|s| !s.is_empty());
     if let Some(key) = cv_api_key {
-        if let Err(e) = phase2_comicvine(&db, &client, &key, &mut issues, &coverage, &mut skeletons_created, &mut candidates).await {
+        if let Err(e) = phase2_comicvine(&db, &client, COMICVINE, &key, &mut issues, &coverage, &mut skeletons_created, &mut candidates).await {
             notes.push(format!("[Phase 2] ComicVine sync error: {}", e));
         }
     }
@@ -1864,5 +1881,52 @@ mod tests {
         assert_eq!(jstr(Some(&serde_json::json!(""))), None);
         assert_eq!(jstr(Some(&serde_json::Value::Null)), None);
         assert_eq!(jstr(None), None);
+    }
+
+    // beta.025: Phase 2 stops at a ComicVine rate limit (marking it), and pauses after a series that
+    // failed as after one that worked.
+    #[tokio::test]
+    async fn phase2_stops_at_a_rate_limit_and_pauses_after_a_failed_series() {
+        use axum::{extract::Query, http::StatusCode, routing::get, Router};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let asked: Arc<Mutex<Vec<(String, Instant)>>> = Arc::default();
+        let log = asked.clone();
+        let app = Router::new().route("/api/issues/", get(move |Query(q): Query<HashMap<String, String>>| {
+            let log = log.clone();
+            async move {
+                let filter = q.get("filter").cloned().unwrap_or_default();
+                log.lock().unwrap().push((filter.clone(), Instant::now()));
+                let status = if filter == "volume:111" { 500 } else { 420 };
+                (StatusCode::from_u16(status).unwrap(), "{}")
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = fixture("cv_limit").await;
+        sqlx::query(r#"ALTER TABLE "Series" ADD COLUMN "updatedAt" INTEGER"#).execute(&db.pool).await.unwrap();
+        for (i, (id, cv)) in [("s1", "111"), ("s2", "222"), ("s3", "333")].iter().enumerate() {
+            insert_series(&db, id, id, "DC", 2020, cv, "COMICVINE", 1, None).await;
+            sqlx::query(r#"UPDATE "Series" SET "updatedAt" = $1 WHERE id = $2"#).bind(i as i64 + 1).bind(*id).execute(&db.pool).await.unwrap();
+        }
+
+        let (mut issues, coverage, mut skeletons, mut candidates) = (HashMap::new(), HashMap::new(), 0, Vec::new());
+        let err = phase2_comicvine(&db, &Client::new(), &base, "KEY", &mut issues, &coverage, &mut skeletons, &mut candidates)
+            .await.unwrap_err().to_string();
+
+        assert_eq!(err, "ComicVine rate limited (429/420) on the Series Monitor's issues fetch");
+        let asked = asked.lock().unwrap().clone();
+        // The third series is never asked.
+        assert_eq!(asked.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["volume:111", "volume:222"]);
+        assert!(asked[1].1 - asked[0].1 >= std::time::Duration::from_millis(1900), "no pause after the failed series");
+        let flag: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cv_rate_limit_time'"#)
+            .fetch_optional(&db.pool).await.unwrap();
+        assert!(flag.is_some(), "the rate limit is marked");
+        // Neither the failed series nor the ones not reached moved back in the rotation.
+        let order: Vec<i64> = sqlx::query_scalar(r#"SELECT "updatedAt" FROM "Series" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(order, [1, 2, 3]);
     }
 }

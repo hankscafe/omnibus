@@ -850,25 +850,121 @@ fn main_run_split_pairs_sql() -> &'static str {
        ORDER BY a."seriesId", a.id"#
 }
 
-/// 5L (#271): gives each split pair's file back to the run's row and drops the annual twin, one
-/// transaction per pair. The RUN row survives: it existed before the split, so it holds the reading
-/// history, reading-list entries and request ties of the issue (the twin was created new around the
-/// file). What the twin gathered since moves over where it doesn't clash. Returns the pairs repaired.
-pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> usize {
-    let pairs = match sqlx::query(main_run_split_pairs_sql()).bind(library_id).fetch_all(&db.pool).await {
+/// 5L, beta.030: the placeholder twins of a library. A rescan that lost the run's id gives the twin
+/// a placeholder id (`unmatched_<uuid>`, unique per row), so the id can't pair it. These are only the
+/// candidates - the twin unattached, annual, with a file and a placeholder id; the run's row
+/// unattached, not annual, without a file, with a real id and an arrival stamp (it HAD a file: the
+/// ghost pass deletes placeholder rows outright, and only a real-id row that lost its file stays,
+/// keeping its fileAddedAt and pageCount). placeholder_split_pairs judges them. $1 = libraryId.
+fn placeholder_split_candidates_sql() -> &'static str {
+    r#"SELECT a.id AS annual_id, m.id AS run_id, a.number AS annual_number, m.number AS run_number,
+              a."filePath" AS file, a."pageCount" AS annual_pages, m."pageCount" AS run_pages,
+              a.name AS annual_name, m.name AS run_name
+       FROM "Issue" a
+       JOIN "Issue" m ON m."seriesId" = a."seriesId" AND m.id <> a.id
+       WHERE a."isAnnual" = true AND a."attachedVolumeId" IS NULL
+         AND a."filePath" IS NOT NULL AND a."filePath" <> ''
+         AND (a."metadataId" IS NULL OR a."metadataId" = '' OR a."metadataId" LIKE 'unmatched%')
+         AND m."isAnnual" = false AND m."attachedVolumeId" IS NULL
+         AND (m."filePath" IS NULL OR m."filePath" = '')
+         AND m."metadataId" IS NOT NULL AND m."metadataId" <> '' AND m."metadataId" NOT LIKE 'unmatched%'
+         AND m."fileAddedAt" IS NOT NULL
+         AND a."seriesId" IN (SELECT id FROM "Series" WHERE "libraryId" = $1)
+       ORDER BY a."seriesId", a.id"#
+}
+
+/// beta.030: what ties a placeholder twin to the run row that lost its file, beyond the number: the
+/// same page count (both counted) or the same name - values a row keeps when its file goes.
+fn placeholder_evidence(annual_pages: i64, run_pages: i64, annual_name: Option<&str>, run_name: Option<&str>) -> bool {
+    let norm = |s: Option<&str>| s.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let same_pages = annual_pages > 0 && annual_pages == run_pages;
+    let same_name = norm(annual_name).is_some() && norm(annual_name) == norm(run_name);
+    same_pages || same_name
+}
+
+/// One split pair to repair: (annual twin, run row, how they were tied - for the log).
+type SplitPair = (String, String, &'static str);
+
+/// 5L (#271): the pairs tied by the run issue's own provider id.
+async fn id_split_pairs(db: &Db, library_id: &str) -> Vec<SplitPair> {
+    let rows = match sqlx::query(main_run_split_pairs_sql()).bind(library_id).fetch_all(&db.pool).await {
         Ok(rows) => rows,
         Err(e) => {
             log::warn!("[Scan] #271 split check failed: {:?}", e);
-            return 0;
+            return Vec::new();
         }
     };
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut repaired = 0;
-    for r in pairs {
-        let (annual_id, run_id) = (r.get::<String, _>("annual_id"), r.get::<String, _>("run_id"));
-        if !crate::metadata::is_same_issue(&r.get::<String, _>("annual_number"), &r.get::<String, _>("run_number")) {
-            continue; // same id, different number: the #194 mistag, which proves nothing about which row is right
+    rows.iter()
+        // Same id, different number: the #194 mistag, which proves nothing about which row is right.
+        .filter(|r| crate::metadata::is_same_issue(&r.get::<String, _>("annual_number"), &r.get::<String, _>("run_number")))
+        .map(|r| (r.get::<String, _>("annual_id"), r.get::<String, _>("run_id"), "which carried the run issue's own id"))
+        .collect()
+}
+
+/// 5L, beta.030: the placeholder pairs, on a strict key. The same number and the same page count or
+/// name (placeholder_evidence); one to one - a twin that could be either of two run rows, or a run row
+/// two twins could fill, proves nothing; and the twin's file says Annual in its <Format> alone (no
+/// "Annual" in its name or its <Number>): that is the stamp an annual row's embed leaves, while a real
+/// annual's name or number says so.
+async fn placeholder_split_pairs(db: &Db, library_id: &str) -> Vec<SplitPair> {
+    let rows = match sqlx::query(placeholder_split_candidates_sql()).bind(library_id).fetch_all(&db.pool).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("[Scan] #271 placeholder split check failed: {:?}", e);
+            return Vec::new();
         }
+    };
+    let text = |r: &sqlx::any::AnyRow, col: &str| r.try_get::<Option<String>, _>(col).ok().flatten();
+    let candidates: Vec<(String, String, String)> = rows
+        .iter()
+        .filter(|r| {
+            crate::metadata::is_same_issue(&text(r, "annual_number").unwrap_or_default(), &text(r, "run_number").unwrap_or_default())
+                && placeholder_evidence(
+                    r.try_get::<i64, _>("annual_pages").unwrap_or(0),
+                    r.try_get::<i64, _>("run_pages").unwrap_or(0),
+                    text(r, "annual_name").as_deref(),
+                    text(r, "run_name").as_deref(),
+                )
+        })
+        .map(|r| (r.get::<String, _>("annual_id"), r.get::<String, _>("run_id"), text(r, "file").unwrap_or_default()))
+        .collect();
+    let mut per_annual: HashMap<&str, usize> = HashMap::new();
+    let mut per_run: HashMap<&str, usize> = HashMap::new();
+    for (annual, run, _) in &candidates {
+        *per_annual.entry(annual.as_str()).or_default() += 1;
+        *per_run.entry(run.as_str()).or_default() += 1;
+    }
+    let mut pairs = Vec::new();
+    for (annual, run, file) in &candidates {
+        if per_annual[annual.as_str()] != 1 || per_run[run.as_str()] != 1 {
+            continue;
+        }
+        let fp = file.clone();
+        let format_only = tokio::task::spawn_blocking(move || {
+            let path = Path::new(&fp);
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            parse_comic_info(path).is_some_and(|info| annual_by_format_only(info.format.as_deref(), info.number.as_deref(), &name))
+        })
+        .await
+        .unwrap_or(false);
+        if format_only {
+            pairs.push((annual.clone(), run.clone(), "a placeholder twin tied to it one to one by number, page count or name and an Annual <Format> alone"));
+        }
+    }
+    pairs
+}
+
+/// 5L (#271): gives each split pair's file back to the run's row and drops the annual twin, one
+/// transaction per pair. The RUN row survives: it existed before the split, so it holds the reading
+/// history, reading-list entries and request ties of the issue (the twin was created new around the
+/// file). What the twin gathered since moves over where it doesn't clash. Pairs come tied by the run
+/// issue's own id, then (beta.030) placeholder twins on a strict key. Returns the run rows repaired.
+pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> Vec<String> {
+    let mut pairs = id_split_pairs(db, library_id).await;
+    pairs.extend(placeholder_split_pairs(db, library_id).await);
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut repaired = Vec::new();
+    for (annual_id, run_id, how) in pairs {
         if used.contains(&annual_id) || used.contains(&run_id) {
             continue;
         }
@@ -879,15 +975,39 @@ pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> usize {
         }
         match tx.commit().await {
             Ok(_) => {
-                log::info!("[Scan] #271: run row {} took back its file from annual row {}, which carried the run issue's own id.", run_id, annual_id);
+                log::info!("[Scan] #271: run row {} took back its file from annual row {}, {}.", run_id, annual_id, how);
                 used.insert(annual_id);
-                used.insert(run_id);
-                repaired += 1;
+                used.insert(run_id.clone());
+                repaired.push(run_id);
             }
             Err(e) => log::warn!("[Scan] #271 split repair: commit failed for run row {}: {:?}", run_id, e),
         }
     }
     repaired
+}
+
+/// beta.030 (#271 leftover): a file the repair gave back still says <Format>Annual</Format> (and
+/// carries the twin's ids) until its next embed, and a rename before that could split it again. With
+/// "Write metadata to ComicInfo.xml" on, the run rows' files are rewritten now; with it off they are
+/// left as they are, as every automatic write is.
+async fn reembed_repaired(db: &Db, run_ids: Vec<String>) {
+    if run_ids.is_empty() {
+        return;
+    }
+    let setting: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'metadata_write_comicinfo'"#)
+        .fetch_optional(&db.pool)
+        .await
+        .ok()
+        .flatten();
+    if !crate::metadata_writer::writes_comicinfo(setting.as_deref(), None) {
+        log::info!("[Scan] #271: ComicInfo.xml writing is off, so the {} repaired file(s) keep their old ComicInfo.xml (it still says Annual) until it is written.", run_ids.len());
+        return;
+    }
+    let n = run_ids.len();
+    match crate::metadata_writer::process_embed_job(db.clone(), crate::metadata_writer::EmbedRequest { series_id: None, issue_ids: Some(run_ids) }).await {
+        Ok((ok, fail, _)) => log::info!("[Scan] #271: rewrote the ComicInfo.xml of {} of {} repaired file(s) as the run's ({} failed).", ok, n, fail),
+        Err(e) => log::warn!("[Scan] #271: the repaired files' ComicInfo.xml couldn't be rewritten: {:?}", e),
+    }
 }
 
 /// One 5L pair inside its transaction: $1 = the annual twin, $2 = the run's row.
@@ -3352,8 +3472,9 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // own provider id — left the run's row WANTED beside it. Each such pair is merged back onto the
     // run's row (see repair_main_run_splits); the 5B guard keeps new ones from forming.
     let repaired = repair_main_run_splits(&db, &library_id).await;
-    if repaired > 0 {
-        log::info!("[Scan] Gave {} file(s) back to the run's own issues from annual twins that carried the run's ids (#271).", repaired);
+    if !repaired.is_empty() {
+        log::info!("[Scan] Gave {} file(s) back to the run's own issues from annual twins (#271).", repaired.len());
+        reembed_repaired(&db, repaired).await;
     }
 
     // ---------------------------------------------------------
@@ -5317,7 +5438,7 @@ mod tests {
                 .bind(id).bind(list).bind(issue).execute(&db.pool).await.unwrap();
         }
 
-        assert_eq!(repair_main_run_splits(&db, "lib").await, 1, "exactly the one split pair is repaired");
+        assert_eq!(repair_main_run_splits(&db, "lib").await, ["run_2"], "exactly the one split pair is repaired");
 
         let ids: Vec<String> = sqlx::query_scalar(r#"SELECT id FROM "Issue" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
         assert!(!ids.contains(&"ann_2".to_string()), "the annual twin is gone");
@@ -5352,8 +5473,195 @@ mod tests {
         let items: Vec<(String, Option<String>)> = sqlx::query_as(r#"SELECT id, "issueId" FROM "ReadingListItem" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
         assert_eq!(items, vec![("li1".to_string(), Some("run_2".to_string())), ("li3".to_string(), Some("run_2".to_string()))], "a list holding both keeps one entry");
 
-        assert_eq!(repair_main_run_splits(&db, "lib").await, 0, "a second pass finds nothing");
+        assert_eq!(repair_main_run_splits(&db, "lib").await, Vec::<String>::new(), "a second pass finds nothing");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A cbz in `dir` holding one page and, when given, a ComicInfo.xml.
+    fn cbz_271(dir: &Path, name: &str, comic_info: Option<&str>) -> String {
+        use std::io::Write as _;
+        let p = dir.join(name);
+        let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+        if let Some(xml) = comic_info {
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(xml.as_bytes()).unwrap();
+        }
+        zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        zw.finish().unwrap();
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    // beta.030 (#271 leftover): a twin whose rescan lost the run's id carries a placeholder, so the id
+    // can't pair it. It pairs on a strict key only - same number, same page count or name, one to one,
+    // the run's row once had a file (real id + arrival stamp), and an Annual <Format> as the file's only
+    // annual sign. Every look-alike stays as it is.
+    #[tokio::test]
+    async fn a_placeholder_twin_pairs_only_on_the_strict_one_to_one_key() {
+        let base = std::env::temp_dir().join(format!("omnibus_ph271_{}", uuid::Uuid::new_v4()));
+        let dir = base.join("WF");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = base.join("ph.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "libraryId" TEXT, name TEXT)"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataId" TEXT, "metadataSource" TEXT,
+            number TEXT, "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, status TEXT, "filePath" TEXT,
+            "pageCount" INTEGER NOT NULL DEFAULT 0, name TEXT, "fileAddedAt" DATETIME, "updatedAt" DATETIME)"#).execute(&db.pool).await.unwrap();
+        issue_children_schema(&db).await;
+        sqlx::query(r#"INSERT INTO "Series" (id, "libraryId", name) VALUES ('wf', 'lib', 'World''s Finest')"#).execute(&db.pool).await.unwrap();
+
+        let annual_ci = |n: &str| format!("<?xml version=\"1.0\"?><ComicInfo><Series>World's Finest</Series><Number>{n}</Number><Format>Annual</Format></ComicInfo>");
+        let f10 = cbz_271(&dir, "Worlds Finest #010 (2022).cbz", Some(&annual_ci("10")));
+        let f11 = cbz_271(&dir, "Worlds Finest #011 (2022).cbz", Some(&annual_ci("11")));
+        let f12 = cbz_271(&dir, "Worlds Finest #012 (2022).cbz", Some(&annual_ci("12")));
+        let f13 = cbz_271(&dir, "Worlds Finest Annual #013 (2022).cbz", Some(&annual_ci("13")));
+        let f14 = cbz_271(&dir, "Worlds Finest #014 (2022).cbz", Some(&annual_ci("14")));
+        let f15a = cbz_271(&dir, "Worlds Finest #015 (2022).cbz", Some(&annual_ci("15")));
+        let f15b = cbz_271(&dir, "Worlds Finest #015 (2022) (copy 1).cbz", Some(&annual_ci("15")));
+        let f16 = cbz_271(&dir, "Worlds Finest #016 (2022).cbz", None);
+        let f17 = cbz_271(&dir, "Worlds Finest #017 (2022).cbz", Some(&annual_ci("Annual 17")));
+        let f18 = cbz_271(&dir, "Worlds Finest #018 (2022).cbz", Some(&annual_ci("18")));
+        let f19 = cbz_271(&dir, "Worlds Finest #019 (2022).cbz", Some(&annual_ci("19")));
+        let f20 = cbz_271(&dir, "Worlds Finest #020 (2022).cbz", Some(&annual_ci("20")));
+        let f21 = cbz_271(&dir, "Worlds Finest #021 (2022).cbz", Some(&annual_ci("21")));
+
+        // (id, metadataId, number, annual, file, pages, name, fileAddedAt)
+        type Row<'a> = (&'a str, &'a str, &'a str, bool, Option<&'a str>, i64, Option<&'a str>, Option<i64>);
+        let rows: Vec<Row> = vec![
+            // Tied by page count.
+            ("run_10", "911250", "10", false, None, 22, None, Some(1_000)),
+            ("ann_10", "unmatched_a", "10", true, Some(&f10), 22, None, None),
+            // Tied by name (case and spaces aside), the page counts differing.
+            ("run_11", "911251", "11", false, None, 0, Some("Eleven"), Some(1_000)),
+            ("ann_11", "unmatched_b", "11", true, Some(&f11), 20, Some(" eleven "), None),
+            // Look-alike: a real Format-only annual beside a WANTED run issue that never had a file.
+            ("run_12", "911252", "12", false, None, 20, Some("Twelve"), None),
+            ("ann_12", "unmatched_c", "12", true, Some(&f12), 20, Some("Twelve"), None),
+            // The file's name says Annual: a real annual.
+            ("run_13", "911253", "13", false, None, 20, None, Some(1_000)),
+            ("ann_13", "unmatched_d", "13", true, Some(&f13), 20, None, None),
+            // Nothing beyond the number ties them.
+            ("run_14", "911254", "14", false, None, 18, Some("A"), Some(1_000)),
+            ("ann_14", "unmatched_e", "14", true, Some(&f14), 20, Some("B"), None),
+            // Two twins for one run row: not one to one.
+            ("run_15", "911255", "15", false, None, 20, None, Some(1_000)),
+            ("ann_15a", "unmatched_f", "15", true, Some(&f15a), 20, None, None),
+            ("ann_15b", "unmatched_g", "15", true, Some(&f15b), 20, None, None),
+            // No ComicInfo to show where the annual flag came from.
+            ("run_16", "911256", "16", false, None, 20, None, Some(1_000)),
+            ("ann_16", "unmatched_h", "16", true, Some(&f16), 20, None, None),
+            // An "Annual" <Number>: a real annual's.
+            ("run_17", "911257", "17", false, None, 20, None, Some(1_000)),
+            ("ann_17", "unmatched_i", "17", true, Some(&f17), 20, None, None),
+            // One twin, two run rows it could fill: not one to one.
+            ("run_18a", "911258", "18", false, None, 20, None, Some(1_000)),
+            ("run_18b", "911259", "18", false, None, 20, None, Some(1_000)),
+            ("ann_18", "unmatched_j", "18", true, Some(&f18), 20, None, None),
+            // The run's row has a placeholder id of its own: not a run issue that lost its file.
+            ("run_19", "unmatched_k", "19", false, None, 20, None, Some(1_000)),
+            ("ann_19", "unmatched_l", "19", true, Some(&f19), 20, None, None),
+            // No page count on either side and different names: nothing ties them.
+            ("run_20", "911260", "20", false, None, 0, Some("X"), Some(1_000)),
+            ("ann_20", "unmatched_m", "20", true, Some(&f20), 0, Some("Y"), None),
+            // Neither has a name and the page counts differ: two blanks are no match.
+            ("run_21", "911261", "21", false, None, 18, None, Some(1_000)),
+            ("ann_21", "unmatched_n", "21", true, Some(&f21), 20, None, None),
+        ];
+        for (id, mid, num, annual, file, pages, name, added) in &rows {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", "metadataSource", number, "isAnnual", status, "filePath", "pageCount", name, "fileAddedAt")
+                   VALUES ($1, 'wf', $2, 'COMICVINE', $3, {}, $4, $5, $6, $7, $8)"#,
+                if *annual { "true" } else { "false" }
+            )))
+            .bind(id).bind(mid).bind(num).bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" }).bind(file).bind(pages).bind(name).bind(added)
+            .execute(&db.pool).await.unwrap();
+        }
+
+        assert_eq!(repair_main_run_splits(&db, "lib").await, ["run_10", "run_11"]);
+
+        let file_of = |id: &'static str| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(r#"SELECT "filePath" FROM "Issue" WHERE id = $1"#).bind(id).fetch_optional(&pool).await.unwrap().flatten()
+            }
+        };
+        assert_eq!(file_of("run_10").await.as_deref(), Some(f10.as_str()));
+        assert_eq!(file_of("run_11").await.as_deref(), Some(f11.as_str()));
+        let ids: Vec<String> = sqlx::query_scalar(r#"SELECT id FROM "Issue" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
+        assert!(!ids.contains(&"ann_10".to_string()) && !ids.contains(&"ann_11".to_string()), "the paired twins are gone");
+        for (run, twin) in [("run_12", "ann_12"), ("run_13", "ann_13"), ("run_14", "ann_14"), ("run_15", "ann_15a"), ("run_16", "ann_16"),
+                            ("run_17", "ann_17"), ("run_18a", "ann_18"), ("run_18b", "ann_18"), ("run_19", "ann_19"), ("run_20", "ann_20"), ("run_21", "ann_21")] {
+            assert_eq!(file_of(run).await, None, "{run} keeps no file");
+            assert!(file_of(twin).await.is_some(), "{twin} keeps its file");
+        }
+        assert!(file_of("ann_15b").await.is_some());
+        assert_eq!(repair_main_run_splits(&db, "lib").await, Vec::<String>::new(), "a second pass finds nothing");
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // beta.030 (#271 leftover): the file a repair gave back still said <Format>Annual</Format> until
+    // its next embed. With ComicInfo writing on (the default) it is rewritten as the run's at once;
+    // with it off it is left as it is.
+    #[tokio::test]
+    async fn a_repaired_file_is_rewritten_as_the_runs_when_comicinfo_writing_is_on() {
+        for setting in [None, Some("false")] {
+            let base = std::env::temp_dir().join(format!("omnibus_re271_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&base).unwrap();
+            let stale = "<?xml version=\"1.0\"?><ComicInfo><Series>World's Finest</Series><Number>2</Number><Format>Annual</Format></ComicInfo>";
+            let file = cbz_271(&base, "Worlds Finest #002 (2022).cbz", Some(stale));
+            let before = std::fs::read(&file).unwrap();
+            let db_file = base.join("re.db");
+            File::create(&db_file).unwrap();
+            let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+            for ddl in [
+                r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
+                r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
+                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                    "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
+                    writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
+                    characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
+                    inker TEXT, editor TEXT, translator TEXT, imprint TEXT, tags TEXT, format TEXT,
+                    "languageISO" TEXT, "ageRating" TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                    gtin TEXT, notes TEXT, "scanInformation" TEXT, review TEXT, "mainCharacterOrTeam" TEXT,
+                    "alternateSeries" TEXT, "alternateNumber" TEXT, "alternateCount" INTEGER, "storyArcNumber" TEXT)"#,
+                r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "filePath" TEXT, number TEXT,
+                    "isAnnual" INTEGER DEFAULT 0, "hasCustomMetadata" INTEGER DEFAULT 0,
+                    name TEXT, description TEXT, "releaseDate" TEXT, universe TEXT, genres TEXT, "storyArcs" TEXT,
+                    writers TEXT, artists TEXT, characters TEXT, "coverArtists" TEXT, colorists TEXT,
+                    letterers TEXT, teams TEXT, locations TEXT, inker TEXT, editor TEXT, translator TEXT,
+                    tags TEXT, "mainCharacterOrTeam" TEXT, "alternateSeries" TEXT, "alternateNumber" TEXT,
+                    "alternateCount" INTEGER, "storyArcNumber" TEXT, gtin TEXT, notes TEXT,
+                    "scanInformation" TEXT, review TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                    "metadataId" TEXT, "metadataSource" TEXT, "attachedVolumeId" TEXT)"#,
+                r#"CREATE TABLE "AttachedVolume" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataSource" TEXT,
+                    "volumeId" TEXT, kind TEXT, name TEXT, "startYear" INTEGER, "issueCount" INTEGER DEFAULT 0,
+                    "lastSyncedAt" TEXT, "createdAt" TEXT, "updatedAt" TEXT)"#,
+            ] {
+                sqlx::query(ddl).execute(&db.pool).await.unwrap();
+            }
+            sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('export_series_json', 'false')"#).execute(&db.pool).await.unwrap();
+            if let Some(value) = setting {
+                sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('metadata_write_comicinfo', $1)"#).bind(value).execute(&db.pool).await.unwrap();
+            }
+            sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "metadataId", "metadataSource") VALUES ('wf', 'World''s Finest', 'DC Comics', 2022, '141907', 'COMICVINE')"#)
+                .execute(&db.pool).await.unwrap();
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", "filePath", number, "metadataId", "metadataSource") VALUES ('run_2', 'wf', $1, '2', '911244', 'COMICVINE')"#)
+                .bind(&file).execute(&db.pool).await.unwrap();
+
+            reembed_repaired(&db, vec!["run_2".to_string()]).await;
+
+            if setting == Some("false") {
+                assert_eq!(std::fs::read(&file).unwrap(), before, "ComicInfo writing off: left as it is");
+            } else {
+                let xml = crate::metadata_writer::read_comicinfo_from_zip(Path::new(&file)).unwrap().expect("ComicInfo.xml");
+                assert!(!xml.contains("<Format>Annual</Format>"), "no longer an annual's:\n{xml}");
+                assert!(xml.contains("911244"), "the run issue's own id:\n{xml}");
+            }
+            db.pool.close().await;
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     // #271 through a real scan: a renamed run file whose ComicInfo says <Format>Annual</Format> (the
@@ -5436,6 +5744,9 @@ mod tests {
         assert_eq!(r5.get::<String, _>("id"), "run_5", "the scan repaired the split it found");
         assert_eq!(r5.get::<i64, _>("annual"), 0);
         assert!(rows.iter().all(|r| r.get::<String, _>("id") != "ann_5"), "and dropped the twin");
+        // beta.030: and wrote the repaired file's ComicInfo.xml as the run's #5 (writing is on by default).
+        let xml5 = crate::metadata_writer::read_comicinfo_from_zip(Path::new(&split5)).unwrap();
+        assert!(xml5.as_deref().is_some_and(|x| x.contains("911247") && !x.contains("<Format>Annual</Format>")), "the repaired file is the run's now: {xml5:?}");
         let r7 = by_file(&lane_id7);
         assert_ne!(r7.get::<String, _>("id"), "sp_7", "a Special's row is not the run's");
         assert_eq!(r7.get::<i64, _>("annual"), 1, "a lane row's id proves nothing: the Format decides");

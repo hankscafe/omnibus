@@ -843,7 +843,7 @@ pub async fn run_series_json_export(db: &Db, series_ids: Option<Vec<String>>) ->
 }
 
 /// Reads the archive's ComicInfo.xml entry, if present. Cheap (only the small XML entry is read).
-fn read_comicinfo_from_zip(path: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_comicinfo_from_zip(path: &Path) -> anyhow::Result<Option<String>> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
     for i in 0..archive.len() {
@@ -1008,6 +1008,46 @@ fn embed_into_archive(file_path: &str, generated_xml: &str, convert: Option<(boo
     inject_xml_into_zip(file_path, generated_xml)
 }
 
+/// beta.030 (#237): a zip whose index (the central directory at its end) is damaged though its entries
+/// are whole can't be opened the usual way - "Invalid Central Directory header" on nine of a reporter's
+/// files - so its ComicInfo.xml failed on every sync. Here its entries are read in order from their
+/// own headers instead and written into `tmp_path` with the ComicInfo.xml (merged with the file's own,
+/// like any embed), which repairs the index too. Nothing is written unless the read reaches the index
+/// (every entry read whole, its checksum checked) and the new archive opens; a size the headers don't
+/// carry (a streamed zip) or a name used twice fails it. Returns the entries kept.
+fn rebuild_from_local_headers(path: &Path, tmp_path: &Path, generated_xml: &str, file_path: &str) -> anyhow::Result<usize> {
+    let mut reader = std::io::BufReader::new(File::open(path)?);
+    let mut writer = ZipWriter::new(File::create(tmp_path)?);
+    let mut existing_xml: Option<String> = None;
+    let mut entries = 0usize;
+    while let Some(mut entry) = zip::read::read_zipfile_from_stream(&mut reader)? {
+        let name = entry.name()?.to_string();
+        if name.eq_ignore_ascii_case("comicinfo.xml") {
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml)?;
+            existing_xml = Some(xml);
+            continue;
+        }
+        let options = SimpleFileOptions::default().compression_method(entry.compression());
+        if entry.is_dir() {
+            writer.add_directory(name, options)?;
+        } else {
+            writer.start_file(name, options)?;
+            std::io::copy(&mut entry, &mut writer)?;
+        }
+        entries += 1;
+    }
+    let xml = match existing_xml.as_deref() {
+        Some(existing) => merge_comicinfo(generated_xml, existing, file_path),
+        None => generated_xml.to_string(),
+    };
+    writer.start_file("ComicInfo.xml", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+    writer.write_all(xml.as_bytes())?;
+    writer.finish()?;
+    ZipArchive::new(File::open(tmp_path)?)?;
+    Ok(entries)
+}
+
 /// Rewrites the ZIP to include the new ComicInfo.xml, preserving the source compression of every entry.
 fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
     let path = Path::new(file_path);
@@ -1046,7 +1086,17 @@ fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
     let result = (|| -> anyhow::Result<crate::converter::FileStamp> {
         let file = File::open(path)?;
         let opened = crate::converter::FileStamp::of(&file.metadata()?);
-        let mut archive = ZipArchive::new(file)?;
+        let mut archive = match ZipArchive::new(file) {
+            Ok(archive) => archive,
+            // beta.030 (#237): a damaged index (central directory) over whole entries.
+            Err(zip::result::ZipError::InvalidArchive(why)) => {
+                let entries = rebuild_from_local_headers(path, &tmp_path, generated_xml, file_path)
+                    .map_err(|e| anyhow::anyhow!("its zip index is damaged ({why}) and it couldn't be rebuilt from its entries, so it was left as it is: {e}"))?;
+                log::warn!("[Writer] {}'s zip index (central directory) is damaged ({}); its ComicInfo.xml was written into a copy rebuilt from its {} entries, which repairs the index.", file_path, why, entries);
+                return Ok(opened);
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         let tmp_file = File::create(&tmp_path)?;
         let mut zip_writer = ZipWriter::new(tmp_file);
@@ -1346,6 +1396,114 @@ mod tests {
     // Some archives from the wild name two entries alike. zip's writer refuses to write a name twice
     // (since 2.x) and the embed copies every entry, so this proves the copy sees each name once - the
     // last copy, which by_name always served - and the embed still goes through.
+    // ==== beta.030 (#237): "invalid Zip archive: Invalid Central Directory header" on write. The
+    // reporter's files aren't here, so the tests make that error: a whole archive whose index (central
+    // directory) is damaged. ZipArchive refuses it with exactly that message; the embed rebuilds it
+    // from its entries' own headers. A file that can't be read whole that way is left as it is.
+
+    /// A cbz with two pages and a ComicInfo.xml carrying a tag Omnibus doesn't model; `streamed` writes
+    /// it the way a streaming tool does (sizes after the data, not in the entry headers).
+    fn cbz_237(dir: &Path, name: &str, streamed: bool) -> std::path::PathBuf {
+        let p = dir.join(name);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let add = |zw: &mut dyn FnMut(&str, &[u8])| {
+            zw("ComicInfo.xml", b"<?xml version=\"1.0\"?><ComicInfo><Series>Old</Series><Count>70</Count></ComicInfo>");
+            zw("page_0001.jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            zw("page_0002.jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 9, 9, 9, 9, 9, 9]);
+        };
+        if streamed {
+            let mut zw = ZipWriter::new_stream(File::create(&p).unwrap());
+            add(&mut |n, b| { zw.start_file(n, opts).unwrap(); zw.write_all(b).unwrap(); });
+            zw.finish().unwrap();
+        } else {
+            let mut zw = ZipWriter::new(File::create(&p).unwrap());
+            add(&mut |n, b| { zw.start_file(n, opts).unwrap(); zw.write_all(b).unwrap(); });
+            zw.finish().unwrap();
+        }
+        p
+    }
+
+    /// Breaks the signature of the archive's second central-directory record (the first left whole,
+    /// so the reader finds the index and fails inside it).
+    fn damage_index(p: &Path) {
+        let mut bytes = std::fs::read(p).unwrap();
+        let at = bytes.windows(4).enumerate().filter(|(_, w)| *w == [0x50, 0x4B, 0x01, 0x02]).nth(1).expect("a second central-directory record").0;
+        bytes[at + 3] = 0x00;
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn entry_bytes(p: &Path, name: &str) -> Vec<u8> {
+        let mut za = ZipArchive::new(File::open(p).unwrap()).unwrap();
+        let mut out = Vec::new();
+        za.by_name(name).unwrap().read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_damaged_zip_index_is_the_reported_error_and_the_embed_rebuilds_the_archive() {
+        let dir = std::env::temp_dir().join(format!("omnibus_cd237_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cbz = cbz_237(&dir, "The Amazing Spider-Man #057 (2024).cbz", false);
+        let intact = dir.join("intact.cbz");
+        std::fs::copy(&cbz, &intact).unwrap();
+        damage_index(&cbz);
+        let err = ZipArchive::new(File::open(&cbz).unwrap()).expect_err("the damaged index refuses to open").to_string();
+        assert_eq!(err, "invalid Zip archive: Invalid Central Directory header", "the reported error");
+
+        let generated = "<?xml version=\"1.0\"?>\n<ComicInfo>\n  <Series>The Amazing Spider-Man</Series>\n  <Number>57</Number>\n</ComicInfo>";
+        assert!(inject_xml_into_zip(cbz.to_str().unwrap(), generated), "the embed succeeds");
+
+        let mut za = ZipArchive::new(File::open(&cbz).unwrap()).expect("the index is whole again");
+        let mut names: Vec<String> = (0..za.len()).map(|i| za.by_index(i).unwrap().name().unwrap().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["ComicInfo.xml", "page_0001.jpg", "page_0002.jpg"]);
+        for page in ["page_0001.jpg", "page_0002.jpg"] {
+            assert_eq!(entry_bytes(&cbz, page), entry_bytes(&intact, page), "{page} byte for byte");
+        }
+        let xml = read_comicinfo_from_zip(&cbz).unwrap().unwrap();
+        assert!(xml.contains("<Series>The Amazing Spider-Man</Series>") && xml.contains("<Number>57</Number>"), "{xml}");
+        assert!(xml.contains("<Count>70</Count>"), "the file's own tags are carried over, as in any embed:\n{xml}");
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left.len(), 2, "no temp file left: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_zip_that_cannot_be_read_whole_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("omnibus_cd237x_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A streamed zip: its entry headers carry no sizes, so its entries can't be read without the index.
+        let streamed = cbz_237(&dir, "Streamed #001.cbz", true);
+        damage_index(&streamed);
+        // Cut short inside a page's data. (Cut inside the index instead, every entry is still whole
+        // and the rebuild rightly keeps them all.)
+        let cut = cbz_237(&dir, "Cut #001.cbz", false);
+        let bytes = std::fs::read(&cut).unwrap();
+        let page2 = bytes.windows(13).position(|w| w == b"page_0002.jpg").unwrap();
+        std::fs::write(&cut, &bytes[..page2 + 13 + 2]).unwrap();
+        // A whole archive with one page's bytes changed: its checksum fails.
+        let flipped = cbz_237(&dir, "Flipped #001.cbz", false);
+        let mut bytes = std::fs::read(&flipped).unwrap();
+        let name_at = bytes.windows(13).position(|w| w == b"page_0002.jpg").unwrap();
+        bytes[name_at + 13 + 2] ^= 0xFF;
+        std::fs::write(&flipped, &bytes).unwrap();
+        damage_index(&flipped);
+        // A name used twice: the usual embed keeps the later copy (the index says which); without
+        // the index nothing says which copy is the one, so it is left as it is.
+        let twice = dir.join("Twice #001.cbz");
+        std::fs::write(&twice, crate::converter::stored_zip(&[("01.jpg", b"FIRST"), ("02.jpg", b"TWO"), ("01.jpg", b"SECOND")])).unwrap();
+        damage_index(&twice);
+
+        for p in [&streamed, &cut, &flipped, &twice] {
+            let before = std::fs::read(p).unwrap();
+            assert!(!inject_xml_into_zip(p.to_str().unwrap(), "<?xml version=\"1.0\"?>\n<ComicInfo>\n  <Number>1</Number>\n</ComicInfo>"), "{p:?}");
+            assert_eq!(std::fs::read(p).unwrap(), before, "{p:?} left as it is");
+        }
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left.len(), 4, "no temp file left: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn embed_rewrites_an_archive_with_a_repeated_entry_name() {
         let dir = std::env::temp_dir().join(format!("omnibus_embed_dup_{}", uuid::Uuid::new_v4()));

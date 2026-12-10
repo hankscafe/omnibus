@@ -19,5 +19,10 @@ export async function register() {
         // Initialize BullMQ Worker
         const { initWorker } = await import('./lib/queue');
         initWorker();
+
+        // beta.036: fill manga series' types (manga-type-fill.ts) a minute after start. Not awaited: a
+        // queue that can't be reached must never hold the start up.
+        const { queueMangaTypeFill } = await import('./lib/manga-type-fill');
+        void queueMangaTypeFill(60_000);
     }
 }

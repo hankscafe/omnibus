@@ -366,3 +366,59 @@ describe('POST /api/library/update — the book type is the admin\'s choice (Pri
         expect('bookType' in saved()).toBe(false);
     });
 });
+
+// beta.036: the series dialog's Manga Type (src/lib/manga-type.ts), handled like Book Type.
+const fillMocks = vi.hoisted(() => ({ queueMangaTypeFill: vi.fn() }));
+vi.mock('@/lib/manga-type-fill', () => ({ queueMangaTypeFill: fillMocks.queueMangaTypeFill }));
+
+describe('Manga type (beta.036)', () => {
+    const manga = (over: Record<string, unknown> = {}) => ({ ...record(), isManga: true, mangaType: null, mangaTypeSource: null, ...over });
+    const body = (over: Record<string, unknown> = {}) => editorBody({ isManga: true, ...over });
+    const saved = () => mocks.seriesUpdate.mock.calls[0][0].data;
+
+    beforeEach(() => {
+        fillMocks.queueMangaTypeFill.mockReset().mockResolvedValue(undefined);
+        mocks.queueAdd.mockClear();
+        mocks.seriesUpdate.mockClear();
+        mocks.safeRelocateFolder.mockClear();
+    });
+
+    it("writes a chosen type as the admin's, counts it as a change and re-embeds the files - without moving the series", async () => {
+        mocks.seriesFindFirst.mockResolvedValue(manga({ mangaType: 'MANHWA', mangaTypeSource: 'ANILIST' }));
+
+        const res = await POST(req(body({ mangaType: 'OEL' })));
+
+        expect((await res.json()).changed).toBe(true);
+        expect(saved()).toMatchObject({ mangaType: 'OEL', mangaTypeSource: 'ADMIN', libraryId: 'L1', isManga: true, folderPath: PATH });
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(mocks.queueAdd).toHaveBeenCalledWith('EMBED_METADATA', expect.objectContaining({ seriesId: 'S1' }), expect.anything());
+        expect(fillMocks.queueMangaTypeFill).not.toHaveBeenCalled();
+    });
+
+    it("makes a detected type the admin's when it is chosen", async () => {
+        mocks.seriesFindFirst.mockResolvedValue(manga({ mangaType: 'MANHWA', mangaTypeSource: 'ANILIST' }));
+
+        await POST(req(body({ mangaType: 'MANHWA' })));
+
+        expect(saved()).toMatchObject({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
+    });
+
+    it('hands the type back for Automatic and asks again now', async () => {
+        mocks.seriesFindFirst.mockResolvedValue(manga({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' }));
+
+        await POST(req(body({ mangaType: null })));
+
+        expect(saved()).toMatchObject({ mangaType: null, mangaTypeSource: null });
+        expect(fillMocks.queueMangaTypeFill).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves the type alone on a save that sends none, the same one, or one it does not know', async () => {
+        for (const sent of [{}, { mangaType: 'MANHWA' }, { mangaType: 'WEBTOON' }]) {
+            mocks.seriesFindFirst.mockResolvedValue(manga({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' }));
+            const res = await POST(req(body(sent)));
+            expect((await res.json()).changed).toBe(false);
+        }
+        expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+        expect(fillMocks.queueMangaTypeFill).not.toHaveBeenCalled();
+    });
+});

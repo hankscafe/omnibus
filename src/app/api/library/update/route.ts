@@ -1,4 +1,5 @@
 // src/app/api/library/update/route.ts
+import { isMangaType } from '@/lib/manga-type';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import fs from 'fs-extra';
@@ -49,7 +50,7 @@ export async function POST(request: Request) {
     const userId = session?.user?.id || 'System';
 
     const body = await request.json();
-    const { currentPath, name, year, publisher, cvId, monitored, isManga, status, bookType, seriesGroup,
+    const { currentPath, name, year, publisher, cvId, monitored, isManga, status, bookType, mangaType, seriesGroup,
             description, universe, imprint, writeToFile, lockMetadata, clearCustomMetadata } = body;
     // #199 ComicInfo defaults from the series editor's Credits/Story & Tags/Details tabs — the
     // shared fragment (also used by match-series) converts + validates them; absent keys touch
@@ -71,6 +72,10 @@ export async function POST(request: Request) {
     // to the files and Metron, and anything else - including no bookType at all - leaves it alone.
     const bookTypeGiven = bookType === null || (BOOK_TYPES as readonly string[]).includes(bookType);
     const parsedBookType: string | null = bookTypeGiven ? bookType : null;
+    // beta.036: the admin's manga type (src/lib/manga-type.ts), the same way: a type is their choice,
+    // null hands it back to the genres and AniList, anything else leaves it alone.
+    const mangaTypeGiven = mangaType === null || isMangaType(mangaType);
+    const parsedMangaType: string | null = mangaTypeGiven ? mangaType : null;
 
     const existingRecord = await prisma.series.findFirst({
         where: { folderPath: currentPath }
@@ -146,6 +151,9 @@ export async function POST(request: Request) {
     const bookTypeChanged = bookTypeGiven && !!existingRecord && (
         (parsedBookType ?? null) !== (existingRecord.bookType ?? null) ||
         (parsedBookType !== null && existingRecord.bookTypeSource !== 'ADMIN'));
+    const mangaTypeChanged = mangaTypeGiven && !!existingRecord && (
+        (parsedMangaType ?? null) !== (existingRecord.mangaType ?? null) ||
+        (parsedMangaType !== null && existingRecord.mangaTypeSource !== 'ADMIN'));
 
     if (existingRecord) {
         narrativeChanged =
@@ -164,6 +172,7 @@ export async function POST(request: Request) {
             parsedIsManga !== existingRecord.isManga ||
             (status ? status !== existingRecord.status : false) ||
             bookTypeChanged ||
+            mangaTypeChanged ||
             (parsedCvId !== null && parsedCvId.toString() !== existingRecord.metadataId) ||
             targetLib.id !== existingRecord.libraryId;
         const pathChanged = currentPath.replace(/\\/g, '/').toLowerCase() !== activePath.toLowerCase();
@@ -198,6 +207,7 @@ export async function POST(request: Request) {
                 libraryId: targetLib.id,
                 status: status || existingRecord.status,
                 ...(bookTypeChanged ? { bookType: parsedBookType, bookTypeSource: parsedBookType ? 'ADMIN' : null } : {}),
+                ...(mangaTypeChanged ? { mangaType: parsedMangaType, mangaTypeSource: parsedMangaType ? 'ADMIN' : null } : {}),
                 ...(seriesGroup !== undefined ? { seriesGroup: seriesGroup || null } : {}),
                 ...(description !== undefined ? { description: description || null } : {}),
                 ...(universe !== undefined ? { universe: universe || null } : {}),
@@ -208,6 +218,11 @@ export async function POST(request: Request) {
                 ...(lockMetadata && narrativeChanged ? { hasCustomMetadata: true } : {})
             }
         });
+
+        if (mangaTypeChanged && parsedMangaType === null) {
+            const { queueMangaTypeFill } = await import('@/lib/manga-type-fill');
+            await queueMangaTypeFill();
+        }
 
         if (currentPath.replace(/\\/g, '/').toLowerCase() !== activePath.toLowerCase()) {
             const issues = await prisma.issue.findMany({ where: { seriesId: existingRecord.id } });

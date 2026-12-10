@@ -5009,7 +5009,7 @@ mod tests {
         r#"CREATE TABLE "ReadProgress" ("issueId" TEXT)"#,
         r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "folderPath" TEXT, name TEXT, year INTEGER, publisher TEXT,
             "metadataId" TEXT, "metadataSource" TEXT, "matchState" TEXT, "cvId" INTEGER, "metronId" INTEGER,
-            "isManga" INTEGER DEFAULT 0, "seriesGroup" TEXT, "libraryId" TEXT, description TEXT, status TEXT,
+            "isManga" INTEGER DEFAULT 0, "mangaType" TEXT, "seriesGroup" TEXT, "libraryId" TEXT, description TEXT, status TEXT,
             "bookType" TEXT, "bookTypeSource" TEXT, genres TEXT, universe TEXT, monitored INTEGER DEFAULT 0, "coverUrl" TEXT,
             "remoteCoverUrl" TEXT, "hasCustomCover" INTEGER DEFAULT 0, "seriesJsonWritten" INTEGER DEFAULT 0,
             writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT, characters TEXT,
@@ -5620,7 +5620,7 @@ mod tests {
             for ddl in [
                 r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
                 r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                     "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
                     writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
                     characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,

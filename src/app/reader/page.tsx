@@ -1,5 +1,6 @@
 "use client"
 
+import { mangaDirection } from '@/lib/manga-type';
 import { useState, useEffect, useCallback, useRef, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
@@ -322,7 +323,8 @@ function ReaderContent() {
             setBookmarks(bookmarkData.bookmarks.map((b) => b.pageIndex));
         }
 
-        if (seriesData && seriesData.downloadedIssues && seriesData.isManga) setSettings(s => ({ ...s, readingMode: 'rtl' }));
+        // beta.036: a manga reads right-to-left unless its type is a left-to-right one (manga-type.ts).
+        if (seriesData && seriesData.downloadedIssues && mangaDirection(seriesData) === 'rtl') setSettings(s => ({ ...s, readingMode: 'rtl' }));
 
         // #270: opened from a list that still holds this file → the list decides what's next, from any
         // series, and its last entry you have a file for is the end even when the series goes on.

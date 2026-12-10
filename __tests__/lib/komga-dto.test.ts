@@ -245,6 +245,17 @@ describe('komga dto: series', () => {
         expect(dto.booksMetadata.tags).toEqual([]);
     });
 
+    // beta.036: a manhwa, manhua or OEL series reads left-to-right; a manga with no type or MANGA as before.
+    it('reads a manga left-to-right only when its type is a left-to-right one', () => {
+        const direction = (over: Record<string, unknown>) =>
+            toSeriesDto(baseSeries(over), { booksCount: 0, booksReadCount: 0, booksInProgressCount: 0 }, []).metadata.readingDirection;
+        expect(direction({ isManga: true, mangaType: null })).toBe('RIGHT_TO_LEFT');
+        expect(direction({ isManga: true, mangaType: 'MANGA' })).toBe('RIGHT_TO_LEFT');
+        expect(direction({ isManga: true, mangaType: 'MANHWA' })).toBe('LEFT_TO_RIGHT');
+        expect(direction({ isManga: true, mangaType: 'OEL' })).toBe('LEFT_TO_RIGHT');
+        expect(direction({ isManga: false, mangaType: 'MANGA' })).toBe('LEFT_TO_RIGHT');
+    });
+
     it('reads right-to-left for manga, honours languageISO, and tolerates nulls', () => {
         const dto = toSeriesDto(
             baseSeries({ isManga: true, languageISO: 'ja', description: null, publisher: null, genres: null, libraryId: null, year: 0, status: 'Ended', tags: '["Shonen"]' }),

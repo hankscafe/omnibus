@@ -105,7 +105,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
                i."releaseDate", i.universe as issue_universe,
                i.genres, i."storyArcs", i."metadataId" as issue_meta_id, i."metadataSource" as issue_meta_source,
                s.id as series_id, s.name as series_name, s.publisher, s.year, s."folderPath",
-               s.universe as series_universe, s."seriesGroup" as series_group, CAST(s."isManga" AS INTEGER) AS "isManga", s."metadataId" as series_meta_id, s."metadataSource" as series_meta_source,
+               s.universe as series_universe, s."seriesGroup" as series_group, CAST(s."isManga" AS INTEGER) AS "isManga", s."mangaType" as series_manga_type, s."metadataId" as series_meta_id, s."metadataSource" as series_meta_source,
                s.genres as series_genres,
                s.writers as series_writers, s.artists as series_artists, s."coverArtists" as series_cover_artists,
                s.colorists as series_colorists, s.letterers as series_letterers, s.characters as series_characters,
@@ -407,7 +407,10 @@ fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String 
     let metron_id = if is_metron_series { series_id_ok.unwrap_or("") } else { "" };
     let metron_issue_id = if is_metron_issue { issue_id_ok.unwrap_or("") } else { "" };
 
-    let manga_tag = if is_manga { "YesAndRightToLeft" } else { "No" };
+    // beta.036: a manhwa, manhua or OEL series reads left-to-right (manga_type.rs); a manga with no type
+    // stays right-to-left as before.
+    let manga_type: Option<String> = row.try_get::<Option<String>, _>("series_manga_type").unwrap_or(None);
+    let manga_tag = crate::manga_type::comic_info_manga_value(is_manga, manga_type.as_deref());
 
     // Tag order follows the anansi-project ComicInfo schema listing (#199 widened the set from ~21
     // to the full complement). Consumers match by name, so the order is cosmetic — but keeping the
@@ -580,7 +583,7 @@ pub(crate) async fn write_series_json(db: &Db, series_id: &str) -> bool {
     let series = match sqlx::query(
         // seriesJsonWritten is CAST for the Any driver — SQLite's BOOLEAN decltype has no mapping.
         r#"SELECT name, publisher, status, description, year, "cvId", "metadataSource", "metadataId",
-                  "folderPath", "bookType", "remoteCoverUrl", "coverUrl", imprint, "ageRating",
+                  "folderPath", "bookType", "remoteCoverUrl", "coverUrl", imprint, "ageRating", "mangaType",
                   CAST("seriesJsonWritten" AS INTEGER) AS "seriesJsonWritten"
            FROM "Series" WHERE id = $1"#,
     )
@@ -799,6 +802,10 @@ pub(crate) async fn write_series_json(db: &Db, series_id: &str) -> bool {
     }
     if booktype_guessed {
         omnibus_block.insert("booktype_guessed".to_string(), serde_json::Value::Bool(true));
+    }
+    // beta.036: the manga type, when the series has one (a file for a series without one is unchanged).
+    if let Some(manga_type) = series.try_get::<Option<String>, _>("mangaType").unwrap_or(None).filter(|s| !s.is_empty()) {
+        omnibus_block.insert("manga_type".to_string(), serde_json::Value::String(manga_type));
     }
     if !omnibus_block.is_empty() {
         series_json["omnibus"] = serde_json::Value::Object(omnibus_block);
@@ -1310,7 +1317,7 @@ mod tests {
             for ddl in [
                 r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
                 r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                     "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
                     writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
                     characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
@@ -1609,7 +1616,7 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
             r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                 "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
                 writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
                 characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
@@ -1725,6 +1732,22 @@ mod tests {
         let xml3 = read_comicinfo_from_zip(&cbz).unwrap().unwrap();
         assert!(xml3.contains("<BlackAndWhite>No</BlackAndWhite>"), "issue's explicit No must beat series Yes:\n{xml3}");
 
+        // beta.036: <Manga> - a comic says No; a manga with no type or MANGA right-to-left as before, and
+        // the left-to-right types "Yes" (never "No", which a rescan would read as "not manga").
+        assert!(xml3.contains("<Manga>No</Manga>"), "a comic says No:\n{xml3}");
+        for (manga_type, want) in [(None, "YesAndRightToLeft"), (Some("MANGA"), "YesAndRightToLeft"),
+                                   (Some("MANHWA"), "Yes"), (Some("MANHUA"), "Yes"), (Some("OEL"), "Yes")] {
+            sqlx::query(r#"UPDATE "Series" SET "isManga" = 1, "mangaType" = $1 WHERE id = 's199'"#)
+                .bind(manga_type.map(|t: &str| t.to_string())).execute(&db.pool).await.unwrap();
+            let (ok, _, _) = process_embed_job(
+                db.clone(),
+                EmbedRequest { series_id: Some("s199".to_string()), issue_ids: None },
+            ).await.expect("embed job");
+            assert_eq!(ok, 1);
+            let xml = read_comicinfo_from_zip(&cbz).unwrap().unwrap();
+            assert!(xml.contains(&format!("<Manga>{want}</Manga>")), "{manga_type:?} must write {want}:\n{xml}");
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1759,7 +1782,7 @@ mod tests {
             for ddl in [
                 r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
                 r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                    "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                     "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
                     writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
                     characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
@@ -1840,7 +1863,7 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
             r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                 "metadataId" TEXT, "metadataSource" TEXT, genres TEXT, description TEXT, status TEXT,
                 "bookType" TEXT, "cvId" INTEGER, "remoteCoverUrl" TEXT, "coverUrl" TEXT, imprint TEXT,
                 "ageRating" TEXT, "seriesJsonWritten" INTEGER DEFAULT 0,
@@ -1952,6 +1975,14 @@ mod tests {
         assert_eq!(parsed_bt["metadata"]["booktype"], "TPB");
         assert!(parsed_bt["omnibus"].get("booktype_guessed").is_none(), "a real bookType is not a guess:
 {raw_bt}");
+        // beta.036: no manga type, no key; a type is recorded under our namespace.
+        assert!(parsed_bt.get("omnibus").and_then(|o| o.get("manga_type")).is_none(), "no type, no key:\n{raw_bt}");
+        sqlx::query(r#"UPDATE "Series" SET "isManga" = 1, "mangaType" = 'MANHWA' WHERE id = 's203'"#).execute(&db.pool).await.unwrap();
+        assert!(write_series_json(&db, "s203").await, "series.json rewrites with the manga type");
+        let raw_mt = std::fs::read_to_string(folder.join("series.json")).expect("series.json");
+        let parsed_mt: serde_json::Value = serde_json::from_str(&raw_mt).expect("valid json");
+        assert_eq!(parsed_mt["omnibus"]["manga_type"], "MANHWA");
+        sqlx::query(r#"UPDATE "Series" SET "isManga" = 0, "mangaType" = NULL WHERE id = 's203'"#).execute(&db.pool).await.unwrap();
 
         // #203 LOCAL: a local edition's books are recorded by NUMBER ("local:1"), never by a
         // provider id they don't have — that is what the local sync restores them from.

@@ -40,6 +40,7 @@ import { CoveredIssuesSection } from "@/components/covered-issues-section"
 import { requestNameFor, requestLaneFor } from "@/lib/utils/request-name"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
 import { dialogBookTypePayload, dialogChoice } from "@/lib/book-type"
+import { MANGA_TYPES, MANGA_TYPE_LABELS, automaticMangaLabel, dialogMangaChoice, dialogMangaTypePayload } from "@/lib/manga-type"
 import { RefreshMetadataButton } from "@/components/refresh-metadata-button"
 import { RefillBlanksButton } from "@/components/refill-blanks-button"
 import type { AdminConfigResponse } from '@/types/api/config';
@@ -66,6 +67,7 @@ interface SeriesEditForm {
   isManga: boolean;
   status: string;
   bookType: string;
+  mangaType: string;
 }
 
 // One row of the Bulk Issue Editor, as text fields.
@@ -139,7 +141,7 @@ function SeriesContent() {
   // not on disk; each carries `coveredBy` naming the book.
   const [coveredIssues, setCoveredIssues] = useState<CoveredIssue[]>([]);
 
-  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
+  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, mangaType?: string | null, mangaTypeSource?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
     name: "", cover: null, cvId: null, metadataId: null, metadataSource: 'COMICVINE', path: null, id: null, isFavorite: false, isFollowing: false, publisher: null, year: null, description: null, status: null, bookType: null, monitored: false, isManga: false, matchState: 'MATCHED', hasCustomCover: false, genres: []
   });
 
@@ -171,7 +173,7 @@ function SeriesContent() {
   const [isSearchingMore, setIsSearchingMore] = useState(false);
 
   const [editModalOpen, setEditModalOpen] = useState(false);
-  const [editForm, setEditForm] = useState<SeriesEditForm>({ name: "", publisher: "", year: "", cvId: "", monitored: false, isManga: false, status: "Ongoing", bookType: "AUTO" });
+  const [editForm, setEditForm] = useState<SeriesEditForm>({ name: "", publisher: "", year: "", cvId: "", monitored: false, isManga: false, status: "Ongoing", bookType: "AUTO", mangaType: "AUTO" });
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [metaModalOpen, setMetaModalOpen] = useState(false);
   const [metaMode, setMetaMode] = useState<'series' | 'issue'>('series');
@@ -384,6 +386,8 @@ function SeriesContent() {
                 status: data.status || null,
                 bookType: data.bookType || null,
                 bookTypeSource: data.bookTypeSource || null,
+                mangaType: data.mangaType || null,
+                mangaTypeSource: data.mangaTypeSource || null,
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 universe: data.universe || null,
@@ -400,7 +404,8 @@ function SeriesContent() {
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 status: data.status || 'Ongoing',
-                bookType: dialogChoice({ bookType: data.bookType || null, bookTypeSource: data.bookTypeSource || null })
+                bookType: dialogChoice({ bookType: data.bookType || null, bookTypeSource: data.bookTypeSource || null }),
+                mangaType: dialogMangaChoice({ mangaType: data.mangaType || null, mangaTypeSource: data.mangaTypeSource || null })
             });
 
             // --- FIX: Intelligently fallback to the first missing issue if nothing is downloaded yet ---
@@ -982,7 +987,8 @@ function SeriesContent() {
                   monitored: editForm.monitored,
                   isManga: editForm.isManga,
                   status: editForm.status,
-                  ...dialogBookTypePayload(editForm.bookType, seriesInfo)
+                  ...dialogBookTypePayload(editForm.bookType, seriesInfo),
+                  ...dialogMangaTypePayload(editForm.mangaType, seriesInfo)
               })
           });
           if (!res.ok) throw new Error("Failed to save info.");
@@ -2580,6 +2586,21 @@ function SeriesContent() {
                           <Label htmlFor="isManga" className="cursor-pointer">Flag as Manga</Label>
                       </div>
                   </div>
+                  {editForm.isManga && (
+                      <div className="grid gap-2">
+                          <Label>Manga Type</Label>
+                          <Select value={editForm.mangaType} onValueChange={(v) => setEditForm({...editForm, mangaType: v})}>
+                              <SelectTrigger aria-label="Manga Type" className="bg-background border-border h-12 sm:h-10">
+                                  <SelectValue placeholder="Automatic" />
+                              </SelectTrigger>
+                              <SelectContent className="bg-popover border-border">
+                                  <SelectItem value="AUTO">{automaticMangaLabel(seriesInfo)}</SelectItem>
+                                  {MANGA_TYPES.map(t => <SelectItem key={t} value={t}>{MANGA_TYPE_LABELS[t]}</SelectItem>)}
+                              </SelectContent>
+                          </Select>
+                          <p className="text-[11px] text-muted-foreground leading-snug">The reading direction in the reader and Komga apps, and the files&apos; ComicInfo. A reader setting you saved for this series still wins.</p>
+                      </div>
+                  )}
 
                   <Button variant="secondary" className="w-full border border-border hover:bg-muted font-semibold mt-1 h-auto py-2.5 whitespace-normal leading-snug text-center" onClick={() => { setEditModalOpen(false); setMetaMode('series'); setMetaModalOpen(true); }}>
                       <Tags className="w-4 h-4 mr-2 shrink-0" /> Edit Metadata (Description, Universe, Series Group)

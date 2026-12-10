@@ -555,6 +555,8 @@ export async function GET(request: Request) {
       bookTypeSource: seriesRecord?.bookTypeSource || null,
       monitored: seriesRecord?.monitored || false,
       isManga: seriesRecord?.isManga || false,
+      mangaType: seriesRecord?.mangaType || null,
+      mangaTypeSource: seriesRecord?.mangaTypeSource || null,
       // Sanitize provider HTML before it reaches the dangerouslySetInnerHTML synopsis sink (stored
       // XSS), resolving provider-relative wiki links so they stop 404ing on the Omnibus origin.
       description: sanitizeDescription(seriesRecord?.description, providerWikiBase(seriesRecord?.metadataSource)) || null,

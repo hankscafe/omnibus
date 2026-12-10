@@ -226,7 +226,7 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
             r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0,
+                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
                 "metadataId" TEXT, "metadataSource" TEXT, genres TEXT,
                 writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
                 characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,

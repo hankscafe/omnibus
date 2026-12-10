@@ -106,6 +106,9 @@ export interface SeriesPayload {
     bookTypeSource: string | null;
     monitored: boolean;
     isManga: boolean;
+    /** beta.036: 'MANGA' | 'MANHWA' | 'MANHUA' | 'OEL' or null (src/lib/manga-type.ts), and who set it. */
+    mangaType: string | null;
+    mangaTypeSource: string | null;
     description: string | null;
     universe: string | null;
     genres: string[];

@@ -247,6 +247,13 @@ model Series {
   // sources were recorded. ADMIN is never replaced; FILE and METRON replace a Print nobody chose
   // (null, GUESS, SERIES_JSON). src/lib/book-type.ts, omnibus-engine/src/book_type.rs.
   bookTypeSource  String?
+  // beta.036: a manga series' origin, which picks its reading direction: 'MANGA' (right-to-left) |
+  // 'MANHWA' | 'MANHUA' | 'OEL' (left-to-right); null = not known, read right-to-left as before.
+  // isManga still decides whether it is manga at all. src/lib/manga-type.ts, omnibus-engine/src/manga_type.rs.
+  mangaType       String?
+  // Who set mangaType: 'ADMIN' (never replaced) | 'ANILIST' | 'GENRE' | 'PUBLISHER' | 'NOT_FOUND'
+  // (AniList asked, no answer: not asked again). src/lib/manga-type-fill.ts.
+  mangaTypeSource String?
 
   // --- Smart Matcher ComicInfo defaults (#199, concept by CapitanoNemo78): series-wide values the
   // engine embeds into every issue's ComicInfo.xml. The first block MIRRORS an Issue column of the

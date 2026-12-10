@@ -3726,7 +3726,7 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
             r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
-                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" BOOLEAN DEFAULT false,
+                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" BOOLEAN DEFAULT false, "mangaType" TEXT,
                 "metadataId" TEXT, "metadataSource" TEXT, genres TEXT, description TEXT, status TEXT,
                 "bookType" TEXT, "cvId" INTEGER, "remoteCoverUrl" TEXT, "coverUrl" TEXT, imprint TEXT,
                 "ageRating" TEXT, "seriesJsonWritten" BOOLEAN DEFAULT false,

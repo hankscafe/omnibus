@@ -1600,3 +1600,38 @@ describe('Cron: BullMQ Worker Router', () => {
         expect(notifierSendAlert).not.toHaveBeenCalledWith('download_failed', expect.anything());
     });
 });
+
+// beta.036: the manga type fill runs a chunk at a time - the next chunk queues behind whatever waits -
+// and each library scan queues one for the series it added.
+const mangaFillMocks = vi.hoisted(() => ({ runChunk: vi.fn(), queueFill: vi.fn(), scan: vi.fn() }));
+vi.mock('@/lib/manga-type-fill', () => ({ runMangaTypeFillChunk: mangaFillMocks.runChunk, queueMangaTypeFill: mangaFillMocks.queueFill }));
+vi.mock('@/lib/library-scanner', () => ({ LibraryScanner: { scan: mangaFillMocks.scan } }));
+
+describe('Manga type fill jobs (beta.036)', () => {
+    beforeEach(() => {
+        (globalThis as any).omnibusWorker = null;
+        mocks.queueAdd.mockClear();
+        mangaFillMocks.queueFill.mockReset().mockResolvedValue(undefined);
+        mangaFillMocks.scan.mockReset().mockResolvedValue(undefined);
+    });
+
+    it('queues the next chunk only while series still wait for AniList', async () => {
+        initWorker();
+        mangaFillMocks.runChunk.mockResolvedValueOnce(true);
+        await mocks.workerCb.current({ id: 'fill_1', data: { type: 'MANGA_TYPE_FILL' }, updateProgress: vi.fn() });
+        expect(mocks.queueAdd).toHaveBeenCalledWith('MANGA_TYPE_FILL', { type: 'MANGA_TYPE_FILL' }, expect.objectContaining({ priority: JOB_PRIORITY.BACKGROUND }));
+
+        mocks.queueAdd.mockClear();
+        mangaFillMocks.runChunk.mockResolvedValueOnce(false);
+        await mocks.workerCb.current({ id: 'fill_2', data: { type: 'MANGA_TYPE_FILL' }, updateProgress: vi.fn() });
+        expect(mocks.queueAdd).not.toHaveBeenCalled();
+    });
+
+    it('queues a fill after a library scan', async () => {
+        initWorker();
+        mocks.systemSettingFindUnique.mockResolvedValue({ key: 'storage_deep_dive_last_run', value: Date.now().toString() });
+        await mocks.workerCb.current({ id: 'scan_1', data: { type: 'LIBRARY_SCAN' }, updateProgress: vi.fn() });
+        expect(mangaFillMocks.scan).toHaveBeenCalled();
+        expect(mangaFillMocks.queueFill).toHaveBeenCalledTimes(1);
+    });
+});

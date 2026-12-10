@@ -3,13 +3,15 @@
 import '@testing-library/jest-dom';
 import React from 'react';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import ReaderPage from '@/app/reader/page';
 
 // Mock hooks and routing
 const backMock = vi.hoisted(() => vi.fn());
+// The reader's URL; a test that needs the series loaded adds &series= (beta.036).
+const readerQuery = vi.hoisted(() => ({ current: '?path=/comics/batman-001.cbz' }));
 vi.mock('next/navigation', () => ({
-    useSearchParams: () => new URLSearchParams('?path=/comics/batman-001.cbz'),
+    useSearchParams: () => new URLSearchParams(readerQuery.current),
     useRouter: () => ({ back: backMock, replace: vi.fn(), push: vi.fn() })
 }));
 
@@ -266,5 +268,37 @@ describe('In-reader tagging (#199 round 2)', () => {
         render(<ReaderPage />);
         await waitFor(() => expect(screen.getByAltText(/^Page \d+$/)).toBeInTheDocument());
         expect(screen.queryByRole('button', { name: /Add a character, team, location or credit/i })).not.toBeInTheDocument();
+    });
+});
+
+// beta.036: a manga opens right-to-left (ArrowLeft turns forward) unless its type reads left-to-right.
+describe('Reader direction by manga type (beta.036)', () => {
+    afterEach(() => { readerQuery.current = '?path=/comics/batman-001.cbz'; });
+
+    const openWith = (series: Record<string, unknown>) => {
+        readerQuery.current = '?path=/comics/batman-001.cbz&series=/comics';
+        global.fetch = vi.fn().mockImplementation((url: string) => {
+            if (url.includes('/api/reader/pages')) return Promise.resolve({ ok: true, json: async () => ({ pages: ['page1.jpg', 'page2.jpg', 'page3.jpg'] }) });
+            if (url.includes('/api/progress')) return Promise.resolve({ ok: true, json: async () => ({ currentPage: 0, isCompleted: false, bookmarks: [], issueId: 'issue-1' }) });
+            if (url.includes('/api/library/series')) return Promise.resolve({ json: async () => ({ ...series, downloadedIssues: [] }) });
+            return Promise.resolve({ json: async () => ({}) });
+        });
+        render(<ReaderPage />);
+    };
+
+    it('turns forward with ArrowLeft for a manga with no type', async () => {
+        openWith({ isManga: true, mangaType: null });
+        await waitFor(() => expect(screen.getByAltText(/^Page \d+$/)).toBeInTheDocument());
+        fireEvent.keyDown(window, { key: 'ArrowLeft', code: 'ArrowLeft' });
+        await waitFor(() => expect(screen.getAllByText(/Page 2/i).length).toBeGreaterThan(0));
+    });
+
+    it('turns forward with ArrowRight for a manhwa', async () => {
+        openWith({ isManga: true, mangaType: 'MANHWA' });
+        await waitFor(() => expect(screen.getByAltText(/^Page \d+$/)).toBeInTheDocument());
+        fireEvent.keyDown(window, { key: 'ArrowLeft', code: 'ArrowLeft' });
+        expect(screen.queryAllByText(/Page 2/i)).toHaveLength(0);
+        fireEvent.keyDown(window, { key: 'ArrowRight', code: 'ArrowRight' });
+        await waitFor(() => expect(screen.getAllByText(/Page 2/i).length).toBeGreaterThan(0));
     });
 });

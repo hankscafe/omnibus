@@ -6,6 +6,7 @@
 // fields and calls .map / .toLowerCase / .toUpperCase / parseFloat on them without null checks —
 // so every mapper here yields a complete, typed object: arrays are never null, strings never
 // undefined, numbers never NaN. Pure functions; the DB side lives in ./data.ts.
+import { mangaDirection } from '@/lib/manga-type';
 import path from 'path';
 import { normalizeFractionNumbers } from '@/lib/utils/issue-parser';
 import { laneLabel, sortIssuesForDisplay } from '@/lib/utils/issue-sort';
@@ -22,6 +23,7 @@ export interface KomgaSeriesRow {
     folderPath: string;
     libraryId?: string | null;
     isManga?: boolean | null;
+    mangaType?: string | null;
     description?: string | null;
     status?: string | null;
     genres?: string | null;
@@ -344,7 +346,7 @@ export function toSeriesDto(series: KomgaSeriesRow, counts: SeriesCounts, author
             titleSortLock: false,
             summary: series.description ?? '',
             summaryLock: false,
-            readingDirection: series.isManga ? 'RIGHT_TO_LEFT' : 'LEFT_TO_RIGHT',
+            readingDirection: mangaDirection(series) === 'rtl' ? 'RIGHT_TO_LEFT' : 'LEFT_TO_RIGHT',
             readingDirectionLock: false,
             publisher: series.publisher ?? '',
             publisherLock: false,

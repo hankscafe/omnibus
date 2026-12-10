@@ -858,6 +858,22 @@ export function initWorker() {
                     });
                     
                     SystemNotifier.sendAlert('job_library_scan', { description: `Library scan complete. ${storageMessage}` }).catch(() => {});
+                    // beta.036: manga series the scan added get their type (manga-type-fill.ts).
+                    const { queueMangaTypeFill } = await import('@/lib/manga-type-fill');
+                    await queueMangaTypeFill();
+                    break;
+                }
+
+                case 'MANGA_TYPE_FILL': {
+                    // beta.036: Series.mangaType for manga series, a chunk at a time (manga-type-fill.ts):
+                    // the next chunk queues behind whatever is waiting, so a big library never holds the
+                    // single worker for long.
+                    const { runMangaTypeFillChunk } = await import('@/lib/manga-type-fill');
+                    if (await runMangaTypeFillChunk()) {
+                        await omnibusQueue.add('MANGA_TYPE_FILL', { type: 'MANGA_TYPE_FILL' }, {
+                            jobId: `MANGA_TYPE_FILL_${Date.now()}`, priority: JOB_PRIORITY.BACKGROUND, removeOnComplete: true, removeOnFail: true,
+                        });
+                    }
                     break;
                 }
 

@@ -784,12 +784,12 @@ Settings are organized into **8 task-focused tabs** — Metadata, Library & File
   * Archive Integrity: Scan your .cbz files to detect corrupted or incomplete zip archives.
   * Duplicate Files: Detect duplicate issues across your entire library and surface them as a dashboard health alert so you can reclaim wasted space. It knows that seven annual volumes' "#1"s are seven different comics.
 * **Real-Time System Health Dashboard:** A comprehensive, automated diagnostic engine that continuously monitors your server's vitals in the background. It proactively checks for:
-  * **API & Network Blocks:** Detects Cloudflare 403s (alerting you to use FlareSolverr) and monitors rate limits for ComicVine, Metron, and third-party hosters to gracefully pause and retry metadata syncing; Metron's real limits show with live countdowns.
+  * **API & Network Blocks:** Detects Cloudflare 403s (alerting you to use FlareSolverr), monitors rate limits for ComicVine and Metron to gracefully pause and retry metadata syncing (Metron's real limits show with live countdowns), and shows when a file hoster such as PixelDrain refused a download for its download limit.
   * **Storage Safety:** Calculates available drive space and actively prevents new downloads if your disk is critically full.
   * **System Configurations:** Ensures all API keys are valid, library directories are accessible to the Docker container, and that no external client downloads are stalled due to incorrect remote-path mappings.
   * **Maintenance Warnings:** Alerts you if database backups are out of date or if a new version of Omnibus is available on GitHub.
 * **Storage Analytics:** A beautiful visual dashboard breaking down your storage usage by publisher, tracking user engagement, and highlighting "Inactive Series" that you might want to delete to free up space.
-* **Indexer Support:** Plug in Prowlarr or Jackett to search dozens of trackers simultaneously, and use torznab IDs to prevent unwanted results.
+* **Indexer Support:** Plug in Prowlarr to search dozens of torrent and Usenet indexers at once, and use torznab category IDs to keep unwanted results out.
 * **Queue & History Management:** View active, pending, paused, and completed downloads with real-time progress bars, speeds, and ETA. Searches go in order of who is waiting — a single issue someone asked for, then whole-series requests and imports, then the Series Monitor's own searches — so a request made right after a monitor run starts within a search or two.
 * **Automated Post-Processing:** Once a comic is downloaded, Omnibus automatically:
   1. Extracts the file (if necessary).

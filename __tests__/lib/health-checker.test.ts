@@ -137,6 +137,37 @@ describe('System Health & Diagnostics', () => {
         expect(ok?.status).toBe('ok');
     });
 
+    // noteHosterLimit stamps when and which hoster refused for its download limit; the row names the
+    // hoster and its fix for a day (a daily quota), then goes back to Normal. Until beta.032 nothing
+    // wrote the stamp, so the row could never warn.
+    it('warns for a day after a file hoster refused a download for its download limit, naming it', async () => {
+        vi.mocked(fs.promises.statfs).mockResolvedValue({ bsize: 1024, bavail: 10 * 1024 * 1024 * 1024 / 1024 } as any);
+        const baseSettings = [
+            { key: 'cv_api_key', value: 'valid_key' },
+            { key: 'download_path', value: '/downloads' },
+            { key: 'last_backup_sync', value: Date.now().toString() },
+            { key: 'hoster_rate_limit_hoster', value: 'pixeldrain' },
+        ];
+        const at = (msAgo: number) => [...baseSettings, { key: 'hoster_rate_limit_time', value: (Date.now() - msAgo).toString() }];
+        const hosterRow = async () => (await runSystemHealthCheck()).checks.find(c => c.id === 'hoster_limit');
+
+        mocks.findManySettings.mockResolvedValue(at(5 * 60 * 1000));
+        const fresh = await hosterRow();
+        expect(fresh?.status).toBe('warning');
+        expect(fresh?.message).toContain('PixelDrain refused a download for its download limit');
+        expect(fresh?.message).toContain('API key');
+        expect(fresh?.actionLink).toBe('/admin/settings');
+
+        mocks.findManySettings.mockResolvedValue(at(2 * 60 * 60 * 1000)); // 2 h: still inside the day
+        expect((await hosterRow())?.status).toBe('warning');
+
+        mocks.findManySettings.mockResolvedValue(at(25 * 60 * 60 * 1000));
+        expect((await hosterRow())?.status).toBe('ok');
+
+        mocks.findManySettings.mockResolvedValue(baseSettings.filter(s => s.key !== 'hoster_rate_limit_hoster'));
+        expect((await hosterRow())?.status).toBe('ok');
+    });
+
     // #261: one host folder mounted as both /data/watched and /data/unmatched. Every sweep parked the
     // files it couldn't import back into the folder it read them from - 1.4.9 renamed them
     // "(copy 1)" each run, and the cross-mount move before that deleted them. The engine now refuses

@@ -282,9 +282,18 @@ export async function runSystemHealthCheck() {
         results.push({ id: 'metron_auth', name: 'Metron.Cloud Sign-in', status: 'ok', message: 'Signed in with an API token' });
     }
 
+    // A file hoster refused a download for its download limit (noteHosterLimit; PixelDrain's free cap).
+    // 24 hours, since such a limit is a daily quota. The download itself moved on to the next hoster.
     const hosterLimitTime = parseInt(config.hoster_rate_limit_time || '0');
     if (hosterLimitTime > Date.now() - (24 * 60 * 60 * 1000)) {
-        results.push({ id: 'hoster_limit', name: '3rd Party Hoster Limit', status: 'warning', message: 'Rate limit reached within the last 24 hours.' });
+        const limitedHoster = config.hoster_rate_limit_hoster === 'pixeldrain' ? 'PixelDrain' : (config.hoster_rate_limit_hoster || 'A file hoster');
+        const fix = config.hoster_rate_limit_hoster === 'pixeldrain'
+            ? ' A PixelDrain API key (Settings → Downloads → Hoster Accounts) lifts the free limit.'
+            : '';
+        results.push({
+            id: 'hoster_limit', name: '3rd Party Hoster Limit', status: 'warning', actionLink: '/admin/settings',
+            message: `${limitedHoster} refused a download for its download limit in the last 24 hours. Downloads move on to the next hoster.${fix}`,
+        });
     } else {
         results.push({ id: 'hoster_limit', name: '3rd Party Hoster Limit', status: 'ok', message: 'Normal' });
     }

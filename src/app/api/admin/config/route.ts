@@ -11,6 +11,7 @@ import { CACHE_DIR, LOGS_DIR, BACKUPS_DIR, WATCHED_DIR, UNMATCHED_DIR, serverPat
 import { encryptSecret, decryptSecret } from '@/lib/encryption';
 import { SECRET_SETTING_KEYS } from '@/lib/secret-keys';
 import { testAnnasArchiveKey } from '@/lib/annas-test';
+import { isRuntimeSettingKey, SERVER_ONLY_SETTING_KEYS } from '@/lib/runtime-setting-keys';
 import type { AdminConfigPayload } from '@/types/api/config';
 
 // Masked on the way out: every credential stored encrypted (apprise_url included - it can carry basic
@@ -38,7 +39,7 @@ export async function GET(_request: Request) {
 
   // 1. Fetch flat settings and securely obfuscate tokens
   const rawSettings = await prisma.systemSetting.findMany();
-  const settings = rawSettings.map(s => {
+  const settings = rawSettings.filter(s => !SERVER_ONLY_SETTING_KEYS.has(s.key)).map(s => {
       if (SENSITIVE_KEYS.has(s.key) && s.value) {
           return { ...s, value: '********' };
       }
@@ -262,6 +263,8 @@ export async function POST(request: Request) {
     if (settings) {
         for (const [key, value] of Object.entries(settings)) {
             if (value === '********') continue;
+            // The page posts back every row it loaded; the ones the app keeps itself stay as they are now.
+            if (isRuntimeSettingKey(key)) continue;
             let stringValue = typeof value === 'object' ? JSON.stringify(value) : String(value ?? "");
             // Encrypt credential settings at rest; reads are auto-decrypted (db.ts extension + engine).
             if (SECRET_SETTING_KEYS.has(key) && stringValue) {

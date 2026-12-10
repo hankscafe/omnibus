@@ -11,6 +11,21 @@ export async function markSystemFlag(flag: 'cloudflare_block_time' | 'cv_rate_li
     } catch (e) {}
 }
 
+// A file hoster refused a download for its download limit (PixelDrain's free cap). Stamps when and
+// which hoster for System Health's "3rd Party Hoster Limit" row. Routing doesn't change: the limited
+// hoster fails like any other and the next one is tried - never the GetComics rate-limit lane, whose
+// retries can't re-resolve a hoster link. Best effort, like markSystemFlag.
+export async function noteHosterLimit(hoster: string) {
+    await markSystemFlag('hoster_rate_limit_time');
+    try {
+        await prisma.systemSetting.upsert({
+            where: { key: 'hoster_rate_limit_hoster' },
+            update: { value: hoster },
+            create: { key: 'hoster_rate_limit_hoster', value: hoster }
+        });
+    } catch (e) {}
+}
+
 // Total calls recorded for a provider inside its rolling window (Node + engine write the same
 // SystemSetting counters, so this sees combined traffic). Budget gate for opt-in Metron
 // detail-credit calls; malformed/absent JSON counts as zero.

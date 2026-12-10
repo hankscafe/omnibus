@@ -3,6 +3,7 @@ import { initWorker } from '@/lib/queue';
 import { ENGINE_URL } from '@/lib/engine';
 import { JOB_PRIORITY } from '@/lib/job-priority';
 import { notifierSendAlert } from '../helpers/setup-global';
+import { PIXELDRAIN_LIMIT_FREE, PIXELDRAIN_LIMIT_WITH_KEY } from '@/lib/hosters/pixeldrain';
 
 // 1. Hoist our mocks
 const mocks = vi.hoisted(() => ({
@@ -1385,6 +1386,27 @@ describe('Cron: BullMQ Worker Router', () => {
 
             await vi.waitFor(() => expect(parks()).toHaveLength(1));
             expect(parks()[0]).toEqual(expect.objectContaining({ status: 'MANUAL_DDL', downloadLink: 'https://getcomics.org/dls/pd-3' }));
+        });
+
+        // beta.032: PixelDrain's download limit is a quota, not a GetComics throttle. Its message must
+        // never land in the rate-limit lane, whose retries go without a hoster and blame GetComics.
+        it.each([
+            ['without an API key', PIXELDRAIN_LIMIT_FREE],
+            ['with an API key', PIXELDRAIN_LIMIT_WITH_KEY],
+        ])('a PixelDrain download limit (%s) is an ordinary hoster failure, not a GetComics rate limit', async (_label, text) => {
+            setup('req_pd');
+            mocks.downloadDirectFile
+                .mockRejectedValueOnce(new Error(`Failed to resolve pixeldrain link: ${text}`))
+                .mockResolvedValueOnce(false);
+
+            await ddlSearch('req_pd', [
+                { url: 'https://getcomics.org/dls/pd-4', hoster: 'pixeldrain' },
+                { url: 'https://getcomics.org/dls/main-4', hoster: 'getcomics_main' },
+            ]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'MANUAL_DDL', downloadLink: 'https://getcomics.org/dls/pd-4' }));
+            expect(parks()[0].statusNote ?? '').not.toMatch(/rate limit/i);
         });
     });
 

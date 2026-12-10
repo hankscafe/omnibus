@@ -216,7 +216,7 @@ pub async fn search(
         log::info!("[Anna's Archive] Searching for: \"{}\"", q);
 
         for page in 1..=max_pages {
-            limiter.enforce("annas_archive", if is_interactive { 2500 } else { 4000 }).await;
+            limiter.enforce(crate::rate_limiter::ANNAS_ARCHIVE, crate::rate_limiter::ANNAS_ARCHIVE_PACE_MS).await;
 
             let html = if base_locked {
                 let url = build_search_url(&active_base, q, &allowed_formats, !is_manga, page);

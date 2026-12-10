@@ -10,6 +10,7 @@ import { resolveVikingfile } from './vikingfile';
 import { resolveTerabox } from './terabox';
 import { resolveAnnasArchive } from './annas-archive';
 import { getErrorMessage } from '@/lib/utils/error';
+import { noteHosterLimit } from '@/lib/utils/system-flags';
 
 export interface HosterResolveResult {
     success: boolean;
@@ -19,6 +20,9 @@ export interface HosterResolveResult {
     megaFileNode?: any;
     fileName?: string;
     error?: string;
+    // The hoster refused for its download limit (PixelDrain's free cap). Typed, so nothing reads the
+    // limit from the message text: a message saying "rate limited" would be routed as a GetComics 429.
+    limited?: boolean;
 }
 
 export const HosterEngine = {
@@ -66,6 +70,7 @@ export const HosterEngine = {
             }
 
             Logger.log(`[Hoster Engine Debug] Resolution result for ${hoster}: ${result.success ? 'Success' : 'Failed'}`, 'debug');
+            if (result.limited) await noteHosterLimit(hoster);
             return result;
 
         } catch (error) {

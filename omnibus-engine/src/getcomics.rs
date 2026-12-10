@@ -324,8 +324,27 @@ where
     Ok(res)
 }
 
+/// A GetComics search results page: page 1 is `/?s=<query>`, later pages `/page/<n>/?s=<query>`.
+/// Kapowarr moved to `?s=…&paged=<n>` (its #391), but its old form had no slash before the `?`, which
+/// this one has, so the form stays until a live check shows page 2 broken (fetch_html logs a redirect,
+/// and the search stops on a page that repeats the one before it).
+pub(crate) fn search_page_url(query: &str, page: i32) -> String {
+    let page_path = if page <= 1 { "/".to_string() } else { format!("/page/{}/", page) };
+    format!("https://getcomics.org{}?s={}", page_path, urlencoding::encode(query))
+}
+
+/// True when a results page lists exactly the posts the page before it listed, in the same order: the
+/// site ignored the page number, so later pages can't add anything. Two empty pages are no repeat -
+/// an empty page already ends the paging.
+pub(crate) fn page_repeats_previous(previous: &[String], current: &[String]) -> bool {
+    !current.is_empty() && previous == current
+}
+
 async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr: Option<&str>) -> anyhow::Result<String> {
     let res = send_with_429_backoff(db, &format!("for {}", url), || client.get(url)).await?;
+    if reqwest::Url::parse(url).ok().as_ref() != Some(res.url()) {
+        log::info!("[GetComics] {} redirected to {}", url, res.url());
+    }
     // 403 is Cloudflare's modern challenge status; 503 is the legacy "Just a moment…" interstitial.
     // The Anna's Archive copy of this fetcher always handled both — the GetComics path only caught
     // 403, so a 503 interstitial on a SEARCH page sailed past the solver entirely (2026-07 worklist
@@ -876,11 +895,13 @@ pub async fn search(
 
         let mut q_results: Vec<ProwlarrResult> = Vec::new();
 
-        for page in 1..=max_pages {
-            limiter.enforce("getcomics", if is_interactive { 2500 } else { 4000 }).await;
+        // The previous page's post links, to notice a page number the site ignored (see page_repeats_previous).
+        let mut previous_links: Vec<String> = Vec::new();
 
-            let page_path = if page == 1 { "/".to_string() } else { format!("/page/{}/", page) };
-            let search_url = format!("https://getcomics.org{}?s={}", page_path, urlencoding::encode(q));
+        for page in 1..=max_pages {
+            limiter.enforce(crate::rate_limiter::GETCOMICS, if is_interactive { 2500 } else { 4000 }).await;
+
+            let search_url = search_page_url(q, page);
             log::debug!("[GetComics Debug] Searching page {}/{}: {}", page, max_pages, search_url);
 
             let html = match fetch_html(&client, db, &search_url, flare_url.as_deref()).await {
@@ -906,6 +927,13 @@ pub async fn search(
                     })
                 }).filter(|(t, l, _)| !t.is_empty() && !l.is_empty()).collect()
             };
+
+            let links: Vec<String> = posts_data.iter().map(|(_, l, _)| l.clone()).collect();
+            if page_repeats_previous(&previous_links, &links) {
+                log::info!("[GetComics] Page {} of \"{}\" repeated page {}; stopping here (the site may be ignoring the page number).", page, q, page - 1);
+                break;
+            }
+            previous_links = links;
 
             for (title, link, size) in posts_data {
                 if post_filter.is_relevant(&title, &safe_query_words, req_year.as_deref()) {
@@ -1288,7 +1316,7 @@ pub async fn scrape_deep_link(
     article_url: &str,
     target: Option<&DeepLinkTarget>,
 ) -> anyhow::Result<DeepLinkOutcome> {
-    limiter.enforce("getcomics", 2500).await;
+    limiter.enforce(crate::rate_limiter::GETCOMICS, 2500).await;
 
     let flare_url: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'flaresolverr_url'"#).fetch_optional(db).await?;
     let client = crate::browser_http_client();
@@ -1500,6 +1528,26 @@ mod tests {
         // GC-only pages still work — demotion never excludes.
         let gc_only = vec![DeepLinkResult { url: "https://getcomics.org/dls/x".into(), hoster: "getcomics_main".into(), via_redirect: false }];
         assert_eq!(rank_and_dedupe(gc_only, &demoted).len(), 1);
+    }
+
+    #[test]
+    fn search_page_url_keeps_todays_two_forms() {
+        // Pinned on purpose: a switch to `?s=…&paged=N` must be a deliberate change, made on a live check.
+        assert_eq!(search_page_url("batman 12", 1), "https://getcomics.org/?s=batman%2012");
+        assert_eq!(search_page_url("batman 12", 2), "https://getcomics.org/page/2/?s=batman%2012");
+        assert_eq!(search_page_url("x-men & co", 3), "https://getcomics.org/page/3/?s=x-men%20%26%20co");
+    }
+
+    #[test]
+    fn a_page_that_repeats_the_one_before_it_ends_the_paging() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert!(page_repeats_previous(&s(&["/a", "/b"]), &s(&["/a", "/b"])));
+        // Two empty pages are no repeat: an empty page ends the paging on its own.
+        assert!(!page_repeats_previous(&s(&[]), &s(&[])));
+        assert!(!page_repeats_previous(&s(&[]), &s(&["/a"])));
+        assert!(!page_repeats_previous(&s(&["/a", "/b"]), &s(&["/c", "/d"])));
+        assert!(!page_repeats_previous(&s(&["/a", "/b"]), &s(&["/b", "/c"])));
+        assert!(!page_repeats_previous(&s(&["/a", "/b"]), &s(&["/b", "/a"])));
     }
 
     #[test]

@@ -157,7 +157,7 @@ pub async fn search(db: &sqlx::AnyPool, limiter: &crate::rate_limiter::RateLimit
             }
         }
 
-        limiter.enforce("prowlarr", 500).await; 
+        limiter.enforce(crate::rate_limiter::PROWLARR, 500).await; 
         
         let res = match request_builder.send().await {
             Ok(r) => r,

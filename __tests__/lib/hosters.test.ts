@@ -6,7 +6,8 @@ import { loggerLog } from '../helpers/setup-global';
 // 1. Hoist the mocks
 const mocks = vi.hoisted(() => ({
     findFirstHoster: vi.fn(),
-    log: vi.fn()
+    log: vi.fn(),
+    noteHosterLimit: vi.fn()
 }));
 
 // 2. Mock Axios and Database
@@ -14,6 +15,7 @@ vi.mock('axios');
 vi.mock('@/lib/db', () => ({
     prisma: { hosterAccount: { findFirst: mocks.findFirstHoster } }
 }));
+vi.mock('@/lib/utils/system-flags', () => ({ noteHosterLimit: mocks.noteHosterLimit }));
 
 describe('Download Pipeline: Hoster Engine', () => {
 
@@ -38,17 +40,38 @@ describe('Download Pipeline: Hoster Engine', () => {
         );
     });
 
-    // A free-tier 429 says why (the bandwidth limit, and the fix); any other failure says what it was.
-    it('names a Pixeldrain 429 as the bandwidth limit, and passes any other failure on', async () => {
+    // A 429 is PixelDrain's download limit: typed as `limited`, stamped for System Health, and its text
+    // fits whether a key is set. It never says "rate limited" - that phrase routes a failure as a
+    // GetComics 429 (queue.ts, download.rs). Any other failure says what it was and stamps nothing.
+    it('names a Pixeldrain 429 as its download limit, stamps it, and passes any other failure on', async () => {
+        mocks.noteHosterLimit.mockClear();
         mocks.findFirstHoster.mockResolvedValue(null);
-        vi.mocked(axios.head).mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 429'), { response: { status: 429 } }));
-        const limited = await HosterEngine.resolveLink('https://pixeldrain.com/u/FILE123', 'pixeldrain');
-        expect(limited.success).toBe(false);
-        expect(limited.error).toBe('Pixeldrain bandwidth limit exceeded. Please add an API Key in Settings.');
+        const http = (status: number) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status } });
 
-        vi.mocked(axios.head).mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 404'), { response: { status: 404 } }));
+        vi.mocked(axios.head).mockRejectedValueOnce(http(429));
+        const free = await HosterEngine.resolveLink('https://pixeldrain.com/u/FILE123', 'pixeldrain');
+        expect(free.success).toBe(false);
+        expect(free.limited).toBe(true);
+        expect(free.error).toMatch(/free download limit is used up/);
+        expect(free.error).toMatch(/API key/);
+        expect(free.error).not.toMatch(/rate limited/i);
+        expect(mocks.noteHosterLimit).toHaveBeenCalledWith('pixeldrain');
+        expect(loggerLog).toHaveBeenCalledWith('[Pixeldrain] The availability check answered HTTP 429.', 'info');
+
+        // With a key set, it doesn't tell the admin to add one.
+        mocks.findFirstHoster.mockResolvedValueOnce({ apiKey: 'premium_key_123', isActive: true });
+        vi.mocked(axios.head).mockRejectedValueOnce(http(429));
+        const keyed = await HosterEngine.resolveLink('https://pixeldrain.com/u/FILE123', 'pixeldrain');
+        expect(keyed.limited).toBe(true);
+        expect(keyed.error).toMatch(/with the API key/);
+        expect(keyed.error).not.toMatch(/free download limit|rate limited/i);
+
+        mocks.noteHosterLimit.mockClear();
+        vi.mocked(axios.head).mockRejectedValueOnce(http(404));
         const missing = await HosterEngine.resolveLink('https://pixeldrain.com/u/FILE123', 'pixeldrain');
         expect(missing.error).toBe('Pixeldrain Error: Request failed with status code 404');
+        expect(missing.limited).toBeUndefined();
+        expect(mocks.noteHosterLimit).not.toHaveBeenCalled();
     });
 
     it('should block Annas Archive automated downloads if no API key is present', async () => {

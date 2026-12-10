@@ -23,7 +23,7 @@ export function requestedSettingsTab(search: string): string | null {
     return tab && SETTINGS_TABS.some(t => t.value === tab) ? tab : null;
 }
 
-const TAB_CONFIG_KEYS: Record<string, string[]> = {
+export const TAB_CONFIG_KEYS: Record<string, string[]> = {
     metadata: [
         'primary_metadata_source', 'cv_api_key', 'metron_api_token', 'metron_user', 'metron_pass', 'series_ended_months',
         'matcher_mode', 'matcher_auto_threshold', 'file_metadata_priority', 'metron_detail_credits',

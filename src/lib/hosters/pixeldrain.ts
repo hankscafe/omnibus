@@ -3,6 +3,11 @@ import axios from 'axios';
 import { Logger } from '../logger';
 import { getErrorMessage, errorResponseStatus } from '@/lib/utils/error';
 
+// PixelDrain's download limit (a 429), worded for whether an API key is set. Neither may say "rate
+// limited": that phrase routes a failure as a GetComics 429 (queue.ts, the engine's download.rs).
+export const PIXELDRAIN_LIMIT_FREE = "PixelDrain's free download limit is used up (HTTP 429). A PixelDrain API key under Settings → Downloads → Hoster Accounts lifts it.";
+export const PIXELDRAIN_LIMIT_WITH_KEY = "PixelDrain refused the download with the API key (HTTP 429): the account's transfer limit is used up for now.";
+
 export async function resolvePixeldrain(url: string, account?: any) {
     try {
         Logger.log(`[Pixeldrain Debug] Evaluating URL: ${url}`, 'debug');
@@ -49,8 +54,11 @@ export async function resolvePixeldrain(url: string, account?: any) {
         return { success: false, error: 'File not accessible on Pixeldrain.' };
     } catch (error) {
         Logger.log(`[Pixeldrain Debug] Request failed: ${getErrorMessage(error)}`, 'debug');
-        if (errorResponseStatus(error) === 429) {
-            return { success: false, error: 'Pixeldrain bandwidth limit exceeded. Please add an API Key in Settings.' };
+        const status = errorResponseStatus(error);
+        // Which status PixelDrain answers a used-up limit with isn't pinned down; a field log settles it.
+        if (status !== undefined) Logger.log(`[Pixeldrain] The availability check answered HTTP ${status}.`, 'info');
+        if (status === 429) {
+            return { success: false, limited: true, error: account?.apiKey ? PIXELDRAIN_LIMIT_WITH_KEY : PIXELDRAIN_LIMIT_FREE };
         }
         return { success: false, error: `Pixeldrain Error: ${getErrorMessage(error)}` };
     }

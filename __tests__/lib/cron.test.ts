@@ -279,4 +279,54 @@ describe('Cron Logic: Automated Download Checker', () => {
         expect(mocks.downloadDirectFile).toHaveBeenCalledWith('http://getcomics/file2.cbz', 'Batman 02', '/downloads', 'req_stalled_2');
     });
 
+    // ==== beta.035: a request held for a paused service waits for the pause, not the retry delay; then it
+    // is tried again with the hoster it waits on, spending no retry, at most two per service a minute.
+    describe('held downloads', () => {
+        const PAUSE = (min: number) => JSON.stringify({ blockedUntil: Date.now() + min * 60_000, reason: 'rate_limited', since: Date.now(), strikes: 1, updatedAt: Date.now() });
+        const held = (id: string, minutesAgo: number, extra: Record<string, unknown> = {}) => ({
+            id, status: 'STALLED', retryCount: 0, updatedAt: new Date(Date.now() - minutesAgo * 60_000),
+            downloadLink: 'https://getcomics.org/dls/' + id, activeDownloadName: 'Saga ' + id, heldFor: 'getcomics_main', ...extra,
+        });
+        const tick = async (rows: any[], settings: { key: string; value: string }[] = []) => {
+            mocks.requestFindMany.mockImplementation(async (args: any) => args.where.status === 'STALLED' ? rows : []);
+            mocks.systemSettingFindUnique.mockImplementation(async (args: any) => args.where.key === 'download_retry_delay' ? { value: '5' } : null);
+            mocks.systemSettingFindMany.mockResolvedValue([{ key: 'download_path', value: '/downloads' }, ...settings]);
+            mocks.getAllActiveDownloads.mockResolvedValue([]);
+            initCronJobs();
+            await mocks.cronCb.current();
+        };
+        beforeEach(() => {
+            mocks.requestUpdate.mockReset();
+            mocks.downloadDirectFile.mockReset().mockResolvedValue(true);
+        });
+
+        it('leaves a held request alone while its service is paused', async () => {
+            await tick([held('a', 30)], [{ key: 'download_pause_getcomics', value: PAUSE(20) }]);
+            expect(mocks.requestUpdate).not.toHaveBeenCalled();
+            expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+        });
+
+        it('a mirror behind GetComics\' redirect waits for GetComics too', async () => {
+            await tick([held('a', 30, { heldFor: 'pixeldrain' })], [{ key: 'download_pause_getcomics', value: PAUSE(20) }]);
+            expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+        });
+
+        it('tries it again once the pause is over - with its hoster, no retry spent, no retry delay', async () => {
+            await tick([held('a', 0, { heldFor: 'pixeldrain' })]);
+            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'a' }, data: { status: 'DOWNLOADING', progress: 0 } });
+            expect(mocks.downloadDirectFile).toHaveBeenCalledWith('https://getcomics.org/dls/a', 'Saga a', '/downloads', 'a', 'pixeldrain');
+        });
+
+        it('tries at most two per service a minute, oldest first', async () => {
+            await tick([held('new', 1), held('old', 50), held('mid', 20), held('pd', 5, { heldFor: 'pixeldrain', downloadLink: 'https://pixeldrain.com/u/pd' })]);
+            const tried = mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3]);
+            expect(tried).toEqual(['old', 'mid', 'pd']);
+        });
+
+        it('leaves the ordinary retry of a request that is not held as it was', async () => {
+            await tick([held('plain', 10, { heldFor: null, downloadLink: 'http://getcomics/file.cbz' })], [{ key: 'download_pause_getcomics', value: PAUSE(20) }]);
+            expect(mocks.requestUpdate).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'plain' }, data: expect.objectContaining({ retryCount: 1, status: 'DOWNLOADING' }) }));
+            expect(mocks.downloadDirectFile).toHaveBeenCalledWith('http://getcomics/file.cbz', 'Saga plain', '/downloads', 'plain');
+        });
+    });
 });

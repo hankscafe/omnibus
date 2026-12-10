@@ -103,7 +103,8 @@ export async function GET() {
                 orderBy: { createdAt: 'desc' }
             }),
             prisma.request.findMany({
-                where: { status: 'STALLED' },
+                // beta.035: a request held for a paused service waits on its own; nothing to act on.
+                where: { status: 'STALLED', heldFor: null },
                 include: { user: { select: { username: true } } },
                 orderBy: { updatedAt: 'desc' }
             }),

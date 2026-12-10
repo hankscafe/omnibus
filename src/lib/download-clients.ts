@@ -6,7 +6,6 @@ import { Logger } from './logger';
 import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
-import { DiscordNotifier } from './discord';
 import { getErrorMessage, errorResponseStatus } from './utils/error';
 import { HosterEngine } from './hosters';
 import { decryptSecret } from './encryption';
@@ -15,6 +14,8 @@ import { looksLikeHtmlPage } from './utils/content-sniff';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
 import { writeUnlessClosed } from '@/lib/request-guard';
 import { startDirectDownloadHeartbeat } from '@/lib/stuck-downloads';
+import { HeldDownloadError, heldKindOf, sendDownloadFailedAlert, settleHeldFailure } from '@/lib/held-downloads';
+import { armServicePause, clearServicePauseIfArmedBefore, serviceOfHoster } from '@/lib/service-pause';
 import { createTransmissionRpc, getTransmissionTorrents, mapTransmissionDownloads } from '@/lib/transmission';
 
 async function getNetworkHeaders() {
@@ -321,7 +322,21 @@ export const DownloadService = {
       }
   },
 
-  async downloadDirectFile(url: string, filename: string, targetPath: string, requestId: string, hoster?: string) {
+  /**
+   * Downloads one link for a request. `inLoop`: the queue's hoster loop is trying candidates in turn and
+   * settles the outcome itself once - a failure here is thrown without a Stalled write or an alert.
+   * Otherwise (the download check's retry, Retry, an Interactive Search grab) a throttle or a block a
+   * later pass may get through holds the request for its service's pause and returns false
+   * (held-downloads.ts); any other failure parks it Stalled, alerts once, and throws.
+   */
+  async downloadDirectFile(url: string, filename: string, targetPath: string, requestId: string, hoster?: string, opts: { inLoop?: boolean } = {}) {
+      const startedAt = Date.now();
+      // A PixelDrain or Mega download that went through ends that service's pause (GetComics' is ended
+      // by the engine, which streams its links).
+      const clearOwnPause = async () => {
+          const service = serviceOfHoster(hoster);
+          if (service && service !== 'getcomics') await clearServicePauseIfArmedBefore(service, startedAt);
+      };
       const diskSetting = await prisma.systemSetting.findUnique({ where: { key: 'is_disk_full' } });
       if (diskSetting?.value === 'true') {
           throw new Error("Download aborted: Disk Space is Critically Full (< 2GB).");
@@ -392,6 +407,12 @@ export const DownloadService = {
                   Logger.log(`[Internal DL] Holding the Anna's Archive link for a manual download (${reason}): ${url}`, 'warn');
                   await writeUnlessClosed(requestId, { status: 'MANUAL_DDL', downloadLink: url, activeDownloadName: finalFilename, statusNote: `Held for a manual download. ${reason}` }).catch(() => {});
                   return false;
+              } else if (resolvedHoster.limited && serviceOfHoster(hoster)) {
+                  // beta.035: the hoster's download limit (PixelDrain's daily one) pauses it until the
+                  // limit resets: its links are skipped meanwhile, and a request left only with them waits.
+                  const service = serviceOfHoster(hoster)!;
+                  await armServicePause(service, 'quota');
+                  throw new HeldDownloadError(`Failed to resolve ${hoster} link: ${resolvedHoster.error}`, 'quota', service);
               } else {
                   throw new Error(`Failed to resolve ${hoster} link: ${resolvedHoster.error}`);
               }
@@ -426,6 +447,12 @@ export const DownloadService = {
               if (!streamRes.ok) throw new Error(`Engine stream endpoint returned ${streamRes.status}`);
               const result = await streamRes.json();
               if (!result.success) {
+                  // beta.035: GetComics' Cloudflare check still stood after the solver ran. A later pass
+                  // may get through, so the request is held (the third blocked pass makes it a manual
+                  // download). Checked before the manual-download marker, which it never carries.
+                  if (/Cloudflare blocked/i.test(result.error || '')) {
+                      throw new HeldDownloadError(result.error, 'cloudflare', 'getcomics');
+                  }
                   // A Cloudflare-gated GetComics /dls/ link the engine couldn't clear automatically
                   // (the engine emits the distinct "manual download required" marker). Rather than fail
                   // into a STALLED retry loop on a link only a human can pass, hold it as MANUAL_DDL so
@@ -442,6 +469,7 @@ export const DownloadService = {
               Logger.log(`[Internal DL] Download complete (engine). Handing off to Importer...`, 'success');
               // Done: the importer owns the request from here, however long it takes.
               await writeUnlessClosed(requestId, { directDownloadAt: null }).catch(() => {});
+              await clearOwnPause();
               return true;
           }
 
@@ -521,29 +549,40 @@ export const DownloadService = {
 
           Logger.log(`[Internal DL] Download complete. Handing off to Importer...`, 'success');
           await writeUnlessClosed(requestId, { directDownloadAt: null }).catch(() => {});
+          await clearOwnPause();
           return true;
       } catch (error: unknown) {
           if (fs.existsSync(partFilePath)) try { fs.unlinkSync(partFilePath); } catch (e) {}
-          
-          Logger.log(`[Internal DL] Download Failed: ${getErrorMessage(error)}`, 'error');
+
+          // beta.035: Mega's bandwidth limit ("Bandwidth limit reached: N seconds until it resets", the
+          // seconds on the error as timeLimit) pauses Mega for that long.
+          let failure: unknown = error;
+          if (hoster === 'mega' && /Bandwidth limit reached/i.test(getErrorMessage(error))) {
+              const seconds = Number((error as { timeLimit?: unknown } | null)?.timeLimit);
+              await armServicePause('mega', 'quota', Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null);
+              failure = new HeldDownloadError(getErrorMessage(error), 'quota', 'mega');
+          }
+
+          Logger.log(`[Internal DL] Download Failed: ${getErrorMessage(failure)}`, 'error');
+
+          // beta.035: the hoster loop settles the outcome once - one request failing on four hosters
+          // used to park it Stalled and alert four times.
+          if (opts.inLoop) throw failure;
+
+          // A throttle or a block a later pass may get through: held for its service's pause, no alert,
+          // and false - never a throw, which Retry's catch answers by dropping the link.
+          const kind = heldKindOf(failure);
+          if (kind) {
+              await settleHeldFailure({ requestId, kind, link: url, hoster, title: finalFilename }).catch(() => {});
+              return false;
+          }
 
           // A request closed while it downloaded is neither stalled nor announced as a failure.
           const stalled = await writeUnlessClosed(requestId, { status: 'STALLED', progress: 0 }).catch(() => false);
-          if (!stalled) throw error;
+          if (!stalled) throw failure;
 
-          const failedReq = await prisma.request.findUnique({ where: { id: requestId }, include: { user: true } });
-          const failedSeries = failedReq?.volumeId && failedReq.volumeId !== "0" ? await prisma.series.findFirst({ where: { metadataId: failedReq.volumeId, metadataSource: 'COMICVINE' } }) : null;
-
-          await DiscordNotifier.sendAlert('download_failed', { 
-              title: finalFilename || "Unknown Download",
-              imageUrl: failedReq?.imageUrl,
-              user: failedReq?.user?.username,
-              description: failedSeries?.description,
-              publisher: failedSeries?.publisher,
-              year: failedSeries?.year?.toString()
-          });
-          
-          throw error;
+          await sendDownloadFailedAlert(requestId, finalFilename);
+          throw failure;
       } finally {
           stopHeartbeat();
       }

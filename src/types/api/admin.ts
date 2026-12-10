@@ -48,6 +48,8 @@ export interface AdminRequestRow {
     status: string;
     /** Why it is in that state (admins only). */
     statusNote: string | null;
+    /** beta.035: the hoster a Stalled request is held for while its service is paused (shown "Paused"). */
+    heldFor: string | null;
     progress: number;
     downloadLink: string | null;
     imageUrl: string | null;

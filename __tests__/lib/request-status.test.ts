@@ -5,6 +5,7 @@
 // parked because it has no release date.
 import { describe, it, expect } from 'vitest';
 import {
+    displayRequestStatus,
     requestStatusLabel, requestStatusDetail, requestStatusClass, requestStatusMatches,
     WAITING_STATUSES, CANCELLABLE_STATUSES, REQUEST_STATUS_FILTERS,
 } from '@/lib/request-status';
@@ -72,5 +73,22 @@ describe('request status labels', () => {
             expect(REQUEST_STATUS_FILTERS.filter(f => requestStatusMatches(status, f.value)), status).toHaveLength(1);
         }
         for (const f of REQUEST_STATUS_FILTERS) expect(f.label).toBe(requestStatusLabel(f.value));
+    });
+});
+
+// beta.035: a Stalled request held for a paused service shows as Paused - in amber, not the failure red.
+describe('displayRequestStatus', () => {
+    it('is Paused for a held Stalled request and the stored status otherwise', () => {
+        expect(displayRequestStatus('STALLED', 'getcomics_main')).toBe('PAUSED');
+        expect(displayRequestStatus('STALLED', null)).toBe('STALLED');
+        expect(displayRequestStatus('STALLED')).toBe('STALLED');
+        expect(displayRequestStatus('DOWNLOADING', 'pixeldrain')).toBe('DOWNLOADING');
+        expect(requestStatusLabel('PAUSED')).toBe('Paused');
+        expect(requestStatusClass('PAUSED')).toContain('amber');
+        expect(requestStatusDetail('PAUSED')).toMatch(/tried again automatically/);
+    });
+
+    it('is never a filter of its own: the Stalled filter covers it', () => {
+        expect(REQUEST_STATUS_FILTERS.map(f => f.value)).not.toContain('PAUSED');
     });
 });

@@ -31,6 +31,7 @@ mod download;
 mod log_forward;
 mod renamer;
 mod secret_crypto;
+mod service_pause;
 mod server_paths;
 mod walk;
 mod refill;

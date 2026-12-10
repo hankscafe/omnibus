@@ -10,11 +10,12 @@ import { discordSendAlert, loggerLog } from '../helpers/setup-global';
 const mocks = vi.hoisted(() => ({
     updateMany: vi.fn(),
     engineFetchLong: vi.fn(),
+    settingUpsert: vi.fn(),
 }));
 
 vi.mock('@/lib/db', () => ({
     prisma: {
-        systemSetting: { findUnique: vi.fn(async () => null) },
+        systemSetting: { findUnique: vi.fn(async () => null), findMany: vi.fn(async () => []), upsert: mocks.settingUpsert, deleteMany: vi.fn(async () => ({ count: 0 })) },
         request: { updateMany: mocks.updateMany, update: vi.fn(async () => ({})), findUnique: vi.fn(async () => ({ id: 'req_1', volumeId: '0', imageUrl: null, user: { username: 'reader' } })) },
         series: { findFirst: vi.fn(async () => null) },
         customHeader: { findMany: vi.fn(async () => []) },
@@ -30,6 +31,7 @@ vi.mock('@/lib/hosters', () => ({ HosterEngine: { resolveLink: vi.fn() } }));
 
 import { DownloadService } from '@/lib/download-clients';
 import { HosterEngine } from '@/lib/hosters';
+import { prisma } from '@/lib/db';
 
 // Not closed: the request is still the one the download is for.
 const openRequest = (id: string) => ({ id, status: { notIn: ['CANCELLED', 'COMPLETED', 'IMPORTED', 'IMPORTING'] } });
@@ -41,6 +43,7 @@ const engineAnswers = (body: Record<string, unknown>) =>
 beforeEach(() => {
     mocks.updateMany.mockReset().mockResolvedValue({ count: 1 });
     mocks.engineFetchLong.mockReset();
+    mocks.settingUpsert.mockReset().mockResolvedValue({});
 });
 
 describe('downloadDirectFile and a request closed meanwhile', () => {
@@ -188,5 +191,90 @@ describe("an Anna's Archive link held for a manual download", () => {
             where: openRequest('req_1'),
             data: expect.objectContaining({ status: 'MANUAL_DDL', statusNote: "Held for a manual download. Anna's Archive gave no fast-download link." }),
         });
+    });
+});
+
+// ==== beta.035: a throttle or a block a later pass may get through HOLDS the request for its service's
+// pause (no alert, false - never a throw, which Retry's catch answers by dropping the link); in the
+// queue's hoster loop nothing is written or sent per hoster, the loop settles once.
+describe('held downloads', () => {
+    const CF = "GetComics' Cloudflare check blocked the download (Cloudflare blocked: the solver's clearance didn't pass).";
+    const lastWrite = () => mocks.updateMany.mock.calls.at(-1)?.[0]?.data;
+
+    it('holds a Cloudflare-blocked link for GetComics\' pause, arms it, and sends no alert', async () => {
+        engineAnswers({ success: false, error: CF });
+
+        expect(await download()).toBe(false);
+
+        expect(lastWrite()).toMatchObject({ status: 'STALLED', heldFor: 'getcomics_direct', holdCount: 1, downloadLink: 'https://getcomics.org/dlds/saga-061' });
+        expect(lastWrite().statusNote).toMatch(/Cloudflare.*try 1 of 3/);
+        expect(mocks.settingUpsert).toHaveBeenCalledWith(expect.objectContaining({ where: { key: 'download_pause_getcomics' } }));
+        expect(discordSendAlert).not.toHaveBeenCalled();
+    });
+
+    it('makes the third blocked pass a manual download, with one alert', async () => {
+        vi.mocked(prisma.request.findUnique).mockResolvedValueOnce({ holdCount: 2 } as any);
+        engineAnswers({ success: false, error: CF });
+
+        expect(await download()).toBe(false);
+
+        expect(lastWrite()).toMatchObject({ status: 'MANUAL_DDL', holdCount: 3, downloadLink: 'https://getcomics.org/dlds/saga-061' });
+        expect(lastWrite().statusNote).toMatch(/Cloudflare blocked every automatic try/);
+        expect(discordSendAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks for the Cloudflare block before the manual-download marker', async () => {
+        engineAnswers({ success: false, error: CF + ' manual download required' });
+        expect(await download()).toBe(false);
+        expect(lastWrite().status).toBe('STALLED');
+    });
+
+    it('holds a GetComics rate limit outside the loop instead of throwing', async () => {
+        engineAnswers({ success: false, error: 'GetComics rate limited (429) the download link; deferring for a later retry.' });
+
+        expect(await download()).toBe(false);
+
+        expect(lastWrite()).toMatchObject({ status: 'STALLED', heldFor: 'getcomics_direct', holdCount: 1 });
+        expect(lastWrite().statusNote).toMatch(/rate limiting/);
+        expect(discordSendAlert).not.toHaveBeenCalled();
+    });
+
+    it('in the hoster loop, throws without a Stalled write or an alert', async () => {
+        engineAnswers({ success: false, error: 'connection reset' });
+
+        await expect(DownloadService.downloadDirectFile('https://getcomics.org/dlds/saga-061', 'Saga 061', target, 'req_1', 'getcomics_direct', { inLoop: true })).rejects.toThrow('connection reset');
+
+        expect(mocks.updateMany.mock.calls.some(([a]: any[]) => a?.data?.status === 'STALLED')).toBe(false);
+        expect(discordSendAlert).not.toHaveBeenCalled();
+    });
+
+    it("pauses PixelDrain for its download limit and holds the request for it", async () => {
+        vi.mocked(HosterEngine.resolveLink).mockResolvedValueOnce({ success: false, limited: true, error: 'PixelDrain download limit reached' } as any);
+
+        expect(await DownloadService.downloadDirectFile('https://pixeldrain.com/u/abc', 'Saga 061', target, 'req_1', 'pixeldrain')).toBe(false);
+
+        expect(mocks.settingUpsert).toHaveBeenCalledWith(expect.objectContaining({ where: { key: 'download_pause_pixeldrain' } }));
+        expect(lastWrite()).toMatchObject({ status: 'STALLED', heldFor: 'pixeldrain', holdCount: 1, downloadLink: 'https://pixeldrain.com/u/abc' });
+        expect(lastWrite().statusNote).toMatch(/PixelDrain's download limit/);
+        expect(discordSendAlert).not.toHaveBeenCalled();
+    });
+
+    it("pauses Mega for the seconds its bandwidth limit names", async () => {
+        const { Readable } = await import('stream');
+        const refusal = Object.assign(new Error('Bandwidth limit reached: 1234 seconds until it resets'), { timeLimit: 1234 });
+        vi.mocked(HosterEngine.resolveLink).mockResolvedValueOnce({
+            success: true, isMegaStream: true,
+            megaFileNode: { size: 1000, download: () => new Readable({ read() { this.destroy(refusal); } }) },
+        } as any);
+        const before = Date.now();
+
+        expect(await DownloadService.downloadDirectFile('https://mega.nz/file/abc', 'Saga 061', target, 'req_1', 'mega')).toBe(false);
+
+        const armed = mocks.settingUpsert.mock.calls.find(([a]: any[]) => a.where.key === 'download_pause_mega');
+        expect(armed).toBeTruthy();
+        const left = JSON.parse(armed![0].update.value).blockedUntil - before;
+        expect(left).toBeGreaterThanOrEqual(1234 * 1000);
+        expect(left).toBeLessThan(1240 * 1000);
+        expect(lastWrite()).toMatchObject({ status: 'STALLED', heldFor: 'mega' });
     });
 });

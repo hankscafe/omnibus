@@ -114,7 +114,50 @@ export function initCronJobs() {
         const retryDelaySetting = await prisma.systemSetting.findUnique({ where: { key: 'download_retry_delay' } });
         const retryDelayMinutes = parseInt(retryDelaySetting?.value || "5");
 
+        // beta.035: a request HELD for a paused service (Request.heldFor, held-downloads.ts) waits for
+        // the pause to end, not for the retry delay; then it is tried again with the hoster it waits on,
+        // without spending a retry - at most PAUSE_RELEASE_PER_TICK per service each minute, oldest
+        // first, since every held request at once is what brings the throttle back.
+        const { readServicePauses, isPaused } = await import('@/lib/service-pause');
+        const { servicesHeldOn, PAUSE_RELEASE_PER_TICK } = await import('@/lib/held-downloads');
+        const pauses = await readServicePauses();
+        const releasedThisTick = new Map<string, number>();
+        const heldFirst = [...stalledRequests].sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime());
+        for (const req of heldFirst) {
+          if (!req.heldFor || !req.downloadLink?.startsWith('http')) continue;
+          const services = servicesHeldOn(req.downloadLink, req.heldFor);
+          if (services.some(s => isPaused(pauses[s]))) {
+            Logger.log(`[Cron Debug] ${req.activeDownloadName || req.id} waits for ${services.join('/')} to be unpaused.`, 'debug');
+            continue;
+          }
+          const released = releasedThisTick.get(services[0]) ?? 0;
+          if (released >= PAUSE_RELEASE_PER_TICK) continue;
+          releasedThisTick.set(services[0], released + 1);
+          Logger.log(`[Cron] Trying ${req.activeDownloadName || req.id} again: ${services.join('/')} is no longer paused (no retry spent).`, 'info');
+          await prisma.jobLog.create({
+              data: {
+                  jobType: 'DOWNLOAD_RETRY',
+                  status: 'IN_PROGRESS',
+                  relatedItem: req.activeDownloadName || "Unknown",
+                  message: `Tried again with ${req.heldFor} after its pause ended.`
+              }
+          });
+          // The status write lets the hold go (status-note.ts); a held failure holds it again.
+          await prisma.request.update({ where: { id: req.id }, data: { status: 'DOWNLOADING', progress: 0 } });
+          const heldSettings = await prisma.systemSetting.findMany();
+          const heldConfig = Object.fromEntries(heldSettings.map(s => [s.key, s.value]));
+          DownloadService.downloadDirectFile(req.downloadLink, req.activeDownloadName || "comic", heldConfig.download_path, req.id, req.heldFor)
+            .then(async (success) => {
+                if (success) {
+                    await new Promise(r => setTimeout(r, 2000));
+                    await Importer.importRequest(req.id);
+                }
+            })
+            .catch(() => {});
+        }
+
         for (const req of stalledRequests) {
+          if (req.heldFor) continue;
           if (req.downloadLink && req.downloadLink.startsWith('http')) {
             const timeSinceLastUpdate = Date.now() - req.updatedAt.getTime();
             Logger.log(`[Cron Debug] Evaluating stalled request ${req.id}. Time since last update: ${Math.round(timeSinceLastUpdate / 60000)}m (Threshold: ${retryDelayMinutes}m)`, 'debug');

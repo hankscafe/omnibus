@@ -24,6 +24,10 @@ export const RUNTIME_SETTING_KEYS = new Set<string>([
     'hoster_rate_limit_hoster',
     'cloudflare_block_time',
     'solver_unresponsive_time',
+    // beta.035: a download service's pause (service-pause.ts and the engine's service_pause.rs).
+    'download_pause_getcomics',
+    'download_pause_pixeldrain',
+    'download_pause_mega',
     // API usage counters (Node and the engine).
     'cv_api_usage',
     'metron_api_usage',

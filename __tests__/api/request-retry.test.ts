@@ -136,7 +136,7 @@ describe('API Route: Request Retry (engine recovery search)', () => {
             const data = await (await retryRequest()).json();
 
             expect(data).toEqual({ success: true, message: expect.stringMatching(/imported again at the next download check/) });
-            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'req_1' }, data: { status: 'DOWNLOADING', retryCount: 0, importFailures: 0 } });
+            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'req_1' }, data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, importFailures: 0 } });
             expect(mocks.fetch).not.toHaveBeenCalled();
             expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
         });
@@ -155,7 +155,25 @@ describe('API Route: Request Retry (engine recovery search)', () => {
 
             await retryRequest();
 
-            expect(mocks.downloadDirectFile).toHaveBeenCalledWith('https://files.example/batman-001.cbz', 'Batman 001', '/downloads', 'req_1');
+            expect(mocks.downloadDirectFile).toHaveBeenCalledWith('https://files.example/batman-001.cbz', 'Batman 001', '/downloads', 'req_1', undefined);
+        });
+
+        // beta.035: a request held for a paused service keeps the hoster it waits on, so a mirror link
+        // behind GetComics' /dls/ redirect is resolved before it is downloaded.
+        it("passes a held request's hoster with its link, an enabled one for GetComics' redirect", async () => {
+            stopped({ downloadLink: 'https://pixeldrain.com/u/abc', importFailures: 1, heldFor: 'pixeldrain' });
+            await retryRequest();
+            expect(mocks.downloadDirectFile).toHaveBeenLastCalledWith('https://pixeldrain.com/u/abc', 'Batman 001', '/downloads', 'req_1', 'pixeldrain');
+
+            // Behind GetComics' redirect: the held hoster when it is enabled (the mock enables direct, main
+            // and MediaFire), else GetComics' own link as before.
+            stopped({ downloadLink: 'https://getcomics.org/dls/batman-001', importFailures: 1, heldFor: 'mediafire' });
+            await retryRequest();
+            expect(mocks.downloadDirectFile).toHaveBeenLastCalledWith('https://getcomics.org/dls/batman-001', 'Batman 001', '/downloads', 'req_1', 'mediafire');
+
+            stopped({ downloadLink: 'https://getcomics.org/dls/batman-001', importFailures: 1, heldFor: 'pixeldrain' });
+            await retryRequest();
+            expect(mocks.downloadDirectFile).toHaveBeenLastCalledWith('https://getcomics.org/dls/batman-001', 'Batman 001', '/downloads', 'req_1', 'getcomics_main');
         });
 
         it('leaves a request that waits on a match alone', async () => {

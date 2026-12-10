@@ -73,6 +73,7 @@ export async function GET(request: Request) {
         status: req.status,
         // WHY it is in that state (beta.008): admins only - My Requests' route doesn't pass it on.
         statusNote: req.statusNote ?? null,
+        heldFor: req.heldFor ?? null,
         progress: req.progress,
         downloadLink: req.downloadLink,
         imageUrl: req.imageUrl && req.imageUrl.startsWith('http') ? `/api/library/cover?path=${encodeURIComponent(req.imageUrl)}` : req.imageUrl,

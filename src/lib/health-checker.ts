@@ -14,6 +14,7 @@ import { describeMetronHealth, metronCalls24h, type MetronSnapshot } from '@/lib
 import { metronCredentialKind } from '@/lib/metron/credentials';
 import { IMPORTING_STALE_MS } from '@/lib/import-handoff';
 import { CLIENT_DOWNLOAD_QUIET_MS, unlistedDownloads } from '@/lib/stuck-downloads';
+import { aboutUntil, isPaused, parsePause, pauseKey, serviceName, type PausedService } from '@/lib/service-pause';
 import { createdOnFirstSweep, unmatchedReachableFromWatched } from '@/lib/utils/ingest-folders';
 
 export interface HealthCheckResult {
@@ -282,10 +283,25 @@ export async function runSystemHealthCheck() {
         results.push({ id: 'metron_auth', name: 'Metron.Cloud Sign-in', status: 'ok', message: 'Signed in with an API token' });
     }
 
+    // beta.035: a download service's running pause (service-pause.ts) - its downloads wait for it.
+    const pauseOf = (service: PausedService) => {
+        const p = parsePause(service, config[pauseKey(service)]);
+        return isPaused(p) ? p : null;
+    };
+    const hosterPauses = (['pixeldrain', 'mega'] as const).map(s => ({ s, p: pauseOf(s) })).filter(x => x.p);
+
     // A file hoster refused a download for its download limit (noteHosterLimit; PixelDrain's free cap).
     // 24 hours, since such a limit is a daily quota. The download itself moved on to the next hoster.
     const hosterLimitTime = parseInt(config.hoster_rate_limit_time || '0');
-    if (hosterLimitTime > Date.now() - (24 * 60 * 60 * 1000)) {
+    if (hosterPauses.length > 0) {
+        const fix = hosterPauses.some(x => x.s === 'pixeldrain')
+            ? ' A PixelDrain API key (Settings → Downloads → Hoster Accounts) lifts the free limit.'
+            : '';
+        results.push({
+            id: 'hoster_limit', name: '3rd Party Hoster Limit', status: 'warning', actionLink: '/admin/settings',
+            message: hosterPauses.map(x => `${serviceName(x.s)} is paused for its download limit; its downloads wait and are tried again ${aboutUntil(x.p!.blockedUntil)}.`).join(' ') + fix,
+        });
+    } else if (hosterLimitTime > Date.now() - (24 * 60 * 60 * 1000)) {
         const limitedHoster = config.hoster_rate_limit_hoster === 'pixeldrain' ? 'PixelDrain' : (config.hoster_rate_limit_hoster || 'A file hoster');
         const fix = config.hoster_rate_limit_hoster === 'pixeldrain'
             ? ' A PixelDrain API key (Settings → Downloads → Hoster Accounts) lifts the free limit.'
@@ -302,7 +318,11 @@ export async function runSystemHealthCheck() {
     // its own and affected searches park as NOT_FOUND and re-fire on the sweep cadence, so a
     // recent stamp is a warning (searches are degraded right now), never an error.
     const gcLimitTime = parseInt(config.getcomics_rate_limit_time || '0');
-    if (gcLimitTime > Date.now() - (60 * 60 * 1000)) {
+    const gcPause = pauseOf('getcomics');
+    if (gcPause) {
+        const why = gcPause.reason === 'cloudflare' ? "its Cloudflare check blocked the solver" : 'it is rate limiting downloads';
+        results.push({ id: 'gc_limit', name: 'GetComics Rate Limit', status: 'warning', message: `GetComics downloads are paused: ${why}. They wait and are tried again ${aboutUntil(gcPause.blockedUntil)}.` });
+    } else if (gcLimitTime > Date.now() - (60 * 60 * 1000)) {
         results.push({ id: 'gc_limit', name: 'GetComics Rate Limit', status: 'warning', message: 'GetComics returned 429 (rate limited) within the last hour. Searches back off and retry automatically.' });
     } else {
         results.push({ id: 'gc_limit', name: 'GetComics Rate Limit', status: 'ok', message: 'Normal' });

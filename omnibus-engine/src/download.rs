@@ -158,10 +158,24 @@ fn is_integrity_failure(err: &str) -> bool {
     [ERR_TRUNCATED, ERR_RESTART, ERR_CORRUPT, ERR_INCOMPLETE].iter().any(|m| err.contains(m))
 }
 
+/// beta.035: GetComics' Cloudflare check still stood after the solver ran (a solver is set up, and its
+/// clearance didn't pass). Node holds the request and tries again when GetComics' Cloudflare pause ends,
+/// and makes it a manual download only after the third such pass. Never rewritten to "manual download
+/// required", and it ends the link's attempts: the next attempt would meet the same check.
+pub(crate) const ERR_CF_BLOCKED: &str = "Cloudflare blocked";
+
+/// A Cloudflare challenge page: Cloudflare's own `cf-mitigated: challenge`, or a 403/503 HTML answer.
+fn is_cloudflare_challenge(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    header("cf-mitigated").is_some_and(|v| v == "challenge")
+        || ((status == 403 || status == 503) && header("content-type").is_some_and(|ct| ct.contains("text/html")))
+}
+
 /// A getcomics failure becomes the "manual download required" hold unless it is a 429 throttle (the
-/// user would click into the same throttle) or an integrity failure (the file arrived and was bad).
+/// user would click into the same throttle), a Cloudflare block a later pass may get through (beta.035),
+/// or an integrity failure (the file arrived and was bad).
 fn holds_for_manual_download(err: &str) -> bool {
-    !err.contains("rate limited") && !is_integrity_failure(err)
+    !err.contains("rate limited") && !err.contains(ERR_CF_BLOCKED) && !is_integrity_failure(err)
 }
 
 /// `Content-Range: bytes <start>-<end>/<total|*>` → (start, total).
@@ -394,16 +408,23 @@ async fn download_with_retries(db: &sqlx::AnyPool, client: &reqwest::Client, req
     const MAX_ATTEMPTS: u32 = 3;
     let mut last_err = anyhow!("download failed before any attempt");
     let mut resume_hint: Option<(String, u64)> = None;
+    let started_ms = crate::service_pause::now_ms();
     for attempt in 1..=MAX_ATTEMPTS {
         let (result, streamed_url) = attempt_stream_to_part(db, client, req, part_path, &resume_hint).await;
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // beta.035: GetComics served a file, so its pause (one armed before this began) is over.
+                if req.url.contains("getcomics.org") {
+                    crate::service_pause::clear_getcomics_if_armed_before(db, started_ms).await;
+                }
+                return Ok(());
+            }
             Err(e) => {
                 let msg = e.to_string();
                 // A 429 means the source will refuse the NEXT attempt too — stop burning retries. So
                 // does a file that arrived whole and is still corrupt (#240): the same URL serves the
                 // same bad bytes, so Node moves on to the next hoster instead.
-                let is_throttle = msg.contains("rate limited");
+                let is_throttle = msg.contains("rate limited") || msg.contains(ERR_CF_BLOCKED);
                 let is_corrupt = msg.contains(ERR_CORRUPT);
                 // Bytes that can't be trusted are never resumed (#240): re-fetch from zero.
                 let restart = msg.contains(ERR_RESTART);
@@ -472,11 +493,15 @@ async fn attempt_stream_inner(
     // Flag it for the health panel and surface a distinct, retryable error.
     if is_rate_limited(response.status().as_u16()) && is_getcomics {
         crate::getcomics::mark_getcomics_rate_limit_flag(db).await;
+        let retry_after_ms = response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<i64>().ok()).map(|s| s * 1000);
+        crate::service_pause::arm_getcomics_rate_limit(db, retry_after_ms).await;
         bail!("GetComics rate limited (429) the download link; deferring for a later retry.");
     }
 
     let host = crate::clearance::host_key(&req.url).unwrap_or_default();
     let clearances = crate::clearance::cache();
+    let mut solver_ran = false;
 
     // The site's kept Cloudflare clearance first (beta.033): solved once - on the main page, a search
     // page or another link - and kept until its cookie expires, so the downloads after it need no
@@ -529,6 +554,7 @@ async fn attempt_stream_inner(
     if content_type.contains("text/html") && is_getcomics {
         let flare: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'flaresolverr_url'"#)
             .fetch_optional(db).await.ok().flatten().filter(|s: &String| !s.trim().is_empty());
+        solver_ran = flare.is_some();
         match flare {
             Some(flare_url) => {
                 let sc = crate::getcomics::solver_config(db).await;
@@ -603,6 +629,12 @@ async fn attempt_stream_inner(
             }
             None => log::warn!("[Internal DL] GetComics returned a Cloudflare challenge but no solver URL is set."),
         }
+    }
+
+    // beta.035: still Cloudflare's challenge after the solver ran - a later pass, after GetComics'
+    // Cloudflare pause, may get through. (Without a solver nothing automatic can: the manual hold below.)
+    if content_type.contains("text/html") && is_getcomics && solver_ran && is_cloudflare_challenge(response.status().as_u16(), response.headers()) {
+        bail!("GetComics' Cloudflare check blocked the download ({}: the solver's clearance didn't pass).", ERR_CF_BLOCKED);
     }
 
     // Reject an HTML webpage masquerading as a file (expired/blocked link, or an unsolved challenge).
@@ -1176,6 +1208,27 @@ mod tests {
         assert!(!holds_for_manual_download("Download truncated: received 10 of 20 bytes"));
         assert!(!holds_for_manual_download("Downloaded archive is corrupt (invalid Zip archive); every announced byte arrived, so the file itself is bad"));
         assert!(!holds_for_manual_download("Downloaded archive is incomplete (invalid Zip archive); restarting from zero"));
+        // beta.035: nor a Cloudflare block a later pass may get through - Node holds that one itself.
+        assert!(!holds_for_manual_download("GetComics' Cloudflare check blocked the download (Cloudflare blocked: the solver's clearance didn't pass)."));
+    }
+
+    #[test]
+    fn a_403_or_503_page_or_cf_mitigated_is_a_challenge_but_a_404_page_or_a_file_is_not() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = reqwest::header::HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, reqwest::header::HeaderValue::from_static(v));
+            }
+            h
+        };
+        let html = headers(&[("content-type", "text/html; charset=UTF-8")]);
+        assert!(is_cloudflare_challenge(403, &html));
+        assert!(is_cloudflare_challenge(503, &html));
+        assert!(!is_cloudflare_challenge(404, &html), "a dead link's page");
+        assert!(!is_cloudflare_challenge(200, &html), "GetComics' own page");
+        assert!(!is_cloudflare_challenge(403, &headers(&[("content-type", "application/zip")])));
+        assert!(is_cloudflare_challenge(200, &headers(&[("cf-mitigated", "challenge"), ("content-type", "text/html")])));
+        assert!(is_cloudflare_challenge(403, &headers(&[("cf-mitigated", "Challenge")])));
     }
 
     #[tokio::test]
@@ -1374,6 +1427,70 @@ mod tests {
         assert!(err.to_string().contains("HTML webpage"), "{err}");
         assert!(seen.lock().unwrap()[1].contains("cookie: cf_clearance=stale"), "the kept clearance was tried");
         assert!(crate::clearance::cache().get(&host).await.is_none(), "and dropped once it met a challenge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ==== beta.035: a Cloudflare block ends the link's attempts with its own marker; a 429 pauses
+    // GetComics; a GetComics download that goes through ends the pause.
+
+    #[tokio::test]
+    async fn a_challenge_the_solver_cannot_pass_ends_the_link_with_its_own_marker_after_one_attempt() {
+        // One attempt: the link, the warm-up's main page, the main-page clearance's replay, the link
+        // solve's replay - all still the challenge. A second attempt would find no fake site left.
+        let (base, seen) = fake_server(vec![challenge_page(), plain_html_page(), challenge_page(), challenge_page()]).await;
+        let (solver, asked) = fake_solver(|_| solver_answer(&[("cf_clearance", "useless")])).await;
+        let (dir, db, req, part, _) = gated_fixture(&base, Some(&solver)).await;
+
+        let err = download_with_retries(&db.pool, &reqwest::Client::new(), &req, &part).await.unwrap_err().to_string();
+
+        assert!(err.contains(ERR_CF_BLOCKED), "{err}");
+        assert!(!holds_for_manual_download(&err), "never rewritten to the manual hold");
+        assert_eq!(seen.lock().unwrap().len(), 4, "one attempt only");
+        assert_eq!(asked.lock().unwrap().len(), 2, "the main page, then the link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_a_solver_a_challenge_is_still_the_manual_hold() {
+        let (base, _) = fake_server(vec![challenge_page(), plain_html_page()]).await;
+        let (dir, db, req, part, _) = gated_fixture(&base, None).await;
+
+        let mut streamed_from = None;
+        let err = attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap_err().to_string();
+
+        assert!(!err.contains(ERR_CF_BLOCKED), "nothing automatic can get past it: {err}");
+        assert!(holds_for_manual_download(&err));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_429_on_the_link_pauses_getcomics_for_its_retry_after() {
+        let (base, _) = fake_server(vec![http("429 Too Many Requests", &[("Retry-After", "120".to_string()), ("Content-Length", "0".to_string())], b"")]).await;
+        let (dir, db, req, part, _) = gated_fixture(&base, None).await;
+
+        let mut streamed_from = None;
+        let err = attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap_err().to_string();
+
+        assert!(err.contains("GetComics rate limited"), "{err}");
+        let pause = crate::service_pause::tests::stored_getcomics_pause(&db.pool).await.expect("GetComics paused");
+        assert_eq!((pause.reason.as_str(), pause.strikes), ("rate_limited", 1));
+        let left = pause.blocked_until - crate::service_pause::now_ms();
+        assert!((100_000..=120_000).contains(&left), "its Retry-After: {left} ms");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_getcomics_download_that_goes_through_ends_the_pause_armed_before_it() {
+        let zip = zip_bytes();
+        let (base, _) = fake_server(vec![http("200 OK", &[("Content-Length", zip.len().to_string())], &zip)]).await;
+        let (dir, db, req, part, _) = gated_fixture(&base, None).await;
+        crate::service_pause::arm_getcomics_rate_limit(&db.pool, None).await;
+        // Armed a moment before the download starts.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        download_with_retries(&db.pool, &reqwest::Client::new(), &req, &part).await.unwrap();
+
+        assert!(crate::service_pause::tests::stored_getcomics_pause(&db.pool).await.is_none(), "the pause is over");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

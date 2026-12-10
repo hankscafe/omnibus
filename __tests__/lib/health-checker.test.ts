@@ -168,6 +168,38 @@ describe('System Health & Diagnostics', () => {
         expect((await hosterRow())?.status).toBe('ok');
     });
 
+    // beta.035: a running pause shows on its row - what is paused, why, and about when it is tried again.
+    it('names a running download pause on the GetComics and hoster-limit rows, and is Normal once it ends', async () => {
+        vi.mocked(fs.promises.statfs).mockResolvedValue({ bsize: 1024, bavail: 10 * 1024 * 1024 * 1024 / 1024 } as any);
+        const pause = (reason: string, minutes: number) => JSON.stringify({ blockedUntil: Date.now() + minutes * 60_000, reason, since: Date.now(), strikes: 1, updatedAt: Date.now() });
+        const base = [
+            { key: 'cv_api_key', value: 'valid_key' },
+            { key: 'download_path', value: '/downloads' },
+            { key: 'last_backup_sync', value: Date.now().toString() },
+        ];
+        const rows = async () => {
+            const checks = (await runSystemHealthCheck()).checks;
+            return { gc: checks.find(c => c.id === 'gc_limit'), hoster: checks.find(c => c.id === 'hoster_limit') };
+        };
+
+        mocks.findManySettings.mockResolvedValue([...base,
+            { key: 'download_pause_getcomics', value: pause('cloudflare', 25) },
+            { key: 'download_pause_pixeldrain', value: pause('quota', 180) }]);
+        const paused = await rows();
+        expect(paused.gc?.status).toBe('warning');
+        expect(paused.gc?.message).toMatch(/GetComics downloads are paused: its Cloudflare check.*in about 25 minutes/);
+        expect(paused.hoster?.status).toBe('warning');
+        expect(paused.hoster?.message).toMatch(/PixelDrain is paused for its download limit.*in about 3 hours/);
+        expect(paused.hoster?.message).toContain('API key');
+
+        mocks.findManySettings.mockResolvedValue([...base,
+            { key: 'download_pause_getcomics', value: pause('rate_limited', -1) },
+            { key: 'download_pause_mega', value: pause('quota', -5) }]);
+        const over = await rows();
+        expect(over.gc?.status).toBe('ok');
+        expect(over.hoster?.status).toBe('ok');
+    });
+
     // #261: one host folder mounted as both /data/watched and /data/unmatched. Every sweep parked the
     // files it couldn't import back into the folder it read them from - 1.4.9 renamed them
     // "(copy 1)" each run, and the cross-mount move before that deleted them. The engine now refuses

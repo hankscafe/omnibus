@@ -2,7 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { initWorker } from '@/lib/queue';
 import { ENGINE_URL } from '@/lib/engine';
 import { JOB_PRIORITY } from '@/lib/job-priority';
-import { notifierSendAlert } from '../helpers/setup-global';
+import { discordSendAlert, notifierSendAlert } from '../helpers/setup-global';
+import { HeldDownloadError } from '@/lib/held-downloads';
 import { PIXELDRAIN_LIMIT_FREE, PIXELDRAIN_LIMIT_WITH_KEY } from '@/lib/hosters/pixeldrain';
 
 // 1. Hoist our mocks
@@ -895,7 +896,7 @@ describe('Cron: BullMQ Worker Router', () => {
 
             await runMonitor([]);
 
-            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'r_new' }, data: { status: 'PENDING', retryCount: 0, progress: 0 } });
+            expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'r_new' }, data: { status: 'PENDING', retryCount: 0, holdCount: 0, progress: 0 } });
             expect(mocks.searchAndDownload).toHaveBeenCalledWith('r_new', 'Saga #61', released.slice(0, 4), 'Image', false, false, JOB_PRIORITY.BACKGROUND);
             expect(mocks.jobLogCreate).toHaveBeenCalledWith(expect.objectContaining({
                 data: expect.objectContaining({
@@ -1370,7 +1371,92 @@ describe('Cron: BullMQ Worker Router', () => {
             ]);
 
             await vi.waitFor(() => expect(parks()).toHaveLength(1));
-            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', downloadLink: 'https://getcomics.org/dls/pd-2' }));
+            // beta.035: held for the hoster it waits on - the download check's retry goes through it.
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', downloadLink: 'https://getcomics.org/dls/pd-2', heldFor: 'pixeldrain' }));
+        });
+
+        // ==== beta.035: paused services, Cloudflare blocks and one alert per request.
+        const pauseRow = (reason: string) => ({ key: 'download_pause_getcomics', value: JSON.stringify({ blockedUntil: Date.now() + 20 * 60_000, reason, since: Date.now(), strikes: 1, updatedAt: Date.now() }) });
+        const CF = "GetComics' Cloudflare check blocked the download (Cloudflare blocked: the solver's clearance didn't pass).";
+
+        it('a GetComics rate limit is held for its hoster, counted, and sends no alert', async () => {
+            setup('req_rl3');
+            mocks.downloadDirectFile.mockRejectedValue(new Error('GetComics rate limited (429) the download link; deferring for a later retry.'));
+
+            await ddlSearch('req_rl3', [{ url: 'https://getcomics.org/dls/main-5', hoster: 'getcomics_main' }]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', heldFor: 'getcomics_main', holdCount: 1 }));
+            expect(mocks.downloadDirectFile).toHaveBeenCalledWith(expect.any(String), expect.any(String), undefined, 'req_rl3', 'getcomics_main', { inLoop: true });
+            expect(discordSendAlert).not.toHaveBeenCalled();
+        });
+
+        it('skips every link on a paused service and holds the request for the pause, trying nothing', async () => {
+            setup('req_paused');
+            mocks.systemSettingFindMany.mockResolvedValue([pauseRow('rate_limited')]);
+
+            await ddlSearch('req_paused', [
+                { url: 'https://getcomics.org/dls/pd-6', hoster: 'pixeldrain' },
+                { url: 'https://getcomics.org/dls/main-6', hoster: 'getcomics_main' },
+            ]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', downloadLink: 'https://getcomics.org/dls/main-6', heldFor: 'getcomics_main', holdCount: 0 }));
+        });
+
+        it('still tries the CDN while GetComics is paused', async () => {
+            setup('req_cdn');
+            mocks.systemSettingFindMany.mockResolvedValue([pauseRow('rate_limited')]);
+            mocks.downloadDirectFile.mockResolvedValue(true);
+
+            await ddlSearch('req_cdn', [
+                { url: 'https://getcomics.org/dls/main-7', hoster: 'getcomics_main' },
+                { url: 'https://comicfiles.ru/saga-061.cbz', hoster: 'getcomics_direct' },
+            ]);
+
+            await vi.waitFor(() => expect(mocks.downloadDirectFile).toHaveBeenCalledTimes(1));
+            expect(mocks.downloadDirectFile.mock.calls[0][0]).toBe('https://comicfiles.ru/saga-061.cbz');
+        });
+
+        // The loop is a fresh search: it starts the count over, so its pass is always the first. The third
+        // pass comes from the download check's retries (download-clients-direct.test.ts).
+        it('a Cloudflare block is held for GetComics\' Cloudflare pause, counted as the first pass, with no alert', async () => {
+            setup('req_cf1');
+            mocks.downloadDirectFile.mockRejectedValue(new Error(CF));
+
+            await ddlSearch('req_cf1', [{ url: 'https://getcomics.org/dls/main-8', hoster: 'getcomics_main' }]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', heldFor: 'getcomics_main', holdCount: 1, statusNote: expect.stringMatching(/Cloudflare/) }));
+            expect(mocks.systemSettingUpsert).toHaveBeenCalledWith(expect.objectContaining({ where: { key: 'download_pause_getcomics' } }));
+            expect(discordSendAlert).not.toHaveBeenCalled();
+            expect(mocks.requestUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DOWNLOADING', holdCount: 0 }) }));
+        });
+
+        it('a hoster on its download limit, with no other link left, waits for the limit', async () => {
+            setup('req_quota');
+            mocks.downloadDirectFile.mockRejectedValue(new HeldDownloadError('Failed to resolve pixeldrain link: limit', 'quota', 'pixeldrain'));
+
+            await ddlSearch('req_quota', [{ url: 'https://pixeldrain.com/u/q', hoster: 'pixeldrain' }]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED', heldFor: 'pixeldrain', downloadLink: 'https://pixeldrain.com/u/q', statusNote: expect.stringMatching(/download limit/) }));
+        });
+
+        it('a request every hoster failed for alerts once, not once per hoster', async () => {
+            setup('req_all');
+            mocks.downloadDirectFile.mockRejectedValue(new Error('connection reset'));
+
+            await ddlSearch('req_all', [
+                { url: 'https://www.mediafire.com/file/a', hoster: 'mediafire' },
+                { url: 'https://rootz.so/b', hoster: 'rootz' },
+            ]);
+
+            await vi.waitFor(() => expect(parks()).toHaveLength(1));
+            expect(parks()[0]).toEqual(expect.objectContaining({ status: 'STALLED' }));
+            await vi.waitFor(() => expect(discordSendAlert).toHaveBeenCalledTimes(1));
+            expect(discordSendAlert).toHaveBeenCalledWith('download_failed', expect.objectContaining({ title: 'Saga 061' }));
         });
 
         it('still holds a GetComics link for a manual download when nothing was rate limited', async () => {

@@ -7,7 +7,7 @@ import { withImportCountRule, withStatusNoteRule, plainNote } from '@/lib/status
 
 describe('statusNote rule', () => {
     it('clears the note when a write changes the status without one', () => {
-        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null, reviewHeld: false, directDownloadAt: null });
+        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toEqual({ status: 'DOWNLOADING', progress: 0, statusNote: null, statusNoteAt: null, reviewHeld: false, directDownloadAt: null, heldFor: null });
     });
 
     // beta.023: a review held for a person (Request.reviewHeld) is held by the status written with it.
@@ -69,6 +69,17 @@ describe('import count rule', () => {
     it('leaves a write that keeps the download alone', () => {
         expect(withImportCountRule({ status: 'STALLED', retryCount: 3 })).toEqual({ status: 'STALLED', retryCount: 3 });
         expect(withImportCountRule(undefined)).toBeUndefined();
+    });
+});
+
+describe('a hold for a paused service (beta.035)', () => {
+    it('goes with any status write that does not carry it', () => {
+        expect(withStatusNoteRule({ status: 'DOWNLOADING', progress: 0 })).toMatchObject({ heldFor: null });
+    });
+
+    it('stays with the write that sets it, and a write without a status leaves it', () => {
+        expect(withStatusNoteRule({ status: 'STALLED', heldFor: 'getcomics_main' })).toMatchObject({ heldFor: 'getcomics_main' });
+        expect(withStatusNoteRule({ progress: 40 })).not.toHaveProperty('heldFor');
     });
 });
 

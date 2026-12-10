@@ -566,7 +566,7 @@ export async function PATCH(request: NextRequest) {
           status, 
           notified: false,
           // --- NEW: Reset blocklist and retries if pushing back to the automated queue ---
-          ...(status === 'PENDING' ? { failedLinks: "[]", retryCount: 0 } : {})
+          ...(status === 'PENDING' ? { failedLinks: "[]", retryCount: 0, holdCount: 0 } : {})
       }
     });
 

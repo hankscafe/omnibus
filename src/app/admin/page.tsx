@@ -958,6 +958,8 @@ const mappedRequests = requests.map(req => {
                       {pendingRequests.map((req) => {
                         const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3);
                         const isSelected = selectedQueueItems.has(req.id);
+                        // beta.035: held for a paused service - it waits and is tried again on its own.
+                        const isPaused = req.status === 'STALLED' && !!req.heldFor;
 
                         return (
                         <div 
@@ -988,10 +990,13 @@ const mappedRequests = requests.map(req => {
                                         <span className="font-bold text-sm sm:text-base truncate text-foreground">{req.seriesName}</span>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] sm:text-xs text-muted-foreground">
-                                        <Badge variant={req.status === 'MANUAL_DDL' ? 'destructive' : req.status === 'IMPORTING' ? 'secondary' : 'outline'} className={`text-[9px] uppercase font-black px-1.5 py-0 ${req.status === 'STALLED' ? 'border-orange-500 text-orange-600' : ''} ${isExhausted ? 'border-red-500 text-red-600' : ''} ${req.status === 'IMPORTING' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border-blue-300' : ''}`}>
-                                            {req.status === 'MANUAL_DDL' ? 'GETCOMICS' : req.status === 'IMPORTING' ? 'IMPORTING...' : req.status}
+                                        <Badge variant={req.status === 'MANUAL_DDL' ? 'destructive' : req.status === 'IMPORTING' ? 'secondary' : 'outline'} className={`text-[9px] uppercase font-black px-1.5 py-0 ${req.status === 'STALLED' && !isPaused ? 'border-orange-500 text-orange-600' : ''} ${isPaused ? 'border-amber-500 text-amber-600' : ''} ${isExhausted ? 'border-red-500 text-red-600' : ''} ${req.status === 'IMPORTING' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border-blue-300' : ''}`}>
+                                            {req.status === 'MANUAL_DDL' ? 'GETCOMICS' : req.status === 'IMPORTING' ? 'IMPORTING...' : isPaused ? 'PAUSED' : req.status}
                                         </Badge>
-                                        {req.status === 'STALLED' && (
+                                        {isPaused && (
+                                            <span className="font-medium text-amber-600 truncate" title={req.statusNote || undefined}>Tried again automatically</span>
+                                        )}
+                                        {req.status === 'STALLED' && !isPaused && (
                                             <Badge variant="outline" className="text-[9px] uppercase font-black px-1.5 py-0 border-blue-500 text-blue-600 bg-blue-50 dark:bg-blue-900/20">
                                                 Perform Interactive Search
                                             </Badge>

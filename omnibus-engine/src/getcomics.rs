@@ -311,6 +311,8 @@ where
         mark_getcomics_rate_limit_flag(db).await;
         let asked = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
         let Some(wait) = wait_after_429(asked.as_deref(), attempt) else {
+            let asked_ms = asked.as_deref().and_then(|s| s.parse::<i64>().ok()).map(|s| s * 1000);
+            crate::service_pause::arm_getcomics_rate_limit(db, asked_ms).await;
             anyhow::bail!("GetComics rate limited (429) {}; it asked for {}s, deferring", what, asked.unwrap_or_default());
         };
         log::warn!("[GetComics] 429 rate limited {}; backing off {}s (attempt {}/2).", what, wait, attempt + 1);
@@ -319,6 +321,8 @@ where
     }
     if res.status() == 429 {
         mark_getcomics_rate_limit_flag(db).await;
+        let asked_ms = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<i64>().ok()).map(|s| s * 1000);
+        crate::service_pause::arm_getcomics_rate_limit(db, asked_ms).await;
         anyhow::bail!("GetComics rate limited (429) {} after backoff retries", what);
     }
     Ok(res)
@@ -1164,7 +1168,12 @@ pub async fn resolve_redirect(db: &sqlx::AnyPool, url: &str) -> anyhow::Result<O
         return Ok(None);
     };
     let sc = solver_config(db).await;
-    let clearance = flaresolverr_clearance(&client, db, &flare_url, url, &sc).await?;
+    let challenged = status == 403 || status == 503;
+    let clearance = match flaresolverr_clearance(&client, db, &flare_url, url, &sc).await {
+        Ok(c) => c,
+        Err(e) if challenged => anyhow::bail!("GetComics' Cloudflare check blocked the redirect ({}: {})", crate::download::ERR_CF_BLOCKED, e),
+        Err(e) => return Err(e),
+    };
     if let (Some(host), Some(kept)) = (crate::clearance::host_key(url), crate::clearance::from_solve(&clearance, crate::clearance::Source::Link)) {
         crate::clearance::cache().put(&host, kept).await;
     }
@@ -1172,6 +1181,9 @@ pub async fn resolve_redirect(db: &sqlx::AnyPool, url: &str) -> anyhow::Result<O
         Some(hoster_url) => {
             log::info!("[GetComics] Redirect resolved via {}: {} -> {}", sc.kind, url, hoster_url);
             Ok(Some(hoster_url))
+        }
+        None if challenged && clearance.solved_status.is_some_and(|s| s == 403 || s == 503) => {
+            anyhow::bail!("GetComics' Cloudflare check blocked the redirect ({}: the solver's browser stayed on the challenge)", crate::download::ERR_CF_BLOCKED)
         }
         None => {
             log::warn!("[GetComics] The solver's browser did not leave getcomics.org for {} (landed: {:?}).", url, clearance.solved_url);
@@ -2098,10 +2110,15 @@ mod post_filter_tests {
         let (base, hits) = canned_server(vec![TOO_MANY_1S, TOO_MANY_1S, TOO_MANY_1S]).await;
         let db = scratch_db().await;
 
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#).execute(&db.pool).await.unwrap();
+
         let err = super::resolve_redirect(&db.pool, &format!("{base}/dls/x")).await.unwrap_err().to_string();
 
         assert!(err.contains("rate limited"), "{err}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // beta.035: the backoff gave up, so GetComics is paused.
+        let pause = crate::service_pause::tests::stored_getcomics_pause(&db.pool).await.expect("GetComics paused");
+        assert_eq!(pause.reason, "rate_limited");
     }
 
     #[tokio::test]
@@ -2110,10 +2127,14 @@ mod post_filter_tests {
         let (base, hits) = canned_server(vec![TOO_MANY_1S, PAGE]).await;
         let db = scratch_db().await;
 
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#).execute(&db.pool).await.unwrap();
+
         let html = super::fetch_html(&reqwest::Client::new(), &db.pool, &format!("{base}/search"), None).await.unwrap();
 
         assert_eq!(html, "<html>page</html>");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // beta.035: a 429 the backoff absorbed pauses nothing.
+        assert!(crate::service_pause::tests::stored_getcomics_pause(&db.pool).await.is_none());
     }
 
     #[tokio::test]

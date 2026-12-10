@@ -12,6 +12,8 @@ import { WAITING_STATUSES } from '@/lib/request-status';
 import { NOT_FOUND_FALLBACK_NOTE, plainNote } from '@/lib/status-note';
 import { closeFulfilledParkedRequests } from '@/lib/request-fulfilment';
 import { writeUnlessClosed } from '@/lib/request-guard';
+import { aboutUntil, isPaused, readServicePauses, serviceName, servicesOfCandidate, type PauseReason } from '@/lib/service-pause';
+import { heldKindOf, sendDownloadFailedAlert, settleHeldFailure, type HeldKind } from '@/lib/held-downloads';
 import packageJson from '../../package.json';
 import { getErrorMessage } from '@/lib/utils/error';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
@@ -456,20 +458,39 @@ export function initWorker() {
                             // beta.011: each hoster first claims the request; once it has been closed (a
                             // cancel during a slow hoster, say) the loop stops and writes nothing more.
                             (async () => {
+                                // beta.035: a hoster on a paused service (service-pause.ts: GetComics rate
+                                // limited or blocked by Cloudflare, PixelDrain's or Mega's download limit) is
+                                // skipped, not tried into the same refusal; a mirror behind GetComics' /dls/
+                                // redirect needs GetComics too.
+                                const pauses = await readServicePauses();
                                 // #287: a hoster that failed on a GetComics rate limit (its /dls/ redirect, or
                                 // GetComics' own link, answered 429 after the engine's backoff).
                                 let rateLimited = false;
+                                let cfBlocked = false;
+                                let skippedForGetComics: PauseReason | null = null;
+                                let quota: { cand: { url: string; hoster: string }; tried: boolean } | null = null;
                                 for (const cand of candidates) {
-                                    if (!(await writeUnlessClosed(requestId, { status: 'DOWNLOADING', progress: 0, activeDownloadName: safeTitle, downloadLink: cand.url }))) {
+                                    const paused = servicesOfCandidate(cand.url, cand.hoster).find(s => isPaused(pauses[s]));
+                                    if (paused) {
+                                        Logger.log(`[BullMQ] Not trying '${cand.hoster}' for ${name}: ${serviceName(paused)} is paused (tried again ${aboutUntil(pauses[paused]!.blockedUntil)}).`, 'info');
+                                        if (paused === 'getcomics') skippedForGetComics ??= pauses.getcomics!.reason;
+                                        else quota ??= { cand, tried: false };
+                                        continue;
+                                    }
+                                    // A fresh search starts the held-pass count over (holdCount).
+                                    if (!(await writeUnlessClosed(requestId, { status: 'DOWNLOADING', progress: 0, activeDownloadName: safeTitle, downloadLink: cand.url, holdCount: 0 }))) {
                                         Logger.log(`[BullMQ] ${name} was closed while its download was being tried. Stopping.`, 'info');
                                         return;
                                     }
                                     let ok = false;
                                     try {
-                                        ok = await DownloadService.downloadDirectFile(cand.url, safeTitle, config.download_path, requestId, cand.hoster);
+                                        ok = await DownloadService.downloadDirectFile(cand.url, safeTitle, config.download_path, requestId, cand.hoster, { inLoop: true });
                                     } catch (e) {
                                         const reason = getErrorMessage(e);
-                                        if (/rate limited/i.test(reason)) rateLimited = true;
+                                        const kind = heldKindOf(e);
+                                        if (kind === 'rate_limited') rateLimited = true;
+                                        else if (kind === 'cloudflare') cfBlocked = true;
+                                        else if (kind === 'quota') quota ??= { cand, tried: true };
                                         Logger.log(`[BullMQ] DDL candidate '${cand.hoster}' threw for ${name}: ${reason}`, 'warn');
                                     }
                                     if (ok) {
@@ -485,32 +506,41 @@ export function initWorker() {
                                 // /md5/ link a keyless user must pass in-browser (downloadDirectFile already
                                 // holds the latter as MANUAL_DDL; this keeps the log accurate + is a backstop).
                                 const manualHold = candidates.find(c => /getcomics\.org\/dls\//i.test(c.url) || /\/md5\/[a-f0-9]{32}/i.test(c.url));
+                                // #287 (Tobechukwu-Njoku): when many requests start together GetComics answers
+                                // 429 for all of them; holding each for a manual click only sends the user into
+                                // the same throttle, and the throttle is gone in minutes. beta.035: such a request
+                                // is HELD (held-downloads.ts) - Stalled with the hoster it waits on, no retry
+                                // spent, no alert - and the download check tries it again, with that hoster, when
+                                // GetComics' pause ends. GetComics' own link is the one to keep.
+                                const retryWith = candidates.find(c => ['getcomics_main', 'getcomics_direct', 'getcomics'].includes(c.hoster)) ?? candidates[0];
+                                const hold = (kind: HeldKind, cand: { url: string; hoster: string }, countPass = true) =>
+                                    settleHeldFailure({ requestId, kind, link: cand.url, hoster: cand.hoster, title: safeTitle, countPass });
                                 if (rateLimited) {
-                                    // #287 (Tobechukwu-Njoku): when many requests start together GetComics answers
-                                    // 429 for all of them; holding each for a manual click only sends the user into
-                                    // the same throttle, and the throttle is gone in minutes. STALLED is the retry
-                                    // lane: the 60 s cron tries the link again after download_retry_delay (three
-                                    // times), then the parked sweep searches again. GetComics' own link is the one
-                                    // to keep: the cron streams it without a hoster, as getcomics_main does.
-                                    const retryWith = candidates.find(c => ['getcomics_main', 'getcomics_direct', 'getcomics'].includes(c.hoster)) ?? candidates[0];
-                                    if (await writeUnlessClosed(requestId, {
-                                        status: 'STALLED', progress: 0, downloadLink: retryWith.url,
-                                        statusNote: 'GetComics was rate limiting downloads. It is tried again automatically in a few minutes.',
-                                    })) {
-                                        Logger.log(`[BullMQ] GetComics rate limited the download for ${name}; marking STALLED for an automatic retry instead of holding it for a manual download.`, 'warn');
-                                    }
+                                    await hold('rate_limited', retryWith);
+                                } else if (cfBlocked) {
+                                    // GetComics' Cloudflare check stood after the solver ran: tried again when its
+                                    // pause ends; the third blocked pass makes it a manual download (one alert).
+                                    await hold('cloudflare', retryWith);
+                                } else if (skippedForGetComics) {
+                                    // GetComics was paused before this search got to it: nothing was tried there.
+                                    await hold(skippedForGetComics, retryWith, false);
                                 } else if (manualHold) {
                                     if (await writeUnlessClosed(requestId, { status: 'MANUAL_DDL', downloadLink: manualHold.url, activeDownloadName: safeTitle })) {
                                         Logger.log(`[BullMQ] All hosters failed for ${name}; holding link for manual download.`, 'warn');
                                     }
+                                } else if (quota) {
+                                    // Only a hoster on its download limit was left: it waits for the limit to reset.
+                                    await hold('quota', quota.cand, quota.tried);
                                 } else {
                                     // Without this write the request stayed DOWNLOADING forever — invisible to
                                     // the stalled-retry cron (its reconciler only matches live client torrents)
                                     // and blocking the monitor's dedup from ever re-requesting the issue. Park
                                     // it STALLED: the cron retries the last link on its tight cadence, and the
-                                    // monitor's dead-request sweep re-searches it once retries exhaust.
+                                    // monitor's dead-request sweep re-searches it once retries exhaust. One
+                                    // alert for the request, however many hosters failed (beta.035).
                                     if (await writeUnlessClosed(requestId, { status: 'STALLED', progress: 0 })) {
                                         Logger.log(`[BullMQ] All ${candidates.length} hoster candidate(s) failed for ${name}. Marking STALLED for retry.`, 'error');
+                                        await sendDownloadFailedAlert(requestId, safeTitle);
                                     }
                                 }
                             })().catch((e: any) => Logger.log(`[BullMQ] Built-in DDL fallback crashed: ${e.message}`, 'error'));
@@ -1181,7 +1211,7 @@ export function initWorker() {
                             if (skel?.releaseDate) searchYear = skel.releaseDate.split('-')[0];
                         }
                         // Reset retryCount so a fresh find gets the cron's full download-retry budget.
-                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, progress: 0 } });
+                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, holdCount: 0, progress: 0 } });
                         searchAndDownload(req.id, req.activeDownloadName || "", searchYear, s?.publisher || "Unknown", s?.isManga || false, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
                         parkedRetried++;
                     }
@@ -1213,7 +1243,7 @@ export function initWorker() {
                         const fresh = freshRows.get(req.id);
                         const releaseDate = fresh?.row.releaseDate;
                         if (!fresh || !releaseDate || !releasedWithinDays(releaseDate, FRESH_RELEASE_DAYS)) continue;
-                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, progress: 0 } });
+                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, holdCount: 0, progress: 0 } });
                         searchAndDownload(req.id, req.activeDownloadName || "", releaseDate.split('-')[0], fresh.series.publisher || "Unknown", fresh.series.isManga, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
                         freshRetried++;
                     }

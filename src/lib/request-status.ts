@@ -41,6 +41,8 @@ const LABELS: Record<string, string> = {
     ERROR: 'Error',
     NEEDS_REVIEW: 'Needs Review',
     CANCELLED: 'Cancelled',
+    // beta.035: shown, never stored - a Stalled request held for a paused service (displayRequestStatus).
+    PAUSED: 'Paused',
 };
 
 /** The status as a person reads it; a status this list doesn't know shows as stored. */
@@ -51,6 +53,7 @@ export function requestStatusLabel(status: string): string {
 const DETAILS: Record<string, string> = {
     NOT_FOUND: 'Not on any source yet — searching again automatically',
     AWAITING_RELEASE: 'No release date yet — searching again automatically',
+    PAUSED: 'Its download service is paused (rate limit, download limit or Cloudflare) — tried again automatically',
 };
 
 /** One line on what happens next, for the states where the label alone doesn't say it. */
@@ -76,7 +79,15 @@ const CLASSES: Record<string, string> = {
     IMPORTING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-800',
     // #240: the dedupe's terminal-but-not-done state - a person has to look at the pack.
     NEEDS_REVIEW: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900/30 dark:text-yellow-400 dark:border-yellow-800',
+    // beta.035: waiting out a pause is not a failure.
+    PAUSED: 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:border-amber-800',
 };
+
+/** The status to show: PAUSED for a Stalled request held for a paused service (Request.heldFor,
+ *  held-downloads.ts), else the stored one. Filters and actions keep using the stored status. */
+export function displayRequestStatus(status: string, heldFor?: string | null): string {
+    return status === 'STALLED' && heldFor ? 'PAUSED' : status;
+}
 
 /** Badge colours for a status (Tailwind classes, light and dark). */
 export function requestStatusClass(status: string): string {

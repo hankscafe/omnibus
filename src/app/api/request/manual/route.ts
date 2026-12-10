@@ -69,7 +69,7 @@ export async function POST(request: NextRequest) {
                 status: initialStatus,
                 activeDownloadName: searchResult?.title || name,
                 imageUrl: image || undefined,
-                retryCount: 0, // Reset retry count for fresh search
+                retryCount: 0, holdCount: 0, // Reset the retry counts for a fresh search
                 failedLinks: "[]" // Reset the blocklist for manual override selections
             }
         });

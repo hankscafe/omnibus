@@ -174,6 +174,18 @@ describe('API Route: GET /api/calendar - the request behind each row', () => {
         expect(include.attachedVolume).toEqual({ select: { name: true, kind: true } });
     });
 
+    // beta.035: a request held for a paused service waits on its own - "Paused", not a red "Stalled".
+    it('answers PAUSED for a Stalled request held for a paused service, and STALLED otherwise', async () => {
+        mocks.findManyIssues.mockResolvedValue([row(), row({ id: 'iss_2', number: '6' })]);
+        mocks.findManyRequests.mockResolvedValue([
+            request({ status: 'STALLED', heldFor: 'getcomics_main' }),
+            request({ issueNumber: '6', activeDownloadName: 'Batman #6', status: 'STALLED', heldFor: null }),
+        ]);
+
+        expect(await statuses()).toEqual({ iss_1: 'PAUSED', iss_2: 'STALLED' });
+        expect(mocks.findManyRequests.mock.calls[0][0].select.heldFor).toBe(true);
+    });
+
     it('takes the most recently updated request when there are several', async () => {
         mocks.findManyIssues.mockResolvedValue([row()]);
         mocks.findManyRequests.mockResolvedValue([request({ status: 'DOWNLOADING' }), request({ status: 'NOT_FOUND' })]);

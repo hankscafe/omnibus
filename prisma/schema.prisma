@@ -112,6 +112,15 @@ model Request {
   // nothing runs it (the app restarted mid-download), and the download check parks it Stalled to be
   // downloaded again (stuck-downloads.ts).
   directDownloadAt   DateTime?
+  // beta.035: a download its service throttled or blocked is HELD (src/lib/held-downloads.ts): Stalled,
+  // with the hoster it waits on here, and tried again - with that hoster, without spending a retry - when
+  // the service's pause ends (src/lib/service-pause.ts, cron.ts). Any later status write without it lets
+  // it go (status-note.ts).
+  heldFor            String?
+  // beta.035: the download passes in a row that ended held. The third Cloudflare-blocked one makes the
+  // request a manual download; a throttle held 24 times goes back to the ordinary retries. Reset wherever
+  // the retry count is (a Retry, a fresh search) - never by a rule: every stream start rewrites the link.
+  holdCount          Int      @default(0)
   indexer            String?
   downloadLink       String?
   activeDownloadName String?

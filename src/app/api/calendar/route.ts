@@ -7,6 +7,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
 import { isReleasedYet } from '@/lib/utils';
 import { issueNumberOf } from '@/lib/request-dedupe';
+import { displayRequestStatus } from '@/lib/request-status';
 import { requestedIssueRow } from '@/lib/utils/attachment-name';
 import type { CalendarLibraryState, CalendarWeekReply } from '@/types/api/calendar';
 
@@ -55,7 +56,7 @@ async function requestStatusesFor(rows: WeekRow[]): Promise<Map<string, string>>
 
     const requests = await prisma.request.findMany({
         where: { volumeId: { in: [...seriesOfVolume.keys()] }, status: { not: 'CANCELLED' } },
-        select: { volumeId: true, issueNumber: true, activeDownloadName: true, status: true, isAnnual: true, attachedVolumeId: true },
+        select: { volumeId: true, issueNumber: true, activeDownloadName: true, status: true, heldFor: true, isAnnual: true, attachedVolumeId: true },
         orderBy: { updatedAt: 'desc' },
     });
     for (const req of requests) {
@@ -66,7 +67,7 @@ async function requestStatusesFor(rows: WeekRow[]): Promise<Map<string, string>>
         const hasLane = typeof req.isAnnual === 'boolean';
         const rows = hasLane ? list : list.filter(r => !r.attachedVolumeId || r.attachedVolume?.kind === 'SPECIAL');
         const row = requestedIssueRow(rows, number, req.activeDownloadName || '', list[0]?.series?.name || '', req);
-        if (row && !statuses.has(row.id)) statuses.set(row.id, req.status);
+        if (row && !statuses.has(row.id)) statuses.set(row.id, displayRequestStatus(req.status, req.heldFor));
     }
     return statuses;
 }

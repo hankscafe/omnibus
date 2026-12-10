@@ -16,7 +16,7 @@ import {
 } from "lucide-react"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import { InteractiveSearchModal } from "@/components/interactive-search-modal"
-import { COMPLETABLE_STATUSES, REQUEST_STATUS_FILTERS, requestStatusClass, requestStatusLabel, requestStatusMatches } from "@/lib/request-status"
+import { COMPLETABLE_STATUSES, REQUEST_STATUS_FILTERS, displayRequestStatus, requestStatusClass, requestStatusLabel, requestStatusMatches } from "@/lib/request-status"
 import type { AdminRequest } from "@/types/api/admin"
 import type { IssueDetailsReply } from "@/types/api/issue-details"
 import type { SeriesIssuesReply } from "@/types/api/series-issues"
@@ -487,13 +487,13 @@ export function AdminRequestManagement() {
                     </td>
                     <td className="px-4 py-3 text-muted-foreground truncate">{req.userName}</td>
                     <td className="px-4 py-3">
-                      <Badge className={`${requestStatusClass(req.status)} text-[10px] uppercase font-bold px-2 py-0.5 truncate`}>
-                        {requestStatusLabel(req.status)}
+                      <Badge className={`${requestStatusClass(displayRequestStatus(req.status, req.heldFor))} text-[10px] uppercase font-bold px-2 py-0.5 truncate`}>
+                        {requestStatusLabel(displayRequestStatus(req.status, req.heldFor))}
                       </Badge>
                       {req.statusNote && (
                         <p className="text-[10px] text-muted-foreground mt-1 leading-snug line-clamp-2 whitespace-normal" title={req.statusNote}>{req.statusNote}</p>
                       )}
-                      {req.status === 'STALLED' && (
+                      {req.status === 'STALLED' && !req.heldFor && (
                         <Badge variant="outline" className="text-[9px] uppercase font-black px-1.5 py-0 border-blue-500 text-blue-600 bg-blue-50 dark:bg-blue-900/20 ml-2">
                             Perform Interactive Search
                         </Badge>
@@ -607,13 +607,13 @@ export function AdminRequestManagement() {
                       <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
                         <Users className="w-3.5 h-3.5" /> <span className="font-medium truncate">{req.userName}</span>
                       </div>
-                      <Badge className={`${requestStatusClass(req.status)} text-[10px] uppercase font-bold px-2 py-0.5`}>
-                        {requestStatusLabel(req.status)}
+                      <Badge className={`${requestStatusClass(displayRequestStatus(req.status, req.heldFor))} text-[10px] uppercase font-bold px-2 py-0.5`}>
+                        {requestStatusLabel(displayRequestStatus(req.status, req.heldFor))}
                       </Badge>
                       {req.statusNote && (
                         <p className="text-[11px] text-muted-foreground mt-1.5 leading-snug" title={req.statusNote}>{req.statusNote}</p>
                       )}
-                      {req.status === 'STALLED' && (
+                      {req.status === 'STALLED' && !req.heldFor && (
                           <div className="mt-1.5">
                               <Badge variant="outline" className="text-[9px] uppercase font-black px-1.5 py-0 border-blue-500 text-blue-600 bg-blue-50 dark:bg-blue-900/20">
                                   Perform Interactive Search

@@ -59,7 +59,7 @@ export async function POST(request: NextRequest) {
         // stall of any other kind (three releases tried, a file that never turned up) is searched again.
         if (req.status === 'STALLED' && (req.importFailures ?? 0) > 0 && req.downloadLink
             && !req.downloadLink.startsWith('http') && req.downloadLink !== 'PENDING_MATCH') {
-            await prisma.request.update({ where: { id }, data: { status: 'DOWNLOADING', retryCount: 0, importFailures: 0 } });
+            await prisma.request.update({ where: { id }, data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, importFailures: 0 } });
             Logger.log(`[Retry] "${req.activeDownloadName || id}": its finished download is imported again at the next download check.`, 'info');
             return NextResponse.json({ success: true, message: 'The finished download is imported again at the next download check, within a minute.' });
         }
@@ -97,9 +97,10 @@ export async function POST(request: NextRequest) {
             Logger.log(`[Retry] Re-streaming GetComics direct download link via engine: ${req.downloadLink}`, 'info');
             await prisma.request.update({
                 where: { id },
-                data: { status: 'DOWNLOADING', retryCount: 0, progress: 0, failedLinks: "[]" }
+                data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, progress: 0, failedLinks: "[]" }
             });
-            DownloadService.downloadDirectFile(req.downloadLink, safeTitle, config.download_path, req.id, 'getcomics_main')
+            const heldHoster = req.heldFor && enabledHosters.includes(req.heldFor) ? req.heldFor : 'getcomics_main';
+            DownloadService.downloadDirectFile(req.downloadLink, safeTitle, config.download_path, req.id, heldHoster)
                 .then(async (success) => {
                     if (success) {
                         await new Promise(r => setTimeout(r, 2000));
@@ -127,7 +128,7 @@ export async function POST(request: NextRequest) {
             if (enabledHosters.includes(hoster)) {
                 await prisma.request.update({
                     where: { id },
-                    data: { status: 'DOWNLOADING', retryCount: 0, progress: 0, failedLinks: "[]" }
+                    data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, progress: 0, failedLinks: "[]" }
                 });
 
                 DownloadService.downloadDirectFile(url, safeTitle, config.download_path, req.id, hoster)
@@ -149,9 +150,9 @@ export async function POST(request: NextRequest) {
         if (req.downloadLink && req.downloadLink.startsWith('http') && !req.downloadLink.includes('getcomics.org')) {
             await prisma.request.update({
                 where: { id },
-                data: { status: 'DOWNLOADING', retryCount: 0, progress: 0, activeDownloadName: safeTitle, failedLinks: "[]" }
+                data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, progress: 0, activeDownloadName: safeTitle, failedLinks: "[]" }
             });
-            DownloadService.downloadDirectFile(req.downloadLink, safeTitle, config.download_path, req.id)
+            DownloadService.downloadDirectFile(req.downloadLink, safeTitle, config.download_path, req.id, req.heldFor ?? undefined)
                 .then(async (success) => {
                     if (success) {
                         await new Promise(r => setTimeout(r, 2000));
@@ -214,7 +215,7 @@ export async function POST(request: NextRequest) {
                          Logger.log(`[Retry] Batch pack already downloading (${cand.url}). Queuing for batch extraction.`, 'info');
                          await prisma.request.update({
                              where: { id },
-                             data: { status: 'DOWNLOADING', retryCount: 0, progress: 0, activeDownloadName: safeSearchTitle, downloadLink: cand.url, failedLinks: "[]" }
+                             data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, progress: 0, activeDownloadName: safeSearchTitle, downloadLink: cand.url, failedLinks: "[]" }
                          });
                          return NextResponse.json({ success: true, message: `Link recovered via ${cand.hoster.startsWith('getcomics') ? 'Direct' : cand.hoster} and queued for batch extraction.` });
                     }
@@ -225,7 +226,7 @@ export async function POST(request: NextRequest) {
                          Logger.log(`[Retry] Batch pack already in the watched folder (${cand.url}). Joining its wait instead of re-downloading.`, 'info');
                          await prisma.request.update({
                              where: { id },
-                             data: { status: 'IMPORTING', progress: 100, retryCount: 0, activeDownloadName: safeSearchTitle, downloadLink: cand.url, failedLinks: "[]" }
+                             data: { status: 'IMPORTING', progress: 100, retryCount: 0, holdCount: 0, activeDownloadName: safeSearchTitle, downloadLink: cand.url, failedLinks: "[]" }
                          });
                          return NextResponse.json({ success: true, message: "This pack is already in the watched folder — the request waits for the import instead of downloading it again." });
                     }
@@ -236,7 +237,7 @@ export async function POST(request: NextRequest) {
                     }
                     await prisma.request.update({
                         where: { id },
-                        data: { status: 'DOWNLOADING', retryCount: 0, progress: 0, downloadLink: cand.url, activeDownloadName: safeSearchTitle, failedLinks: "[]" }
+                        data: { status: 'DOWNLOADING', retryCount: 0, holdCount: 0, progress: 0, downloadLink: cand.url, activeDownloadName: safeSearchTitle, failedLinks: "[]" }
                     });
 
                     DownloadService.downloadDirectFile(cand.url, safeSearchTitle, config.download_path, req.id, cand.hoster)

@@ -31,6 +31,11 @@ describe('lib: settings per-tab dirty tracking', () => {
         expect(computeDirtyTabs(same, withConfig({ cv_api_key: 'k' }))).toEqual([]);
     });
 
+    it('marks Search & Indexers when the manga category list changes (beta.034)', () => {
+        expect(computeDirtyTabs(withConfig({ prowlarr_manga_categories: '7000' }), withConfig({}))).toEqual(['search']);
+        expect(computeDirtyTabs(withConfig({ prowlarr_manga_categories: '' }), withConfig({ prowlarr_manga_categories: '7000' }))).toEqual(['search']);
+    });
+
     it('maps config keys to their owning tab', () => {
         expect(computeDirtyTabs(withConfig({ cv_api_key: 'new' }), withConfig({ cv_api_key: 'old' }))).toEqual(['metadata']);
         expect(computeDirtyTabs(withConfig({ metron_api_token: 'tok' }), withConfig({}))).toEqual(['metadata']);

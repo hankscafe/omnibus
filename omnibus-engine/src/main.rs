@@ -1834,7 +1834,10 @@ async fn handle_search(
             annas_archive::search(&state.db.pool, &state.limiter, &queries, false, is_manga).await
         } else { Ok::<Vec<prowlarr::ProwlarrResult>, anyhow::Error>(Vec::new()) } },
         async { if run_prow {
-            prowlarr::search(&state.db.pool, &state.limiter, &queries, is_manga, true).await
+            // Manga (beta.034): Prowlarr is also asked for "{Series} v03" and "{Series} Vol. 3" - the
+            // way manga releases are named. GetComics and Anna's Archive keep the list (their pacing).
+            let prow_queries = if is_manga { search_engine::with_manga_volume_queries(&queries, &payload.name) } else { queries.clone() };
+            prowlarr::search(&state.db.pool, &state.limiter, &prow_queries, is_manga, true).await
         } else { Ok::<Vec<prowlarr::ProwlarrResult>, anyhow::Error>(Vec::new()) } }
     );
 

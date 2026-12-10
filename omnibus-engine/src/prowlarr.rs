@@ -60,6 +60,19 @@ fn parse_categories(cats_raw: &str, is_manga: bool) -> Vec<String> {
         .collect()
 }
 
+/// The categories a search sends (beta.034): a manga search uses the admin's optional manga list
+/// (`prowlarr_manga_categories`) when it holds any category; otherwise - and for every comic search - the
+/// main list, as before. Pure - unit-tested.
+fn categories_for(cats_raw: &str, manga_cats_raw: Option<&str>, is_manga: bool) -> Vec<String> {
+    if is_manga {
+        let manga = parse_categories(manga_cats_raw.unwrap_or(""), true);
+        if !manga.is_empty() {
+            return manga;
+        }
+    }
+    parse_categories(cats_raw, is_manga)
+}
+
 /// Map a raw Prowlarr indexer hit to our normalized result: protocol normalization, the empty-string
 /// downloadUrl→magnet fallback, the leechers(≠0)→peers fallback, and btih hash extraction from the
 /// magnet. Mirrors prowlarr.ts; pure — unit-tested as a drift guard.
@@ -103,6 +116,11 @@ pub async fn search(db: &sqlx::AnyPool, limiter: &crate::rate_limiter::RateLimit
     let prowlarr_key: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'prowlarr_key'"#).fetch_optional(db).await?;
     let prowlarr_key = crate::secret_crypto::decrypt_setting(db, prowlarr_key).await;
     let prowlarr_cats: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'prowlarr_categories'"#).fetch_optional(db).await?;
+    let manga_cats: Option<String> = if is_manga {
+        sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'prowlarr_manga_categories'"#).fetch_optional(db).await.ok().flatten()
+    } else {
+        None
+    };
     
     let (url, key) = match (prowlarr_url, prowlarr_key) {
         (Some(u), Some(k)) if !u.is_empty() && !k.is_empty() => (u, k),
@@ -114,8 +132,8 @@ pub async fn search(db: &sqlx::AnyPool, limiter: &crate::rate_limiter::RateLimit
 
     let clean_url = url.trim_end_matches('/');
     let cats_raw = prowlarr_cats.unwrap_or_else(|| "7030".to_string());
-    // Drop the manga category (8030) for comic searches, matching prowlarr.ts:44-46.
-    let categories: Vec<String> = parse_categories(&cats_raw, is_manga);
+    // Drop the manga category (8030) for comic searches; a manga search uses the manga list when set.
+    let categories: Vec<String> = categories_for(&cats_raw, manga_cats.as_deref(), is_manga);
 
     // Restrict the search to the user's configured indexers (parity with prowlarr.ts indexerIds).
     let indexer_ids: Vec<i32> = sqlx::query(r#"SELECT id FROM "Indexer""#)
@@ -240,6 +258,21 @@ mod tests {
             parse_categories(" 7030 ,, 7020 ", false).iter().map(String::as_str).collect::<Vec<&str>>(),
             vec!["7030", "7020"]
         );
+    }
+
+    // beta.034: the optional manga list. Empty (or unset) = exactly today's lists, for manga and comics.
+    #[test]
+    fn manga_searches_use_the_manga_list_only_when_it_is_filled_in() {
+        let v = |c: Vec<String>| c.join(",");
+        // Unset or empty: today's behaviour, pinned.
+        for empty in [None, Some(""), Some(" , ")] {
+            assert_eq!(v(categories_for("7030, 8030", empty, true)), "7030,8030");
+            assert_eq!(v(categories_for("7030, 8030", empty, false)), "7030");
+        }
+        // Filled: manga searches use it; comic searches never see it.
+        assert_eq!(v(categories_for("7030", Some("7000, 7030"), true)), "7000,7030");
+        assert_eq!(v(categories_for("7030", Some("7000, 7030"), false)), "7030");
+        assert_eq!(v(categories_for("7030", Some("8030"), true)), "8030");
     }
 
     fn raw(title: &str) -> RawProwlarrResult {

@@ -500,6 +500,95 @@ pub(crate) fn interactive_search_ladder(raw_query: &str, year: Option<&str>) -> 
     ladder
 }
 
+/// Manga only (v1.4.12-beta.034): a light-novel release - the prose books sold under a manga's name -
+/// is never the manga volume. Narrow markers only: a bare "novel" would hit "Graphic Novel" and "The
+/// Novel's Extra". An EPUB from an indexer (torrent/Usenet) is the light novel far more often than not;
+/// Anna's Archive (DDL) keeps its EPUBs, which are often the real manga volume. A marker the request
+/// itself carries never rejects (a series named for it).
+pub(crate) fn manga_ln_release(title_lower: &str, request_lower: &str, is_ddl: bool) -> bool {
+    const MARKERS: [&str; 6] = ["light novel", "(ln)", "[ln]", "(novel)", "[novel]", "j-novel"];
+    let spaced = |s: &str| format!(" {} ", s.replace(|c: char| !c.is_alphanumeric() && c != '-', " "));
+    let (title_words, request_words) = (spaced(title_lower), spaced(request_lower));
+    MARKERS.iter().any(|m| title_lower.contains(m) && !request_lower.contains(m))
+        || (title_words.contains(" ln ") && !request_words.contains(" ln "))
+        || (!is_ddl && title_words.contains(" epub ") && !request_words.contains(" epub "))
+}
+
+/// The chapter tokens in a title: "c003" (also "v01c003"), "ch. 3", "ch3", "chapter 3", and a number
+/// before 話/话/화. Each is (is_range): "c001-008" / "ch. 1-8" is a range. A "c" glued to a letter
+/// ("c2c", "abc12") or a 4-digit year ("c1999") is not a chapter.
+fn chapter_tokens(title_lower: &str) -> Vec<bool> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?:chapter\s*|ch\.?\s*|c)(\d{1,4})(\s*-\s*\d{1,4})?|(\d{1,4})\s*[話话화]").unwrap());
+    let mut tokens = Vec::new();
+    for caps in re.captures_iter(title_lower) {
+        let whole = caps.get(0).unwrap();
+        if caps.get(3).is_some() {
+            tokens.push(false);
+            continue;
+        }
+        let before = &title_lower[..whole.start()];
+        let glued_left = match before.chars().last() {
+            None => false,
+            Some(c) if c.is_alphabetic() => true,
+            // A digit is only allowed as the end of a volume token: "v01c003".
+            Some(c) if c.is_ascii_digit() => {
+                let vol = before.trim_end_matches(|c: char| c.is_ascii_digit());
+                let ends_a_volume = vol.strip_suffix('v').is_some_and(|rest| !rest.chars().last().is_some_and(|c| c.is_alphanumeric()));
+                !ends_a_volume
+            }
+            Some(_) => false,
+        };
+        let glued_right = title_lower[whole.end()..].chars().next().is_some_and(|c| c.is_alphanumeric());
+        if glued_left || glued_right {
+            continue;
+        }
+        let number = &caps[1];
+        let is_range = caps.get(2).is_some();
+        // A bare "c" before a year is a copyright year or a scan tag, not a chapter.
+        let bare_c = whole.as_str().starts_with('c') && !whole.as_str().starts_with("ch");
+        if bare_c && !is_range && number.len() == 4 && (number.starts_with("19") || number.starts_with("20")) {
+            continue;
+        }
+        tokens.push(is_range);
+    }
+    tokens
+}
+
+/// Manga only (beta.034): a single-chapter release ("Berserk Chapter 3", "Berserk v01 c003") is not the
+/// requested volume - a manga request's number is a volume. A chapter range next to a volume
+/// ("v01 c001-008") is the whole volume and stays. A request that names a chapter itself is left alone.
+pub(crate) fn manga_chapter_release(title_lower: &str, request_lower: &str) -> bool {
+    if !chapter_tokens(request_lower).is_empty() {
+        return false;
+    }
+    let tokens = chapter_tokens(title_lower);
+    tokens.len() == 1 && !tokens[0]
+}
+
+/// Manga only (beta.034): the volume forms release titles use for a request named "{Series} #{N}":
+/// "{Series} v{NN}" (two digits at least) and "{Series} Vol. {N}". Empty for a name without a whole
+/// "#N" at its end. Request names stay "#N" everywhere else (many exact-string comparisons read them).
+pub(crate) fn manga_volume_queries(name: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^(.*\S)\s*#\s*0*(\d{1,4})\s*$").unwrap());
+    let Some(caps) = re.captures(name.trim()) else { return Vec::new() };
+    let Ok(n) = caps[2].parse::<u32>() else { return Vec::new() };
+    let series = caps[1].trim();
+    vec![format!("{series} v{n:02}"), format!("{series} Vol. {n}")]
+}
+
+/// The query list with the manga volume forms placed right after the request name (no duplicates).
+pub(crate) fn with_manga_volume_queries(queries: &[String], name: &str) -> Vec<String> {
+    let mut out: Vec<String> = queries.to_vec();
+    let at = out.iter().position(|q| q == name).map(|i| i + 1).unwrap_or(0);
+    let extra: Vec<String> = manga_volume_queries(name).into_iter().filter(|q| !out.contains(q)).collect();
+    for (i, q) in extra.into_iter().enumerate() {
+        out.insert(at + i, q);
+    }
+    out
+}
+
 // Extract number faithfully porting Node.js regex fallbacks without using lookarounds.
 pub(crate) fn extract_number(title: &str, is_manga: bool, strip_vol: bool) -> Option<f32> {
     static RE_VOL_STRIP: OnceLock<Regex> = OnceLock::new();
@@ -806,6 +895,11 @@ pub async fn filter_and_score(
         // the operator's junk/exclude lists + scoring — not this relevance filter, which is keyed on the
         // merged target_query rather than the specific query that produced the result.
         if skip_relevance { return Some(false); }
+
+        // Manga (beta.034): a light novel or a single chapter is never the requested volume.
+        if is_manga && (manga_ln_release(&title_lower, &clean_original, is_ddl) || manga_chapter_release(&title_lower, &clean_original)) {
+            return None;
+        }
 
         let is_pack = allow_bulk_packs && pack_terms.iter().any(|term| title_lower.contains(term));
 
@@ -1547,6 +1641,90 @@ mod tests {
     async fn run_tmnt(pool: &sqlx::AnyPool, results: Vec<ProwlarrResult>, acronyms: &HashMap<String, String>) -> Option<ProwlarrResult> {
         filter_and_score(pool, results, "TMNT: The Last Ronin #1", false, Some("2020".into()), None, false, Some(false), acronyms)
             .await.unwrap()
+    }
+
+    // ==== v1.4.12-beta.034 (M1): manga search - light novels and single chapters aren't the volume, and
+    // Prowlarr is also asked for "v03" / "Vol. 3". Every check is manga-only.
+
+    #[test]
+    fn a_light_novel_is_not_the_manga_volume() {
+        let ln = |t: &str, ddl: bool| manga_ln_release(&t.to_lowercase(), "overlord #3", ddl);
+        assert!(ln("[Yen Press] Overlord v03 (LN)", false));
+        assert!(ln("Overlord Volume 3 (Light Novel) (2016)", false));
+        assert!(ln("Overlord LN v03", false));
+        assert!(ln("Overlord v03 [J-Novel Club]", true));
+        assert!(ln("Overlord v03 (EPUB)", false), "an indexer's EPUB is the light novel");
+        assert!(ln("Overlord v03.epub", false));
+        // Anna's Archive keeps an EPUB with no light-novel marker: often the real manga volume.
+        assert!(!ln("Overlord v03.epub", true));
+        // Kept: the manga itself, "Graphic Novel", a series with "Novel" in its name.
+        assert!(!ln("Overlord v03 (2016) (Digital)", false));
+        assert!(!ln("Overlord - The Graphic Novel v03", false));
+        assert!(!manga_ln_release("the novel's extra v01 (2023)", "the novel's extra #1", false));
+        // A marker the request carries never rejects.
+        assert!(!manga_ln_release("mushoku tensei light novel v03", "mushoku tensei light novel #3", false));
+    }
+
+    #[test]
+    fn a_single_chapter_is_not_the_manga_volume_but_a_chapter_range_is() {
+        let ch = |t: &str| manga_chapter_release(&t.to_lowercase(), "berserk #3");
+        assert!(ch("Berserk Chapter 3"));
+        assert!(ch("Berserk - Ch. 003 (2004)"));
+        assert!(ch("Berserk ch3"));
+        assert!(ch("Berserk c003 [Scans]"));
+        assert!(ch("Berserk v01 c003"));
+        assert!(ch("Berserk v01c003"));
+        assert!(ch("ベルセルク 第3話"));
+        // Not one chapter: a volume, a whole volume's range, a c2c scan, a copyright year, two chapters.
+        assert!(!ch("Berserk v03 (2004) (Digital)"));
+        assert!(!ch("Berserk v01 c001-008"));
+        assert!(!ch("Berserk v01 (Ch. 1-8)"));
+        assert!(!ch("Berserk 003 (c2c) (2004)"));
+        assert!(!ch("Berserk v03 c1999 Dark Horse"));
+        assert!(!ch("Berserk c001 c002"));
+        assert!(!ch("Chainsaw Man v03"));
+        assert!(!ch("Berserk Deluxe Edition v03"));
+        // A request that names a chapter itself is left alone.
+        assert!(!manga_chapter_release("berserk chapter 3", "berserk chapter 3"));
+    }
+
+    #[test]
+    fn manga_volume_queries_follow_the_request_number() {
+        assert_eq!(manga_volume_queries("Berserk #3"), vec!["Berserk v03", "Berserk Vol. 3"]);
+        assert_eq!(manga_volume_queries("One Piece #105"), vec!["One Piece v105", "One Piece Vol. 105"]);
+        assert_eq!(manga_volume_queries("Kaiju No. 8 #002"), vec!["Kaiju No. 8 v02", "Kaiju No. 8 Vol. 2"]);
+        assert!(manga_volume_queries("Berserk").is_empty());
+        assert!(manga_volume_queries("Berserk #3.5").is_empty());
+        assert!(manga_volume_queries("#3").is_empty());
+
+        let queries = vec!["Berserk #3".to_string(), "Berserk 3".to_string(), "Berserk v03".to_string()];
+        assert_eq!(
+            with_manga_volume_queries(&queries, "Berserk #3"),
+            vec!["Berserk #3", "Berserk Vol. 3", "Berserk 3", "Berserk v03"],
+            "after the request name, without repeating a query already there"
+        );
+        let plain = vec!["Batman 3".to_string()];
+        assert_eq!(with_manga_volume_queries(&plain, "Batman"), plain);
+    }
+
+    #[tokio::test]
+    async fn manga_requests_drop_light_novels_and_single_chapters_and_comics_do_not() {
+        let pool = mem_pool(&[]).await;
+        let volume = "Berserk v03 (2004) (Digital)";
+        let run = |titles: Vec<&str>, manga: bool| {
+            let pool = pool.clone();
+            let results: Vec<ProwlarrResult> = titles.into_iter().map(|t| res_p(t, 5, 0, "torrent")).collect();
+            async move {
+                filter_and_score(&pool, results, "Berserk #3", manga, Some("2004".into()), None, false, Some(false), &HashMap::new())
+                    .await.unwrap().map(|r| r.title)
+            }
+        };
+        // Manga: the light novel and the single chapter are rejected, the volume wins.
+        assert_eq!(run(vec!["Berserk v03 (2004) (LN)", "Berserk Chapter 3 (2004)", volume], true).await, Some(volume.to_string()));
+        assert_eq!(run(vec!["Berserk v03 (2004) (LN)"], true).await, None);
+        assert_eq!(run(vec!["Berserk Chapter 3 (2004)"], true).await, None);
+        // Comics: unchanged - a "Chapter 3" title still passes as issue 3.
+        assert_eq!(run(vec!["Berserk Chapter 3 (2004)"], false).await, Some("Berserk Chapter 3 (2004)".to_string()));
     }
 
     #[tokio::test]

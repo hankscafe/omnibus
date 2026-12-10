@@ -36,7 +36,7 @@ export const TAB_CONFIG_KEYS: Record<string, string[]> = {
         'cbr_conversion_enabled', 'convert_to_webp', 'webp_quality',
     ],
     search: [
-        'prowlarr_url', 'prowlarr_key', 'prowlarr_categories',
+        'prowlarr_url', 'prowlarr_key', 'prowlarr_categories', 'prowlarr_manga_categories',
         'filter_match_ratio', 'filter_junk_words', 'filter_exclude_groups',
     ],
     downloads: [

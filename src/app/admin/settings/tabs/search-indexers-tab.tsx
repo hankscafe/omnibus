@@ -147,6 +147,19 @@ export function SearchIndexersTab({ s }: { s: SettingsBag }) {
                                 </div>
                             </div>
                         </div>
+
+                        {/* beta.034: manga searches may have their own list; empty = the list above. */}
+                        <div className="space-y-2 border border-border rounded-lg p-4 bg-muted/20">
+                            <Label htmlFor="prowlarr-manga-categories" className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Manga Searches (Optional)</Label>
+                            <Input
+                                id="prowlarr-manga-categories"
+                                placeholder="e.g. 7000, 7030"
+                                value={config.prowlarr_manga_categories || ""}
+                                onChange={(e) => setConfig({ ...config, prowlarr_manga_categories: e.target.value })}
+                                className="h-10 bg-background border-border text-foreground text-sm font-mono"
+                            />
+                            <p className="text-[10px] text-muted-foreground">Leave it empty and manga searches use the categories above. Fill it in (comma-separated) to give manga searches their own list; comic searches always use the list above. Prowlarr&apos;s Nyaa definition files manga under <strong>7000 - Books</strong>.</p>
+                        </div>
                     </div>
 
                     {/* --- INDEXERS LIST --- */}

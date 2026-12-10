@@ -350,6 +350,9 @@ async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr
     // 403, so a 503 interstitial on a SEARCH page sailed past the solver entirely (2026-07 worklist
     // item 2). Both now route through the shared session-wrapped solver call.
     if res.status() == 403 || res.status() == 503 {
+        if let Some(html) = replay_kept_clearance_on_page(client, url, "GetComics").await {
+            return Ok(html);
+        }
         if let Some(flare_url) = flaresolverr.filter(|f| !f.is_empty()) {
             let sc = solver_config(db).await;
             log::warn!("[GetComics] {} detected for {}; attempting {} bypass...", res.status(), url, sc.kind);
@@ -357,6 +360,7 @@ async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr
                 Ok(data) => {
                     if let Some(html) = data["solution"]["response"].as_str() {
                         log::info!("[GetComics] {} bypass successful for {}", sc.kind, url);
+                        keep_page_solve(url, &data, "GetComics").await;
                         log::debug!("[GetComics Debug] solver response length: {}", html.len());
                         return Ok(html.to_string());
                     }
@@ -386,6 +390,12 @@ pub struct SolverClearance {
     pub user_agent: String,
     pub solved_url: Option<String>,
     pub solved_status: Option<u16>,
+    /// Whether the cookies include cf_clearance - the one that gets past a challenge. Only a clearance
+    /// with it is kept for the site (clearance.rs); a page that isn't challenged answers without it.
+    pub has_cf_clearance: bool,
+    /// When cf_clearance expires, in Unix seconds: FlareSolverr's `expiry`, Byparr's `expires` (-1 for a
+    /// session cookie). The kept clearance lasts until shortly before it.
+    pub cf_clearance_expiry: Option<f64>,
 }
 
 /// Extracts the cookie header (cf_clearance et al.), browser User-Agent, and the solver's landed
@@ -394,16 +404,54 @@ pub struct SolverClearance {
 fn parse_flaresolverr_clearance(data: &serde_json::Value) -> Option<SolverClearance> {
     let solution = data.get("solution")?;
     let user_agent = solution.get("userAgent").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let cookie = solution.get("cookies")?.as_array()?
+    let cookies = solution.get("cookies")?.as_array()?;
+    let cookie = cookies
         .iter()
         .filter_map(|c| Some(format!("{}={}", c.get("name")?.as_str()?, c.get("value")?.as_str()?)))
         .collect::<Vec<_>>()
         .join("; ");
     if cookie.is_empty() { return None; }
+    let cf_clearance = cookies.iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some("cf_clearance"));
+    let cf_clearance_expiry = cf_clearance
+        .and_then(|c| c.get("expiry").or_else(|| c.get("expires")))
+        .and_then(|v| v.as_f64());
     let solved_url = solution.get("url").and_then(|v| v.as_str()).map(str::trim)
         .filter(|s| !s.is_empty()).map(|s| s.to_string());
     let solved_status = solution.get("status").and_then(|v| v.as_u64()).map(|s| s as u16);
-    Some(SolverClearance { cookie, user_agent, solved_url, solved_status })
+    Some(SolverClearance { cookie, user_agent, solved_url, solved_status, has_cf_clearance: cf_clearance.is_some(), cf_clearance_expiry })
+}
+
+/// A challenged page (403/503) fetched again with the site's kept Cloudflare clearance (clearance.rs):
+/// its body when the challenge is gone; None when there is no kept clearance, or it no longer passes
+/// (then it is dropped). Shared by the GetComics and Anna's Archive page fetchers.
+pub(crate) async fn replay_kept_clearance_on_page(client: &Client, url: &str, tag: &str) -> Option<String> {
+    let host = crate::clearance::host_key(url)?;
+    let kept = crate::clearance::cache().get(&host).await?;
+    let mut request = client.get(url).header("Cookie", &kept.cookie);
+    if !kept.user_agent.is_empty() {
+        request = request.header("User-Agent", &kept.user_agent);
+    }
+    let res = match request.send().await {
+        Ok(r) => r,
+        Err(e) => { log::debug!("[{tag}] Replaying the kept clearance on {url} failed: {e}"); return None; }
+    };
+    if res.status() == 403 || res.status() == 503 {
+        log::info!("[{tag}] The kept Cloudflare clearance for {host} no longer passes; dropping it.");
+        crate::clearance::cache().evict_if_same(&host, kept.minted_at).await;
+        return None;
+    }
+    log::info!("[{tag}] Reused the kept Cloudflare clearance for {host} on a page (solved on {}, {}s left).",
+        kept.source.label(), kept.secs_left(std::time::Instant::now()));
+    res.text().await.ok()
+}
+
+/// Keeps the clearance a page solve brought back, so the site's next pages and downloads reuse it.
+pub(crate) async fn keep_page_solve(url: &str, data: &serde_json::Value, tag: &str) {
+    let (Some(host), Some(raw)) = (crate::clearance::host_key(url), parse_flaresolverr_clearance(data)) else { return };
+    if let Some(kept) = crate::clearance::from_solve(&raw, crate::clearance::Source::SearchPage) {
+        log::info!("[{tag}] Keeping the Cloudflare clearance for {host} for {}s.", kept.secs_left(std::time::Instant::now()));
+        crate::clearance::cache().put(&host, kept).await;
+    }
 }
 
 /// POSTs one command to a solver /v1 endpoint and parses the JSON body.
@@ -1085,6 +1133,29 @@ pub async fn resolve_redirect(db: &sqlx::AnyPool, url: &str) -> anyhow::Result<O
         return Ok(Some(hoster_url));
     }
 
+    // The site's kept clearance first: a redirect behind the challenge may need no solve at all.
+    if let Some(host) = crate::clearance::host_key(url) {
+        if let Some(kept) = crate::clearance::cache().get(&host).await {
+            let mut request = client.get(url)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Cookie", &kept.cookie)
+                .timeout(std::time::Duration::from_secs(25));
+            if !kept.user_agent.is_empty() {
+                request = request.header("User-Agent", &kept.user_agent);
+            }
+            if let Ok(replayed) = request.send().await {
+                let replay_landed = replayed.url().to_string();
+                drop(replayed);
+                if let Some(hoster_url) = landed_hoster_url(url, &replay_landed) {
+                    log::info!("[GetComics] Redirect resolved with the kept Cloudflare clearance for {}: {} -> {}", host, url, hoster_url);
+                    return Ok(Some(hoster_url));
+                }
+            }
+            log::info!("[GetComics] The kept Cloudflare clearance for {} did not pass the redirect; dropping it.", host);
+            crate::clearance::cache().evict_if_same(&host, kept.minted_at).await;
+        }
+    }
+
     log::info!("[GetComics] Redirect {} stayed on getcomics.org (HTTP {}); asking the solver to follow it.", url, status);
     let flare_url: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'flaresolverr_url'"#)
         .fetch_optional(db).await.ok().flatten().filter(|s: &String| !s.trim().is_empty());
@@ -1094,6 +1165,9 @@ pub async fn resolve_redirect(db: &sqlx::AnyPool, url: &str) -> anyhow::Result<O
     };
     let sc = solver_config(db).await;
     let clearance = flaresolverr_clearance(&client, db, &flare_url, url, &sc).await?;
+    if let (Some(host), Some(kept)) = (crate::clearance::host_key(url), crate::clearance::from_solve(&clearance, crate::clearance::Source::Link)) {
+        crate::clearance::cache().put(&host, kept).await;
+    }
     match clearance.solved_url.as_deref().and_then(|l| landed_hoster_url(url, l)) {
         Some(hoster_url) => {
             log::info!("[GetComics] Redirect resolved via {}: {} -> {}", sc.kind, url, hoster_url);
@@ -2053,5 +2127,134 @@ mod post_filter_tests {
         assert!(err.contains("rate limited"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "no wait: {:?}", started.elapsed());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ==== beta.033: the site's Cloudflare clearance, kept per site and shared by search pages and the
+    // redirect resolver (clearance.rs).
+
+    #[test]
+    fn the_solver_says_whether_cf_clearance_came_back_and_when_it_expires() {
+        // FlareSolverr: `expiry`.
+        let flare = serde_json::json!({ "solution": { "userAgent": "UA", "cookies": [
+            { "name": "__cf_bm", "value": "b", "expiry": 1.0 },
+            { "name": "cf_clearance", "value": "c", "expiry": 1_900_000_000.5 },
+        ]}});
+        let c = super::parse_flaresolverr_clearance(&flare).unwrap();
+        assert!(c.has_cf_clearance);
+        assert_eq!(c.cf_clearance_expiry, Some(1_900_000_000.5));
+        // Byparr: `expires`, -1 for a session cookie.
+        let byparr = serde_json::json!({ "solution": { "cookies": [{ "name": "cf_clearance", "value": "c", "expires": -1 }] }});
+        assert_eq!(super::parse_flaresolverr_clearance(&byparr).unwrap().cf_clearance_expiry, Some(-1.0));
+        // Cookies without cf_clearance (a page that isn't challenged) still parse, flagged.
+        let none = serde_json::json!({ "solution": { "cookies": [{ "name": "__cf_bm", "value": "b" }] }});
+        let n = super::parse_flaresolverr_clearance(&none).unwrap();
+        assert!(!n.has_cf_clearance);
+        assert_eq!(n.cf_clearance_expiry, None);
+    }
+
+    const CHALLENGE_403: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge";
+    const RESULTS_PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\nConnection: close\r\n\r\nresults";
+
+    async fn keep_for(url: &str, cookie: &str) -> String {
+        let host = crate::clearance::host_key(url).unwrap();
+        let raw = super::SolverClearance {
+            cookie: cookie.to_string(), user_agent: "KeptUA".into(), solved_url: None, solved_status: None,
+            has_cf_clearance: true, cf_clearance_expiry: None,
+        };
+        let kept = crate::clearance::from_solve(&raw, crate::clearance::Source::MainPage).unwrap();
+        crate::clearance::cache().put(&host, kept).await;
+        host
+    }
+
+    #[tokio::test]
+    async fn a_challenged_search_page_replays_the_kept_clearance_before_any_solve() {
+        let (base, hits) = canned_server(vec![CHALLENGE_403, RESULTS_PAGE]).await;
+        let db = scratch_db().await;
+        let url = format!("{base}/?s=batman");
+        keep_for(&url, "cf_clearance=kept").await;
+
+        // No solver configured: only the kept clearance can get past the challenge.
+        let html = super::fetch_html(&reqwest::Client::new(), &db.pool, &url, None).await.unwrap();
+
+        assert_eq!(html, "results");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_solved_search_page_keeps_its_clearance_for_the_site() {
+        let (base, _) = canned_server(vec![CHALLENGE_403]).await;
+        let expiry = crate::clearance::now_epoch_s() + 7200.0;
+        let json: &'static str = Box::leak(serde_json::json!({ "status": "ok", "solution": {
+            "response": "<html>solved results</html>", "userAgent": "SolverUA",
+            "cookies": [{ "name": "cf_clearance", "value": "fresh", "expiry": expiry }],
+        }}).to_string().into_boxed_str());
+        let answer: &'static str = Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", json.len(), json).into_boxed_str());
+        // FlareSolverr by default: sessions.create (answered without a session id → sessionless), request.get.
+        let (solver, solver_hits) = canned_server(vec![answer, answer]).await;
+        let db = scratch_db().await;
+        let url = format!("{base}/?s=batman");
+
+        let html = super::fetch_html(&reqwest::Client::new(), &db.pool, &url, Some(&solver)).await.unwrap();
+
+        assert_eq!(html, "<html>solved results</html>");
+        assert_eq!(solver_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let kept = crate::clearance::cache().get(&crate::clearance::host_key(&url).unwrap()).await.expect("kept for the site");
+        assert_eq!(kept.cookie, "cf_clearance=fresh");
+        assert_eq!(kept.user_agent, "SolverUA");
+        assert_eq!(kept.source, crate::clearance::Source::SearchPage);
+        assert!(kept.secs_left(std::time::Instant::now()) > 7000);
+    }
+
+    #[tokio::test]
+    async fn a_kept_clearance_that_no_longer_passes_a_page_is_dropped() {
+        let (base, _) = canned_server(vec![CHALLENGE_403, CHALLENGE_403]).await;
+        let db = scratch_db().await;
+        let url = format!("{base}/?s=batman");
+        let host = keep_for(&url, "cf_clearance=stale").await;
+
+        let html = super::fetch_html(&reqwest::Client::new(), &db.pool, &url, None).await.unwrap();
+
+        assert_eq!(html, "challenge", "no solver: the challenge body, as before");
+        assert!(crate::clearance::cache().get(&host).await.is_none());
+    }
+
+    const STAYS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge";
+
+    #[tokio::test]
+    async fn the_redirect_replays_the_kept_clearance_before_asking_the_solver() {
+        // The plain hop stays on the site; with the kept clearance it reaches the mirror. No solver set.
+        let (base, hits) = canned_server(vec![STAYS, TO_MIRROR, MIRROR_PAGE]).await;
+        let db = scratch_db().await;
+        let url = format!("{base}/dls/x");
+        keep_for(&url, "cf_clearance=kept").await;
+
+        let landed = super::resolve_redirect(&db.pool, &url).await.unwrap();
+
+        assert_eq!(landed, Some(format!("{base}/mirror/file")));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn the_redirects_own_solve_is_kept_for_the_site() {
+        // The hop stays on the site; no kept clearance; the solver lands on a mirror and brings cf_clearance.
+        let (base, _) = canned_server(vec![STAYS]).await;
+        let expiry = crate::clearance::now_epoch_s() + 3600.0;
+        let json: &'static str = Box::leak(serde_json::json!({ "status": "ok", "solution": {
+            "url": "https://pixeldrain.com/u/abc", "status": 200, "userAgent": "SolverUA",
+            "cookies": [{ "name": "cf_clearance", "value": "from-redirect", "expiry": expiry }],
+        }}).to_string().into_boxed_str());
+        let answer: &'static str = Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", json.len(), json).into_boxed_str());
+        let (solver, _) = canned_server(vec![answer, answer]).await;
+        let db = scratch_db().await;
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT NOT NULL)"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('flaresolverr_url', $1)"#).bind(&solver).execute(&db.pool).await.unwrap();
+        let url = format!("{base}/dls/y");
+
+        let landed = super::resolve_redirect(&db.pool, &url).await.unwrap();
+
+        assert_eq!(landed.as_deref(), Some("https://pixeldrain.com/u/abc"));
+        let kept = crate::clearance::cache().get(&crate::clearance::host_key(&url).unwrap()).await.expect("kept for the site");
+        assert_eq!(kept.cookie, "cf_clearance=from-redirect");
+        assert_eq!(kept.source, crate::clearance::Source::Link);
     }
 }

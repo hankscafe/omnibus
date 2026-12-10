@@ -9,63 +9,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
-use std::sync::OnceLock;
 use futures_util::StreamExt;
 
 const STALL_SECS: u64 = 45;
 const DEFAULT_MIN_SIZE: u64 = 500_000;
 
-/// How long a FlareSolverr-obtained Cloudflare clearance is reused before re-solving. cf_clearance
-/// usually lasts much longer; a conservative window keeps it fresh while collapsing a burst of downloads
-/// onto a single solve. A stale cookie is also caught at use-time (re-solve on a fresh challenge).
-const CLEARANCE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-
-struct CachedClearance {
-    cookie: String,
-    user_agent: String,
-    fetched_at: std::time::Instant,
-}
-
-fn clearance_cache() -> &'static Mutex<Option<CachedClearance>> {
-    static CACHE: OnceLock<Mutex<Option<CachedClearance>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-/// Returns a Cloudflare clearance (cookie header, User-Agent), reusing a cached one within the TTL.
-/// The solve runs WHILE HOLDING THE LOCK, so a burst of concurrent GetComics downloads triggers ONE
-/// FlareSolverr solve — the rest wait on the lock and reuse the result — instead of stampeding a
-/// single-browser FlareSolverr into "no usable cookies" / timeouts.
-async fn get_clearance(client: &reqwest::Client, db: &sqlx::AnyPool, flare_url: &str, url: &str, sc: &crate::getcomics::SolverConfig) -> Result<(String, String)> {
-    let mut guard = clearance_cache().lock().await;
-    if let Some(c) = guard.as_ref() {
-        if c.fetched_at.elapsed() < CLEARANCE_TTL {
-            return Ok((c.cookie.clone(), c.user_agent.clone()));
-        }
-    }
-    let c = crate::getcomics::flaresolverr_clearance(client, db, flare_url, url, sc).await?;
-    *guard = Some(CachedClearance { cookie: c.cookie.clone(), user_agent: c.user_agent.clone(), fetched_at: std::time::Instant::now() });
-    Ok((c.cookie, c.user_agent))
-}
-
-/// A FRESH solve of `url` itself (never served from cache) returning the full clearance including
-/// the solver's landed URL. Used when the cached-cookie replay still answers with a challenge: the
-/// landed URL is per-solve and per-link, so only a fresh solve of THIS url can produce it. Updates
-/// the shared cache so followers still benefit from the new cookie.
-async fn get_clearance_full(client: &reqwest::Client, db: &sqlx::AnyPool, flare_url: &str, url: &str, sc: &crate::getcomics::SolverConfig) -> Result<crate::getcomics::SolverClearance> {
-    let mut guard = clearance_cache().lock().await;
-    let c = crate::getcomics::flaresolverr_clearance(client, db, flare_url, url, sc).await?;
-    *guard = Some(CachedClearance { cookie: c.cookie.clone(), user_agent: c.user_agent.clone(), fetched_at: std::time::Instant::now() });
-    Ok(c)
-}
-
-/// The scheme://host/ origin of a URL (e.g. https://getcomics.org/), falling back to getcomics.org if
-/// it can't be parsed. Used as the HTML page to solve the Cloudflare challenge against, and for the
-/// warm-up visit.
+/// The scheme://host[:port]/ origin of a URL (e.g. https://getcomics.org/), falling back to
+/// getcomics.org if it can't be parsed: the page the warm-up visits, and - since beta.033 - the main
+/// page a Cloudflare clearance is solved on first, one clearance for the whole site.
 fn site_origin(url: &str) -> String {
     reqwest::Url::parse(url).ok()
-        .and_then(|u| u.host_str().map(|h| format!("{}://{}/", u.scheme(), h)))
+        .filter(|u| u.host_str().is_some())
+        .map(|u| format!("{}/", u.origin().ascii_serialization()))
         .unwrap_or_else(|| "https://getcomics.org/".to_string())
+}
+
+/// The solver's User-Agent for a clearance (cf_clearance is bound to it), else ours.
+fn ua_or_default(ua: &str) -> &str {
+    if ua.is_empty() { DEFAULT_UA } else { ua }
 }
 
 /// Joins a response's Set-Cookie headers into one Cookie request-header value ("a=1; b=2"), taking
@@ -514,6 +475,30 @@ async fn attempt_stream_inner(
         bail!("GetComics rate limited (429) the download link; deferring for a later retry.");
     }
 
+    let host = crate::clearance::host_key(&req.url).unwrap_or_default();
+    let clearances = crate::clearance::cache();
+
+    // The site's kept Cloudflare clearance first (beta.033): solved once - on the main page, a search
+    // page or another link - and kept until its cookie expires, so the downloads after it need no
+    // solve of their own. One that meets a challenge again is dropped, and not handed back below.
+    let mut failed_clearance: Option<std::time::Instant> = None;
+    if content_type.contains("text/html") && is_getcomics {
+        if let Some(kept) = clearances.get(&host).await {
+            let replayed = establish_stream(client, req, &target_url, Some(&kept.cookie), ua_or_default(&kept.user_agent), resume_offset(resume_hint, &target_url)).await?;
+            let replayed_ct = response_content_type(&replayed);
+            if !replayed_ct.contains("text/html") {
+                log::info!("[Internal DL] Reused the kept Cloudflare clearance for {} (solved on {}, {}s left).",
+                    host, kept.source.label(), kept.secs_left(std::time::Instant::now()));
+                response = replayed;
+                content_type = replayed_ct;
+            } else {
+                log::info!("[Internal DL] The kept Cloudflare clearance for {} no longer passes; dropping it.", host);
+                clearances.evict_if_same(&host, kept.minted_at).await;
+                failed_clearance = Some(kept.minted_at);
+            }
+        }
+    }
+
     // When a getcomics.org link answers with an HTML page — the Cloudflare challenge on the /dls/
     // main-server links — try to get past it. First (lever #2) a cheap cookie warm-up that clears the
     // light challenge variant with no solver; only if that fails do we pay for a FlareSolverr/Byparr
@@ -532,55 +517,88 @@ async fn attempt_stream_inner(
         }
     }
 
-    // Still a challenge after the warm-up → solve it via FlareSolverr/Byparr. The cached-cookie
-    // replay is tried first (cheap, collapses bursts onto one solve). When that still answers with a
-    // challenge, a FRESH solve of THIS url runs — and Kapowarr-parity, the stream then goes to the
-    // solver's LANDED URL when it reports one: for getcomics' one-shot signed /dls/ links the solve
-    // itself may consume the original hop, so wherever the solver's browser ended up (post-redirect,
-    // post-challenge) is the fetchable target, with the original URL kept as the fallback.
+    // Still a challenge after the warm-up → the solver (FlareSolverr/Byparr/Trawl). First the site's
+    // MAIN PAGE (beta.033, from a Kapowarr user's finding): one solve there can clear the whole site, kept
+    // per site until its cookie expires. A 2026-06 note says GetComics' main page isn't challenged, so it
+    // may give no cf_clearance - the log lines below tell which holds, and a site whose main page gives
+    // none skips that solve for 6 hours. Then, as before and kept until those logs settle it, a FRESH
+    // solve of THIS link - streaming from the solver's LANDED URL when it reports one: for getcomics'
+    // one-shot signed /dls/ links the solve itself may consume the original hop, so wherever the
+    // solver's browser ended up is the fetchable target, with the original URL kept as the fallback.
+    // Both solves hold the site's lock, so a burst of downloads to one site never stampedes the solver.
     if content_type.contains("text/html") && is_getcomics {
         let flare: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'flaresolverr_url'"#)
             .fetch_optional(db).await.ok().flatten().filter(|s: &String| !s.trim().is_empty());
         match flare {
             Some(flare_url) => {
                 let sc = crate::getcomics::solver_config(db).await;
-                match get_clearance(client, db, &flare_url, &req.url, &sc).await {
-                    Ok((cookie, ua)) => {
-                        log::info!("[Internal DL] GetComics Cloudflare challenge solved via {}; replaying the clearance on the download.", sc.kind);
-                        let ua_eff = if ua.is_empty() { DEFAULT_UA.to_string() } else { ua };
-                        response = establish_stream(client, req, &target_url, Some(&cookie), &ua_eff, resume_offset(resume_hint, &target_url)).await?;
-                        content_type = response_content_type(&response);
-                        // Cached cookie stale (or the original hop already consumed) → one fresh solve
-                        // of THIS url, then prefer its landed URL for the stream.
-                        if content_type.contains("text/html") {
-                            match get_clearance_full(client, db, &flare_url, &req.url, &sc).await {
-                                Ok(clearance) => {
-                                    let ua_eff = if clearance.user_agent.is_empty() { DEFAULT_UA.to_string() } else { clearance.user_agent.clone() };
-                                    // Only chase the landed URL when the solver's browser actually
-                                    // reached it (2xx there; unknown status = still worth trying).
-                                    let landed_reachable = clearance.solved_status.map(|s| (200..300).contains(&s)).unwrap_or(true);
-                                    if let Some(landed) = clearance.solved_url.as_deref().filter(|u| *u != req.url && landed_reachable) {
-                                        log::info!("[Internal DL] Streaming from the solver's landed URL instead of the original /dls/ hop.");
-                                        let landed_resp = establish_stream(client, req, landed, Some(&clearance.cookie), &ua_eff, resume_offset(resume_hint, landed)).await?;
-                                        let landed_ct = response_content_type(&landed_resp);
-                                        if !landed_ct.contains("text/html") {
-                                            target_url = landed.to_string();
-                                            response = landed_resp;
-                                            content_type = landed_ct;
-                                        }
-                                    } else if !landed_reachable {
-                                        log::debug!("[Internal DL] Solver landed on a non-2xx page (status {:?}); keeping the original URL.", clearance.solved_status);
-                                    }
-                                    if content_type.contains("text/html") {
-                                        response = establish_stream(client, req, &target_url, Some(&clearance.cookie), &ua_eff, resume_offset(resume_hint, &target_url)).await?;
-                                        content_type = response_content_type(&response);
-                                    }
+                let origin = site_origin(&req.url);
+                let main_page = clearances.solve_once(&host, failed_clearance, crate::clearance::Source::MainPage,
+                    || crate::getcomics::flaresolverr_clearance(client, db, &flare_url, &origin, &sc)).await;
+                let to_replay = match main_page {
+                    Ok(crate::clearance::Solved::Cached(c)) => Some((c, false)),
+                    Ok(crate::clearance::Solved::Fresh { kept: Some(c) }) => {
+                        log::info!("[Internal DL] Cloudflare clearance for {} solved on the main page via {}; kept for {}s.",
+                            host, sc.kind, c.secs_left(std::time::Instant::now()));
+                        Some((c, true))
+                    }
+                    Ok(crate::clearance::Solved::Fresh { kept: None }) => {
+                        log::warn!("[Internal DL] Main-page solve gave no cf_clearance for {} (the main page isn't challenged); solving the link itself (fallback).", host);
+                        None
+                    }
+                    Ok(crate::clearance::Solved::Skipped) => {
+                        log::debug!("[Internal DL] {}'s main page isn't challenged (seen in the last 6 hours); solving the link itself.", host);
+                        None
+                    }
+                    Err(e) => {
+                        log::warn!("[Internal DL] Main-page {} solve failed ({e}); solving the link itself (fallback).", sc.kind);
+                        None
+                    }
+                };
+                if let Some((c, fresh)) = to_replay {
+                    let replayed = establish_stream(client, req, &target_url, Some(&c.cookie), ua_or_default(&c.user_agent), resume_offset(resume_hint, &target_url)).await?;
+                    let replayed_ct = response_content_type(&replayed);
+                    if !replayed_ct.contains("text/html") {
+                        if fresh {
+                            log::info!("[Internal DL] Main-page clearance passed the download link.");
+                        } else {
+                            log::info!("[Internal DL] Reused the Cloudflare clearance for {} another download had just solved (on {}).", host, c.source.label());
+                        }
+                        response = replayed;
+                        content_type = replayed_ct;
+                    } else {
+                        log::warn!("[Internal DL] The clearance solved on {} did not pass {}; solving the link itself (fallback).", c.source.label(), req.url);
+                        clearances.evict_if_same(&host, c.minted_at).await;
+                    }
+                }
+                if content_type.contains("text/html") {
+                    match clearances.solve_fresh(&host, crate::clearance::Source::Link,
+                        || crate::getcomics::flaresolverr_clearance(client, db, &flare_url, &req.url, &sc)).await
+                    {
+                        Ok(clearance) => {
+                            let ua_eff = ua_or_default(&clearance.user_agent).to_string();
+                            // Only chase the landed URL when the solver's browser actually
+                            // reached it (2xx there; unknown status = still worth trying).
+                            let landed_reachable = clearance.solved_status.map(|s| (200..300).contains(&s)).unwrap_or(true);
+                            if let Some(landed) = clearance.solved_url.as_deref().filter(|u| *u != req.url && landed_reachable) {
+                                log::info!("[Internal DL] Streaming from the solver's landed URL instead of the original /dls/ hop.");
+                                let landed_resp = establish_stream(client, req, landed, Some(&clearance.cookie), &ua_eff, resume_offset(resume_hint, landed)).await?;
+                                let landed_ct = response_content_type(&landed_resp);
+                                if !landed_ct.contains("text/html") {
+                                    target_url = landed.to_string();
+                                    response = landed_resp;
+                                    content_type = landed_ct;
                                 }
-                                Err(e) => log::warn!("[Internal DL] fresh {} solve failed ({e}).", sc.kind),
+                            } else if !landed_reachable {
+                                log::debug!("[Internal DL] Solver landed on a non-2xx page (status {:?}); keeping the original URL.", clearance.solved_status);
+                            }
+                            if content_type.contains("text/html") {
+                                response = establish_stream(client, req, &target_url, Some(&clearance.cookie), &ua_eff, resume_offset(resume_hint, &target_url)).await?;
+                                content_type = response_content_type(&response);
                             }
                         }
+                        Err(e) => log::warn!("[Internal DL] {} solve of the link failed ({e}).", sc.kind),
                     }
-                    Err(e) => log::warn!("[Internal DL] {} clearance failed ({e}).", sc.kind),
                 }
             }
             None => log::warn!("[Internal DL] GetComics returned a Cloudflare challenge but no solver URL is set."),
@@ -1205,5 +1223,157 @@ mod tests {
         assert!(is_rate_limited(429));
         assert!(!is_rate_limited(403));
         assert!(!is_rate_limited(200));
+    }
+
+    // ==== beta.033: Cloudflare clearance per site. The link is put under a path holding
+    // "getcomics.org" so the GetComics branch runs against a local fake site; a fake solver answers
+    // with cookies, and the scratch database points at it (Byparr: no session calls).
+
+    /// A fake solver: answers every POST with `answer(the requested url)` as JSON, and records the urls.
+    async fn fake_solver(answer: fn(&str) -> serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if data.len() >= end + 4 + len { break; }
+                    }
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let end = data.windows(4).position(|w| w == b"\r\n\r\n").map(|e| e + 4).unwrap_or(data.len());
+                let body: serde_json::Value = serde_json::from_slice(&data[end..]).unwrap_or_default();
+                let url = body["url"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(url.clone());
+                let json = answer(&url).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", json.len(), json);
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{}", addr), asked)
+    }
+
+    /// A solver answer carrying these cookies (name, value), cf_clearance expiring in an hour.
+    fn solver_answer(cookies: &[(&str, &str)]) -> serde_json::Value {
+        let expiry = crate::clearance::now_epoch_s() + 3600.0;
+        serde_json::json!({ "status": "ok", "solution": {
+            "userAgent": "SolverUA/1.0",
+            "cookies": cookies.iter().map(|(n, v)| serde_json::json!({ "name": n, "value": v, "expiry": expiry })).collect::<Vec<_>>(),
+        }})
+    }
+
+    fn challenge_page() -> Vec<u8> {
+        let body = b"<html><title>Just a moment...</title></html>";
+        let mut out = format!("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn plain_html_page() -> Vec<u8> {
+        let body = b"<html>home</html>";
+        let mut out = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The fake site's link (under a "getcomics.org" path) and the request/database for it, with the
+    /// solver setting pointing at `solver` (None: no solver configured).
+    async fn gated_fixture(base: &str, solver: Option<&str>) -> (std::path::PathBuf, crate::db::Db, StreamRequest, String, String) {
+        let site = base.trim_end_matches("/Pack.cbz").to_string();
+        let link = format!("{site}/getcomics.org/dls/abc");
+        let (dir, db, req, part) = dl_fixture(&link).await;
+        sqlx::query(r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT NOT NULL)"#).execute(&db.pool).await.unwrap();
+        if let Some(s) = solver {
+            for (k, v) in [("flaresolverr_url", s), ("solver_type", "byparr"), ("flaresolverr_timeout", "30")] {
+                sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ($1, $2)"#).bind(k).bind(v).execute(&db.pool).await.unwrap();
+            }
+        }
+        (dir, db, req, part, site)
+    }
+
+    #[tokio::test]
+    async fn the_main_page_is_solved_first_and_its_clearance_passes_the_link_and_is_kept() {
+        let zip = zip_bytes();
+        // The link is challenged; the warm-up's main-page visit hands out no cookies; the replay passes.
+        let (base, seen) = fake_server(vec![challenge_page(), plain_html_page(), http("200 OK", &[("Content-Length", zip.len().to_string())], &zip)]).await;
+        let (solver, asked) = fake_solver(|_| solver_answer(&[("cf_clearance", "main"), ("__cf_bm", "x")])).await;
+        let (dir, db, req, part, site) = gated_fixture(&base, Some(&solver)).await;
+
+        let mut streamed_from = None;
+        attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap();
+
+        assert_eq!(asked.lock().unwrap().clone(), vec![format!("{site}/")], "one solve, of the main page - not the link");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].contains("cookie: cf_clearance=main; __cf_bm=x"), "{}", seen[2]);
+        assert!(seen[2].contains("user-agent: solverua/1.0"), "the solver's UA goes with its cookie: {}", seen[2]);
+        let host = crate::clearance::host_key(&req.url).unwrap();
+        let kept = crate::clearance::cache().get(&host).await.expect("kept for the site");
+        assert_eq!(kept.source, crate::clearance::Source::MainPage);
+        assert!(kept.secs_left(std::time::Instant::now()) > 3000, "kept until shortly before cf_clearance expires");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_main_page_without_cf_clearance_falls_back_to_solving_the_link_and_is_skipped_next_time() {
+        let zip = zip_bytes();
+        let ok = || http("200 OK", &[("Content-Length", zip.len().to_string())], &zip);
+        let (base, seen) = fake_server(vec![
+            challenge_page(), plain_html_page(), ok(),   // first download: the link, the warm-up, the link-solve replay
+            challenge_page(), ok(),                      // second download: the link, the kept clearance's replay
+        ]).await;
+        let (solver, asked) = fake_solver(|url| if url.ends_with('/') {
+            solver_answer(&[("__cf_bm", "only")])       // the main page isn't challenged
+        } else {
+            solver_answer(&[("cf_clearance", "link")])
+        }).await;
+        let (dir, db, req, part, site) = gated_fixture(&base, Some(&solver)).await;
+
+        let mut streamed_from = None;
+        attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap();
+
+        assert_eq!(asked.lock().unwrap().clone(), vec![format!("{site}/"), req.url.clone()], "main page, then the link (fallback)");
+        let host = crate::clearance::host_key(&req.url).unwrap();
+        assert!(crate::clearance::cache().main_page_known_unchallenged(&host));
+        assert_eq!(crate::clearance::cache().get(&host).await.unwrap().source, crate::clearance::Source::Link);
+        assert!(seen.lock().unwrap()[2].contains("cookie: cf_clearance=link"));
+
+        // The next download on the site replays the kept link clearance: no solve at all.
+        let _ = std::fs::remove_file(&part);
+        attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 2, "no further solve");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_kept_clearance_that_meets_a_challenge_is_dropped() {
+        let (base, seen) = fake_server(vec![challenge_page(), challenge_page(), plain_html_page()]).await;
+        let (dir, db, req, part, _) = gated_fixture(&base, None).await;
+        let host = crate::clearance::host_key(&req.url).unwrap();
+        let stale = crate::getcomics::SolverClearance {
+            cookie: "cf_clearance=stale".into(), user_agent: "OldUA".into(), solved_url: None, solved_status: None,
+            has_cf_clearance: true, cf_clearance_expiry: None,
+        };
+        crate::clearance::cache().put(&host, crate::clearance::from_solve(&stale, crate::clearance::Source::Link).unwrap()).await;
+
+        let mut streamed_from = None;
+        let err = attempt_stream_inner(&db.pool, &reqwest::Client::new(), &req, &part, &None, &mut streamed_from).await.unwrap_err();
+
+        assert!(err.to_string().contains("HTML webpage"), "{err}");
+        assert!(seen.lock().unwrap()[1].contains("cookie: cf_clearance=stale"), "the kept clearance was tried");
+        assert!(crate::clearance::cache().get(&host).await.is_none(), "and dropped once it met a challenge");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

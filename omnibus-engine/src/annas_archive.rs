@@ -154,6 +154,10 @@ async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr
     let res = client.get(url).send().await?;
     let status = res.status();
     if status == 403 || status == 503 {
+        // The site's kept clearance first (beta.033): a solve on one page clears the next ones too.
+        if let Some(html) = crate::getcomics::replay_kept_clearance_on_page(client, url, "Anna's Archive").await {
+            return Ok(html);
+        }
         if let Some(flare_url) = flaresolverr.filter(|f| !f.is_empty()) {
             let sc = crate::getcomics::solver_config(db).await;
             log::warn!("[Anna's Archive] HTTP {} for {}; attempting {} bypass...", status.as_u16(), url, sc.kind);
@@ -163,6 +167,7 @@ async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr
                 Ok(data) => {
                     if let Some(html) = data["solution"]["response"].as_str() {
                         log::info!("[Anna's Archive] {} bypass successful for {}", sc.kind, url);
+                        crate::getcomics::keep_page_solve(url, &data, "Anna's Archive").await;
                         return Ok(html.to_string());
                     }
                     log::warn!("[Anna's Archive] {} returned no usable HTML for {}", sc.kind, url);
@@ -415,5 +420,101 @@ mod tests {
         let c2 = mirror_candidates("https://annas-archive.pk/");
         assert_eq!(c2[0], "https://annas-archive.pk");
         assert!(c2.contains(&"https://annas-archive.gl".to_string()));
+    }
+
+    // beta.033: a challenged page (here the legacy 503 interstitial) replays the site's kept Cloudflare
+    // clearance before any solve - with the solver's User-Agent - and one that no longer passes is dropped.
+    #[tokio::test]
+    async fn a_challenged_page_replays_the_kept_clearance_and_drops_a_failed_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const CHALLENGE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge";
+        const RESULTS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\nConnection: close\r\n\r\nresults";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            for resp in [CHALLENGE, RESULTS, CHALLENGE, CHALLENGE] {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => head.extend_from_slice(&buf[..n]) }
+                }
+                seen.lock().unwrap().push(String::from_utf8_lossy(&head).to_lowercase());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        sqlx::any::install_default_drivers();
+        let db = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let url = format!("{base}/search?q=berserk");
+        let host = crate::clearance::host_key(&url).unwrap();
+        let raw = crate::getcomics::SolverClearance {
+            cookie: "cf_clearance=kept".into(), user_agent: "KeptUA/2".into(), solved_url: None, solved_status: None,
+            has_cf_clearance: true, cf_clearance_expiry: None,
+        };
+        crate::clearance::cache().put(&host, crate::clearance::from_solve(&raw, crate::clearance::Source::SearchPage).unwrap()).await;
+
+        let client = reqwest::Client::new();
+        assert_eq!(fetch_html(&client, &db, &url, None).await.unwrap(), "results");
+        {
+            let heads = heads.lock().unwrap();
+            assert!(heads[1].contains("cookie: cf_clearance=kept"), "{}", heads[1]);
+            assert!(heads[1].contains("user-agent: keptua/2"), "{}", heads[1]);
+        }
+
+        // The site challenges the kept clearance now: no solver set, so the challenge page comes back
+        // as before - and the clearance is gone.
+        assert_eq!(fetch_html(&client, &db, &url, None).await.unwrap(), "challenge");
+        assert!(crate::clearance::cache().get(&host).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_solved_page_keeps_its_clearance_for_the_site() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve(responses: Vec<String>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                for resp in responses {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let mut data = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // Read the head and any body (the solver gets a JSON POST).
+                    loop {
+                        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                            let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                            if data.len() >= end + 4 + len { break; }
+                        }
+                        match sock.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => data.extend_from_slice(&buf[..n]) }
+                    }
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            base
+        }
+        let challenge = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge".to_string();
+        let base = serve(vec![challenge]).await;
+        let expiry = crate::clearance::now_epoch_s() + 3600.0;
+        let json = serde_json::json!({ "status": "ok", "solution": {
+            "response": "<html>solved</html>", "userAgent": "SolverUA",
+            "cookies": [{ "name": "cf_clearance", "value": "annas", "expiry": expiry }],
+        }}).to_string();
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", json.len(), json);
+        // FlareSolverr by default: sessions.create (no session id comes back, so sessionless), request.get.
+        let solver = serve(vec![answer.clone(), answer]).await;
+        sqlx::any::install_default_drivers();
+        let db = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let url = format!("{base}/search?q=berserk");
+
+        let html = fetch_html(&reqwest::Client::new(), &db, &url, Some(&solver)).await.unwrap();
+
+        assert_eq!(html, "<html>solved</html>");
+        let kept = crate::clearance::cache().get(&crate::clearance::host_key(&url).unwrap()).await.expect("kept for the site");
+        assert_eq!(kept.cookie, "cf_clearance=annas");
+        assert_eq!(kept.source, crate::clearance::Source::SearchPage);
     }
 }

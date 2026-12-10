@@ -9,6 +9,7 @@ mod prowlarr;
 mod search_engine;
 mod getcomics;
 mod annas_archive;
+mod clearance;
 mod rate_limiter;
 mod metadata_writer;
 mod watched_sync;

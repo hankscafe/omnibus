@@ -1209,6 +1209,83 @@ describe('File System: Importer Engine', () => {
         });
     });
 
+    // beta.037: a manga series' download is read in manga mode - its volume, never its title's digits -
+    // and one whose name gives a single chapter (and whose ComicInfo no number) waits for a person
+    // instead of being filed as a volume.
+    describe('beta.037: manga downloads', () => {
+        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}, opts?: { sourcePathOverride?: string }, isManga = true) => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: 'cv_kaiju', createdAt: new Date(), ...req,
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce(comicInfo);
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Kaiju No. 8', publisher: 'Viz', year: 2021, libraryId: 'lib_1', isManga,
+            });
+            mocks.createIssue.mockClear();
+            mocks.updateRequest.mockClear();
+            notifierSendAlert.mockClear();
+            vi.mocked(fs.copy).mockClear();
+            const result = await Importer.importRequest('req_1', opts);
+            const closed: Record<string, { status: string; statusNote?: string }> = {};
+            for (const [arg] of mocks.updateRequest.mock.calls as any[]) {
+                if (arg.data?.status) closed[arg.where.id] = arg.data;
+            }
+            return {
+                result,
+                numbers: mocks.createIssue.mock.calls.map((c: any[]) => c[0].data.number),
+                copied: vi.mocked(fs.copy).mock.calls.length,
+                closed,
+                alerts: notifierSendAlert.mock.calls.map((c: any[]) => c[0]),
+            };
+        };
+
+        it("files a manga volume under its volume, not the title's digits", async () => {
+            const out = await download({ activeDownloadName: 'Kaiju No. 8 v01.cbz', issueNumber: '1' });
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['1']);
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+        });
+
+        it("still reads a comic's file name as before", async () => {
+            const out = await download({ activeDownloadName: 'Kaiju No. 8 v01.cbz', issueNumber: '1' }, {}, undefined, false);
+            expect(out.numbers).toEqual(['8']);
+        });
+
+        it.each([
+            { name: 'Kaiju No. 8 c025.cbz', chapter: '25' },
+            { name: 'Kaiju No. 8 Vol. 3 Ch. 25.cbz', chapter: '25' },
+        ])('holds "$name" (one chapter) for a person, not filed as Vol. 3', async ({ name, chapter }) => {
+            const out = await download({ activeDownloadName: name, issueNumber: '3' });
+            expect(out.result).toBe(false);
+            expect(out.numbers).toEqual([]);
+            expect(out.copied).toBe(0);
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+            expect(out.closed.req_1.statusNote).toContain(`single chapter (Chapter ${chapter})`);
+            expect(out.closed.req_1.statusNote).toContain('Vol. 3');
+            expect(out.closed.req_1.statusNote).toContain('Search again (skip this release)');
+            expect(out.alerts).toEqual(['import_needs_review']);
+        });
+
+        it('files a chapter-named download whose ComicInfo names its number', async () => {
+            const out = await download({ activeDownloadName: 'Kaiju No. 8 c025.cbz', issueNumber: '3' }, { number: '3' });
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['3']);
+            expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+        });
+
+        it("files an admin's own chapter upload as they chose", async () => {
+            const out = await download({ activeDownloadName: 'Kaiju No. 8 (2021)', issueNumber: '25' }, {}, { sourcePathOverride: '/downloads/Kaiju No. 8 c025.cbz' });
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['25']);
+        });
+
+        it("doesn't hold a chapter-named comic download", async () => {
+            const out = await download({ activeDownloadName: 'Kaiju No. 8 Ch. 3.cbz', issueNumber: '3' }, {}, undefined, false);
+            expect(out.result).toBe(true);
+            expect(out.numbers).toEqual(['3']);
+        });
+    });
+
     // A series row whose folderPath isn't strictly inside a library - a library root itself, or a
     // folder elsewhere (a volume request could store one) - is never "standardized" by moving that
     // folder into the library. The download lands in the pattern's folder instead.

@@ -609,7 +609,8 @@ export async function POST(request: Request) {
                 // #203: the annual domain comes from the FILE either way — an admin's exact-number
                 // override says which number, never which domain ("Annual 3" is still an annual when
                 // the admin corrects it to 3).
-                const fileDescriptor = describeIssueFromFilename(file, realName);
+                // beta.037: a manga series' files are read in manga mode, as the scanner reads them.
+                const fileDescriptor = describeIssueFromFilename(file, realName, { manga: isManga });
                 const isAnnualFile = fileDescriptor.isAnnual;
 
                 if (exactIssueNumber) {

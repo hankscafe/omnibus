@@ -9,7 +9,7 @@ import { SystemNotifier } from './notifications';
 import { arrivalStamp } from './file-added';
 import { detectManga } from './manga-detector';
 import AdmZip from 'adm-zip';
-import { isSameIssue, extractIssueNumber, issueNumberFromFilename, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
+import { isSameIssue, extractIssueNumber, describeFilenameNumber, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 import { issueNumberOf } from '@/lib/request-dedupe';
 import { rowInRequestLane, laneLabel } from '@/lib/request-lane';
 import { STOP_WORDS } from '@/lib/utils/search-terms';
@@ -899,7 +899,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         const seriesNameMissing = seriesTokens.length > 0 && !seriesTokens.every((t: string) => downloadLabel.includes(t));
 
         if (seriesNameMissing) {
-            const parsedIssue = extractIssueNumber(path.basename(actualSourceFile));
+            const parsedIssue = extractIssueNumber(path.basename(actualSourceFile), undefined, { manga: isManga });
             const knownIssues = await prisma.issue.findMany({ where: { seriesId: series.id } });
             const issueInVolume = knownIssues.some((i: any) => isSameIssue(i.number, parsedIssue));
 
@@ -1066,10 +1066,34 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     // #291: the download is filed under ONE number - the file's own ComicInfo <Number>, else a
     // Special's (below), else the number its name carries, else the request's own (a name like
     // "Bellatrix.T03.2025.cbz" carries none), else "1" - and that number names the file too.
-    const nameNum = issueNumberFromFilename(rawFileName);
+    // beta.037: a manga series' download is read in manga mode - "Kaiju No. 8 v01" is volume 1, not #8.
+    const named = describeFilenameNumber(rawFileName, undefined, { manga: isManga });
+    const nameNum = named.number;
     const requestedNum = issueNumberOf(req);
     const fallbackNum = nameNum || requestedNum || "1";
     Logger.log(`[Importer Debug] Extracted internal issue number as: ${nameNum ?? 'none'} from raw string: ${rawFileName}`, 'debug');
+
+    // beta.037: a manga download whose name gives one chapter only ("Berserk c025", "Vol. 3 Ch. 25") and
+    // whose ComicInfo gives no number is not a volume. Filed, it would read as the volume owned (or add a
+    // stray row under the chapter's number): it waits for a person instead, not imported, and Request
+    // Management's "Search again (skip this release)" looks for the volume. An admin's own upload is
+    // filed as they chose.
+    if (isManga && named.chapterOnly && !xmlMeta?.number && !opts?.sourcePathOverride) {
+        const label = req.activeDownloadName || rawFileName;
+        const want = requestedNum ? `Vol. ${requestedNum}` : 'a volume';
+        const note = `The download "${label}" is a single chapter (Chapter ${nameNum}) by its name, not ${want}, so it wasn't imported. Use "Search again (skip this release)" to look for ${want}.`;
+        Logger.log(`[Importer] ${rawFileName}: a single chapter (${nameNum}) by its name, not ${want} - holding request ${req.id} for review instead of filing it.`, 'warn');
+        await prisma.request.update({ where: { id: req.id }, data: { status: 'NEEDS_REVIEW', statusNote: note } });
+        await SystemNotifier.sendAlert('import_needs_review', {
+            title: label,
+            imageUrl: req.imageUrl ?? undefined,
+            user: req.user?.username,
+            email: req.user?.email,
+            description: note,
+            date: new Date().toLocaleString(),
+        }).catch(() => {});
+        return false;
+    }
 
     const seriesRows = series?.id
         ? await prisma.issue.findMany({

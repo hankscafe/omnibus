@@ -241,6 +241,9 @@ export async function GET(request: Request) {
             }
 
             const filesByNum = new Map<string, { number: string; isAnnual: boolean; files: string[]; localLaneId?: string }>();
+            // beta.037: the scanner reads a manga series' new files in manga mode (its own flag or its
+            // library's), so the page keys them the same way.
+            const mangaFiles = !!seriesRecord?.isManga || !!libraries.find(l => l.id === seriesRecord?.libraryId)?.isManga;
             for (const file of files) {
                 if (COMIC_EXT_REGEX.test(file)) {
                     // Series-name hint keeps title digits (Kaiju No. 8) out of the issue number —
@@ -253,7 +256,7 @@ export async function GET(request: Request) {
                         ? { number: String(owner.number), isAnnual: !!owner.isAnnual }
                         : lane
                             ? { number: lane.number, isAnnual: lane.kind === 'ANNUAL' }
-                            : describeIssueFromFilename(file, seriesRecord?.name || undefined);
+                            : describeIssueFromFilename(file, seriesRecord?.name || undefined, { manga: mangaFiles });
                     const key = owner
                         ? (owner.attachedVolumeId
                             ? `att:${owner.attachedVolumeId}:${numKey(desc.number)}`

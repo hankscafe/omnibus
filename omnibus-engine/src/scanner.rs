@@ -454,12 +454,23 @@ fn issue_descriptor_for_file(
     file_name: &str,
     series_hint: Option<&str>,
 ) -> (String, bool) {
+    descriptor_for_file(info, file_name, series_hint, false)
+}
+
+/// beta.037: the same for a file the scanner files into a series, its name read in manga mode when the
+/// series (or its library) is manga - the ComicInfo `<Number>` still wins either way.
+fn descriptor_for_file(
+    info: Option<&ScanComicInfo>,
+    file_name: &str,
+    series_hint: Option<&str>,
+    manga: bool,
+) -> (String, bool) {
     let format_annual = info
         .and_then(|i| i.format.as_deref())
         .map(|f| find_annual_token(f).is_some())
         .unwrap_or(false);
     if let Some(num) = info.and_then(|i| i.number.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
-        let filename_annual = issue_descriptor_from_filename(file_name, series_hint).1;
+        let filename_annual = descriptor_from_filename(file_name, series_hint, manga).1;
         // "<Number>Annual 3</Number>": the tagger put the domain in the number — strip the token,
         // keep its numbering ("Annual" alone = the one-shot form, #1).
         if let Some((start, end)) = find_annual_token(num) {
@@ -480,7 +491,7 @@ fn issue_descriptor_for_file(
         }
         return (num.to_string(), format_annual || filename_annual);
     }
-    let (number, filename_annual) = issue_descriptor_from_filename(file_name, series_hint);
+    let (number, filename_annual) = descriptor_from_filename(file_name, series_hint, manga);
     (number, filename_annual || format_annual)
 }
 
@@ -1520,9 +1531,18 @@ fn issue_number_from_filename(file_name: &str, series_hint: Option<&str>) -> Str
 }
 
 pub(crate) fn issue_descriptor_from_filename(file_name: &str, series_hint: Option<&str>) -> (String, bool) {
+    descriptor_from_filename(file_name, series_hint, false)
+}
+
+/// The filename rules; `manga` (beta.037) reads a manga series' file names - volumes ("v03", "Vol. 3",
+/// 第3巻, 3권) are the numbers, a chapter range inside a volume belongs to it, a lone chapter is that
+/// chapter. Without it, every rule is today's. Parity twin: issue-parser.ts describeIssueFromFilename
+/// (with `{ manga: true }`), checked against the same table (tests/fixtures/manga_issue_parity.json).
+fn descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: bool) -> (String, bool) {
     // Issue #200: "#½" must parse as "#0.5" instead of falling through every digit rule to the
     // "1" default. Normalized once here (idempotent through the recursive hint call below).
     let normalized = crate::metadata::normalize_fraction_numbers(file_name);
+    let normalized = if manga { manga_normalize(&normalized) } else { normalized };
     let file_name = normalized.as_str();
     // 2026-07-25 worklist item 9 (Kaiju No. 8): digits that belong to the TITLE must not be read as
     // issue numbers. When the caller knows the series, its name is stripped as a prefix first; a
@@ -1534,16 +1554,99 @@ pub(crate) fn issue_descriptor_from_filename(file_name: &str, series_hint: Optio
         if let Some(rest) = strip_series_prefix(file_name, series) {
             if rest != file_name {
                 if rest.bytes().any(|b| b.is_ascii_digit()) || find_annual_token(&rest).is_some() {
-                    return issue_descriptor_from_filename(&rest, None);
+                    return descriptor_from_filename(&rest, None, manga);
                 }
                 return ("1".to_string(), false);
             }
         }
     }
-    issue_descriptor_from_filename_unhinted(file_name)
+    issue_descriptor_from_filename_unhinted(file_name, manga)
 }
 
-fn issue_descriptor_from_filename_unhinted(file_name: &str) -> (String, bool) {
+/// beta.037 manga mode, first: fullwidth digits read as ASCII, and the CJK volume and chapter markers as
+/// Omnibus' own - 第3巻 / 3卷 / 3권 a volume ("v3"), 第25話 / 25话 / 25回 / 25화 a chapter ("c25").
+/// Parity: issue-parser.ts mangaNormalize.
+fn manga_normalize(name: &str) -> String {
+    static RE_CJK_VOLUME: OnceLock<Regex> = OnceLock::new();
+    static RE_CJK_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    let ascii: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+            _ => c,
+        })
+        .collect();
+    let re_volume = RE_CJK_VOLUME.get_or_init(|| Regex::new(r"(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[巻卷권]").unwrap());
+    let re_chapter = RE_CJK_CHAPTER.get_or_init(|| Regex::new(r"(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[話话回화]").unwrap());
+    let ascii = re_volume.replace_all(&ascii, " v${1} ");
+    re_chapter.replace_all(&ascii, " c${1} ").into_owned()
+}
+
+/// beta.037 manga mode, after an explicit "#" / "Issue": a volume range is its first volume ("v01-05"
+/// → 1); a volume with a range of its chapters is the volume ("v03 c017-025" → 3); a lone chapter is
+/// that chapter, with or without its volume ("v03 c025" → 25) - one chapter's file is not the volume;
+/// a volume alone is the volume ("Kaiju No.8 v01" → 1, never the title's 8). None: neither token, and
+/// the comic rules go on. A volume token has 1-3 digits (as the comic rule); neither token may be glued
+/// to a letter before it, nor a chapter's number to a letter or digit after it ("(c2c)"); a bare "c"
+/// before 1900-2099 is a copyright year. The searches restart one byte on when a guard fails, as the
+/// twin's lookarounds do. Parity: issue-parser.ts mangaNumber.
+fn manga_number(clean: &str) -> Option<String> {
+    static RE_MANGA_VOLUME: OnceLock<Regex> = OnceLock::new();
+    static RE_MANGA_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    let re_volume = RE_MANGA_VOLUME.get_or_init(|| {
+        Regex::new(r"(?i)(?:vol(?:ume)?|v)\s*\.?\s*0*([0-9]+(?:\.[0-9]+)?)(?:\s*[-–—~]\s*(?:v(?:ol)?\s*\.?\s*)?0*([0-9]+(?:\.[0-9]+)?))?").unwrap()
+    });
+    let re_chapter = RE_MANGA_CHAPTER.get_or_init(|| {
+        Regex::new(r"(?i)(chapters?|ch|c)\s*\.?\s*0*([0-9]+(?:\.[0-9]+)?)(?:\s*[-–—~]\s*(?:ch?\s*\.?\s*)?0*([0-9]+(?:\.[0-9]+)?))?").unwrap()
+    });
+    let bytes = clean.as_bytes();
+    let glued_before = |at: usize| at > 0 && bytes[at - 1].is_ascii_alphabetic();
+    let glued_after = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
+    let int_len = |n: &str| n.bytes().take_while(u8::is_ascii_digit).count();
+    let upwards = |start: &str, end: &str| matches!((start.parse::<f64>(), end.parse::<f64>()), (Ok(s), Ok(e)) if e > s);
+
+    // (first number, a range running upwards)
+    let mut volume: Option<(String, bool)> = None;
+    let mut at = 0;
+    while let Some(caps) = re_volume.captures_at(clean, at) {
+        let m0 = caps.get(0).unwrap();
+        let start = caps.get(1).unwrap().as_str();
+        if glued_before(m0.start()) || int_len(start) > 3 {
+            at = m0.start() + 1;
+            continue;
+        }
+        let ranged = caps.get(2).is_some_and(|end| int_len(end.as_str()) <= 3 && upwards(start, end.as_str()));
+        volume = Some((start.to_string(), ranged));
+        break;
+    }
+    let mut chapter: Option<(String, bool)> = None;
+    let mut at = 0;
+    while let Some(caps) = re_chapter.captures_at(clean, at) {
+        let m0 = caps.get(0).unwrap();
+        let number = caps.get(2).unwrap();
+        if glued_before(m0.start()) || glued_after(number.end()) {
+            at = m0.start() + 1;
+            continue;
+        }
+        let n = number.as_str();
+        if caps[1].len() == 1 && !n.contains('.') && n.parse::<f64>().is_ok_and(|v| (1900.0..=2099.0).contains(&v)) {
+            at = m0.end();
+            continue;
+        }
+        let ranged = caps.get(3).is_some_and(|end| !glued_after(end.end()) && upwards(n, end.as_str()));
+        chapter = Some((n.to_string(), ranged));
+        break;
+    }
+    match (volume, chapter) {
+        (Some((v, true)), _) => Some(v),
+        (Some((v, false)), Some((_, true))) => Some(v),
+        (_, Some((c, _))) => Some(c),
+        (Some((v, false)), None) => Some(v),
+        (None, None) => None,
+    }
+}
+
+fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (String, bool) {
     static RE_BRACKET: OnceLock<Regex> = OnceLock::new();
     static RE_CROSSREF: OnceLock<Regex> = OnceLock::new();
     static RE_CROSSREF_KEEP: OnceLock<Regex> = OnceLock::new();
@@ -1642,10 +1745,19 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str) -> (String, bool) {
     for caps in re_issue.captures_iter(&clean) {
         let m0 = caps.get(0).unwrap();
         let starts_with_hash = clean[m0.start()..].starts_with('#');
+        // beta.037: in manga mode a chapter is no explicit marker - its volume's token may outrank it.
+        if manga && bytes[m0.start()].eq_ignore_ascii_case(&b'c') {
+            continue;
+        }
         if !starts_with_hash && m0.start() > 0 && bytes[m0.start() - 1].is_ascii_alphabetic() {
             continue;
         }
         return (strip_leading_zeros(&caps[1]), is_annual);
+    }
+    if manga {
+        if let Some(number) = manga_number(&clean) {
+            return (number, is_annual);
+        }
     }
 
     // #292: Strip only the bare count and word after checking explicit issue and annual numbers.
@@ -2515,7 +2627,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         let folder_id_nums: Vec<(Option<String>, String)> = files.iter().enumerate().map(|(idx, file)| {
             let fname = Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_string();
             let finfo = infos.get(idx).and_then(|o| o.as_ref());
-            (finfo.map(derive_meta).and_then(|d| d.metadata_issue_id), issue_descriptor_for_file(finfo, &fname, Some(&clean_name)).0)
+            (finfo.map(derive_meta).and_then(|d| d.metadata_issue_id), descriptor_for_file(finfo, &fname, Some(&clean_name), is_manga).0)
         }).collect();
         let conflicted_ids = folder_conflicted_issue_ids(&folder_id_nums);
 
@@ -2562,7 +2674,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             };
             let (issue_num, is_annual) = match &lane {
                 Some(m) => (m.number.clone(), false),
-                None => issue_descriptor_for_file(file_info, &file_name, Some(&clean_name)),
+                None => descriptor_for_file(file_info, &file_name, Some(&clean_name), is_manga),
             };
             let file_derived = file_info.map(derive_meta);
             let mut fm = issue_file_meta(file_info);
@@ -2809,6 +2921,22 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         }
     }
 
+    // beta.037: a manga series' new files are read in manga mode - the series' own flag, or its
+    // library's. Read via CAST(... AS INTEGER) per the Any-driver bool rule.
+    let mut manga_series: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !involved_series.is_empty() && !lib_is_manga {
+        let sql = format!(r#"SELECT id, CAST("isManga" AS INTEGER) AS is_manga FROM "Series" WHERE id IN ({})"#, Db::in_placeholders(1, involved_series.len()));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for sid in &involved_series {
+            q = q.bind(sid);
+        }
+        for r in q.fetch_all(&db.pool).await.unwrap_or_default() {
+            if r.try_get::<i64, _>("is_manga").is_ok_and(|v| v != 0) {
+                manga_series.insert(r.get::<String, _>("id"));
+            }
+        }
+    }
+
     // GATHER (file I/O): decide repoint-vs-insert and compute page counts for every file BEFORE
     // any transaction opens (invariant above). The dedupe fold-in stays order-dependent: a number
     // gathered earlier in this batch parks in series_issue_nums (with its file) so a later
@@ -2867,7 +2995,8 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // The folder-derived series name isn't in scope on this path (files landing in EXISTING
         // series); the file's own embedded ComicInfo series tag is the next-best title hint.
         let series_hint = info.as_ref().and_then(|i| i.series.as_deref().map(|s| s.to_string()));
-        let (issue_num, is_annual) = issue_descriptor_for_file(info.as_ref(), &file_name, series_hint.as_deref());
+        let manga = lib_is_manga || manga_series.contains(&series_id);
+        let (issue_num, is_annual) = descriptor_for_file(info.as_ref(), &file_name, series_hint.as_deref(), manga);
         // #271: a file whose only Annual sign is its <Format> (what an annual row's embed stamps)
         // while its ComicInfo carries a run issue's own id for the same number IS that run issue —
         // a renamed run file must refill its row, not come back as an annual twin beside it.
@@ -5068,6 +5197,113 @@ mod tests {
     async fn files_for_number(db: &crate::db::Db, number: &str) -> Vec<(String, Option<String>)> {
         sqlx::query_as(r#"SELECT id, "filePath" FROM "Issue" WHERE number = $1 ORDER BY id"#)
             .bind(number).fetch_all(&db.pool).await.unwrap()
+    }
+
+    // beta.037: the shared table (also read by __tests__/lib/utils/manga-issue-parity.test.ts): manga
+    // mode reads each name as the table says, and comic mode is today's wherever the twins agree.
+    #[test]
+    fn manga_mode_reads_the_shared_parity_table() {
+        #[derive(serde::Deserialize)]
+        struct Case { file: String, hint: Option<String>, comic: Option<String>, manga: String }
+        #[derive(serde::Deserialize)]
+        struct Table { cases: Vec<Case> }
+        let table: Table = serde_json::from_str(include_str!("../tests/fixtures/manga_issue_parity.json")).expect("manga_issue_parity.json parses");
+        assert!(table.cases.len() >= 20);
+        for c in &table.cases {
+            assert_eq!(descriptor_from_filename(&c.file, c.hint.as_deref(), true), (c.manga.clone(), false), "manga mode: {} (hint {:?})", c.file, c.hint);
+            if let Some(comic) = &c.comic {
+                assert_eq!(issue_descriptor_from_filename(&c.file, c.hint.as_deref()), (comic.clone(), false), "comic mode: {} (hint {:?})", c.file, c.hint);
+                assert_eq!(descriptor_from_filename(&c.file, c.hint.as_deref(), false), (comic.clone(), false), "comic mode: {}", c.file);
+            }
+        }
+    }
+
+    #[test]
+    fn manga_mode_keeps_explicit_markers_and_annuals() {
+        assert_eq!(descriptor_from_filename("Berserk v03 #7.cbz", None, true).0, "7");
+        assert_eq!(descriptor_from_filename("Berserk Issue 7 c025.cbz", None, true).0, "7");
+        assert_eq!(descriptor_from_filename("Berserk Annual 2 v03.cbz", None, true), ("2".to_string(), true));
+        assert_eq!(descriptor_from_filename("Berserk v05-01.cbz", None, true).0, "5");
+        assert_eq!(descriptor_from_filename("Berserk v03 c025-017.cbz", None, true).0, "25");
+        assert_eq!(descriptor_from_filename("Berserk Vol. 2 – 4.cbz", None, true).0, "2");
+        assert_eq!(descriptor_from_filename("Berserk Vol. 3 Chapters 17~25.cbz", None, true).0, "3");
+        assert_eq!(descriptor_from_filename("Berserk Vol. 1234 c7.cbz", None, true).0, "7");
+        assert_eq!(descriptor_from_filename("Berserk c2100.cbz", None, true).0, "2100");
+        assert_eq!(descriptor_from_filename("Berserk Chapter 2000.cbz", None, true).0, "2000");
+        assert_eq!(descriptor_from_filename("烈火 第１２卷.cbz", None, true).0, "12");
+        assert_eq!(descriptor_from_filename("烈火 第５话.cbz", None, true).0, "5");
+        // A guard that fails moves the search on by one byte, as the twin's lookbehind does.
+        assert_eq!(descriptor_from_filename("Berserk xv3-v05.cbz", None, true).0, "5");
+        assert_eq!(descriptor_from_filename("Berserk c2c3.cbz", None, true).0, "3");
+        assert_eq!(descriptor_from_filename("Berserk Arch5.cbz", None, true).0, "1");
+        // A volume range outranks a lone chapter beside it.
+        assert_eq!(descriptor_from_filename("Berserk v01-05 c003.cbz", None, true).0, "1");
+        // Fullwidth 0 and 9, the ends of the range.
+        assert_eq!(descriptor_from_filename("ベルセルク 第１０巻.cbz", None, true).0, "10");
+        assert_eq!(descriptor_from_filename("ベルセルク 第１９話.cbz", None, true).0, "19");
+    }
+
+    /// A library of its own (comic or manga) for the beta.037 scans below.
+    async fn manga_scan_fixture(tag: &str, library_is_manga: bool) -> (std::path::PathBuf, crate::db::Db) {
+        let base = std::env::temp_dir().join(format!("omnibus_{}_{}", tag, Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("manga.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path, "isManga") VALUES ('lib', 'Library', $1, $2)"#)
+            .bind(base.to_string_lossy().replace('\\', "/")).bind(i64::from(library_is_manga)).execute(&db.pool).await.unwrap();
+        (base, db)
+    }
+
+    async fn series_numbers(db: &crate::db::Db, series_id: &str) -> Vec<(String, String)> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(r#"SELECT number, "filePath" FROM "Issue" WHERE "seriesId" = $1 ORDER BY "filePath""#)
+            .bind(series_id).fetch_all(&db.pool).await.unwrap();
+        rows.into_iter().map(|(n, f)| (n, f.map(|f| Path::new(&f).file_name().unwrap().to_string_lossy().to_string()).unwrap_or_default())).collect()
+    }
+
+    // beta.037: a new folder of chapter files in a manga library used to collapse onto #1 (a bare "c"
+    // read as no number) - one row, the rest left unlinked. Each chapter now has its own.
+    #[tokio::test]
+    async fn a_new_manga_folder_of_chapter_files_gives_each_its_own_number() {
+        let (base, db) = manga_scan_fixture("m3_new_folder", true).await;
+        let dir = base.join("Dark Horse").join("Berserk (1989)");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["001", "002", "003"] {
+            page_cbz(&dir, &format!("Berserk c{n}.cbz"));
+        }
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+        let sid: String = sqlx::query_scalar(r#"SELECT id FROM "Series" WHERE name = 'Berserk'"#).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(series_numbers(&db, &sid).await, vec![
+            ("1".to_string(), "Berserk c001.cbz".to_string()),
+            ("2".to_string(), "Berserk c002.cbz".to_string()),
+            ("3".to_string(), "Berserk c003.cbz".to_string()),
+        ]);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // beta.037: a new file in an EXISTING series is read in manga mode when the series is manga - by its
+    // own flag, or its library's - and the title's digits are no longer its number ("Mob Psycho 100
+    // v05" is volume 5, not #100). A comic series beside it keeps today's reading.
+    #[tokio::test]
+    async fn a_new_file_in_an_existing_manga_series_is_read_as_its_volume() {
+        for (library_is_manga, series_is_manga, comic_reads) in [(false, 1_i64, "100"), (true, 0_i64, "5")] {
+            let (base, db) = manga_scan_fixture("m3_existing", library_is_manga).await;
+            for (id, name, manga) in [("mob", "Mob Psycho 100", series_is_manga), ("comic", "Psycho Comic 100", 0)] {
+                let dir = base.join("Viz").join(format!("{name} (2012)"));
+                std::fs::create_dir_all(&dir).unwrap();
+                sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId", "isManga")
+                               VALUES ($1, $2, $3, 2012, 'Viz', $1, 'COMICVINE', 'MATCHED', 'lib', $4)"#)
+                    .bind(id).bind(dir.to_string_lossy().replace('\\', "/")).bind(name).bind(manga).execute(&db.pool).await.unwrap();
+                page_cbz(&dir, &format!("{name} v05.cbz"));
+            }
+            scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+            assert_eq!(series_numbers(&db, "mob").await, vec![("5".to_string(), "Mob Psycho 100 v05.cbz".to_string())], "library manga: {library_is_manga}");
+            assert_eq!(series_numbers(&db, "comic").await, vec![(comic_reads.to_string(), "Psycho Comic 100 v05.cbz".to_string())], "library manga: {library_is_manga}");
+            db.pool.close().await;
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     // Item 31: two copies of one issue in a series folder (one with the row, one a scan found

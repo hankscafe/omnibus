@@ -51,17 +51,30 @@ export function stripSeriesPrefix(filename: string, seriesName: string): string 
 // Annual 001" is Annual #1, not issue #1, and treating them alike produced phantom duplicates.
 // Callers that create or reconcile Issue rows should use this descriptor; extractIssueNumber
 // stays as a pure delegation for the many callers that only need the number.
-export interface IssueDescriptor { number: string; isAnnual: boolean }
+// chapterOnly (beta.037, manga mode only): the number is a lone chapter's, not a volume's.
+export interface IssueDescriptor { number: string; isAnnual: boolean; chapterOnly?: boolean }
 
-export function extractIssueNumber(filename: string, seriesName?: string): string {
-    return describeIssueFromFilename(filename, seriesName).number;
+// beta.037: `manga` reads a manga series' file names - volumes ("v03", "Vol. 3", 第3巻, 3권) are the
+// numbers, a chapter range inside a volume belongs to it, a lone chapter is that chapter. Without
+// it, every rule is today's. Parity: scanner.rs manga_descriptor_from_filename.
+export interface IssueParseOptions { manga?: boolean }
+
+export function extractIssueNumber(filename: string, seriesName?: string, opts?: IssueParseOptions): string {
+    return describeIssueFromFilename(filename, seriesName, opts).number;
 }
 
 // #291: the number the file NAME carries, or null when it carries none ("Bellatrix.T03.2025.cbz").
 // The descriptor reads such a name as #1; a caller with a better source than that default - the
 // importer has the request's own number - asks here instead.
-export function issueNumberFromFilename(filename: string, seriesName?: string): string | null {
-    return describeIssue(filename, seriesName).number;
+export function issueNumberFromFilename(filename: string, seriesName?: string, opts?: IssueParseOptions): string | null {
+    return describeIssue(filename, seriesName, !!opts?.manga).number;
+}
+
+// beta.037: the same, with whether a manga file's number is a lone chapter's (the importer holds such a
+// download for review instead of filing it as a volume).
+export function describeFilenameNumber(filename: string, seriesName?: string, opts?: IssueParseOptions): { number: string | null; chapterOnly: boolean } {
+    const found = describeIssue(filename, seriesName, !!opts?.manga);
+    return { number: found.number, chapterOnly: found.chapterOnly };
 }
 
 // The annual FLAG alone (#203), for callers whose NUMBER comes from ComicInfo rather than the
@@ -112,21 +125,70 @@ export function annualFlagAfterRunGuard(
     return !(annualByFormatOnly(file.format, file.number, file.filename) && mainRunHoldsIssueId(file.source, file.issueId, number, rows));
 }
 
-export function describeIssueFromFilename(filename: string, seriesName?: string): IssueDescriptor {
-    const found = describeIssue(filename, seriesName);
-    if (found.number !== null) return { number: found.number, isAnnual: found.isAnnual };
+export function describeIssueFromFilename(filename: string, seriesName?: string, opts?: IssueParseOptions): IssueDescriptor {
+    const manga = !!opts?.manga;
+    const found = describeIssue(filename, seriesName, manga);
+    const chapter = manga ? { chapterOnly: found.chapterOnly } : {};
+    if (found.number !== null) return { number: found.number, isAnnual: found.isAnnual, ...chapter };
     if (!found.isAnnual) {
         Logger.log(`[Issue Extractor Debug] Failed to match any extraction rule for "${filename}". Defaulting to "1"`, 'debug');
     }
-    return { number: "1", isAnnual: found.isAnnual };
+    return { number: "1", isAnnual: found.isAnnual, ...chapter };
+}
+
+// beta.037 manga mode, first: fullwidth digits read as ASCII, and the CJK volume and chapter markers as
+// Omnibus' own - 第3巻 / 3卷 / 3권 a volume ("v3"), 第25話 / 25话 / 25回 / 25화 a chapter ("c25").
+// Parity: scanner.rs manga_normalize.
+function mangaNormalize(name: string): string {
+    return name
+        .replace(/[\uFF10-\uFF19]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFF10 + 0x30))
+        .replace(/(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[巻卷권]/g, ' v$1 ')
+        .replace(/(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[話话回화]/g, ' c$1 ');
+}
+
+// A volume token ("v03", "Vol. 3", "Volume 3"; 1-3 digits, as the comic rule below) with an optional
+// range ("v01-05"), and a chapter token ("c025", "Ch. 3", "Chapter 105") with an optional range
+// ("c017-025"), neither glued to a letter before it; a chapter's number is never glued to a letter or
+// digit after it ("(c2c)" is no chapter). Parity: scanner.rs manga_number.
+const MANGA_VOLUME = /(?<![a-zA-Z])(?:vol(?:ume)?|v)\s*\.?\s*0*(\d{1,3}(?:\.\d+)?)(?!\d)(?:\s*[-–—~]\s*(?:v(?:ol)?\s*\.?\s*)?0*(\d{1,3}(?:\.\d+)?)(?!\d))?/gi;
+const MANGA_CHAPTER = /(?<![a-zA-Z])(chapters?|ch|c)\s*\.?\s*0*(\d+(?:\.\d+)?)(?![a-zA-Z0-9]|\.\d)(?:\s*[-–—~]\s*(?:ch?\s*\.?\s*)?0*(\d+(?:\.\d+)?)(?![a-zA-Z0-9]|\.\d))?/gi;
+
+function firstVolume(clean: string): { start: string; ranged: boolean } | null {
+    const m = clean.matchAll(MANGA_VOLUME).next().value;
+    return m ? { start: m[1], ranged: !!m[2] && parseFloat(m[2]) > parseFloat(m[1]) } : null;
+}
+
+function firstChapter(clean: string): { start: string; ranged: boolean } | null {
+    for (const m of clean.matchAll(MANGA_CHAPTER)) {
+        // A bare "c" before a year is a copyright mark, not a chapter ("c1999").
+        if (m[1].length === 1 && !m[2].includes('.') && Number(m[2]) >= 1900 && Number(m[2]) <= 2099) continue;
+        return { start: m[2], ranged: !!m[3] && parseFloat(m[3]) > parseFloat(m[2]) };
+    }
+    return null;
+}
+
+// beta.037 manga mode, after an explicit "#" / "Issue": a volume range is its first volume ("v01-05"
+// → 1); a volume with a range of its chapters is the volume ("v03 c017-025" → 3); a lone chapter is
+// that chapter, with or without its volume ("v03 c025" → 25) - one chapter's file is not the volume;
+// a volume alone is the volume ("Kaiju No.8 v01" → 1, never the title's 8). null: neither token, and
+// the comic rules go on. Parity: scanner.rs manga_number.
+function mangaNumber(clean: string): { number: string; chapterOnly: boolean } | null {
+    const volume = firstVolume(clean);
+    const chapter = firstChapter(clean);
+    if (volume?.ranged) return { number: volume.start, chapterOnly: false };
+    if (volume && chapter?.ranged) return { number: volume.start, chapterOnly: false };
+    if (chapter) return { number: chapter.start, chapterOnly: true };
+    if (volume) return { number: volume.start, chapterOnly: false };
+    return null;
 }
 
 // The descriptor's rules, with null where no rule finds a number.
-function describeIssue(filename: string, seriesName?: string): { number: string | null; isAnnual: boolean } {
+function describeIssue(filename: string, seriesName?: string, manga = false): { number: string | null; isAnnual: boolean; chapterOnly: boolean } {
     // Issue #200: "#½" must parse as "#0.5", not fall through every digit rule to the "1" default
     // (which collided a renamed half-issue with the real #1). Normalized once here — the recursive
     // series-hint call below re-normalizes harmlessly (idempotent).
     filename = normalizeFractionNumbers(filename);
+    if (manga) filename = mangaNormalize(filename);
     // 2026-07-25 worklist item 9 (Kaiju No. 8): digits that belong to the TITLE must not be read as
     // issue numbers. When the caller knows the series, its name is stripped as a prefix first; a
     // filename that IS just the series name parses as a one-shot ("1") instead of the title digit.
@@ -137,9 +199,9 @@ function describeIssue(filename: string, seriesName?: string): { number: string 
         const rest = stripSeriesPrefix(filename, seriesName);
         if (rest !== null && rest !== filename) {
             if (/\d/.test(rest) || /(?<![a-zA-Z])annual(?![a-zA-Z])/i.test(rest)) {
-                return describeIssue(rest);
+                return describeIssue(rest, undefined, manga);
             }
-            return { number: "1", isAnnual: false };
+            return { number: "1", isAnnual: false, chapterOnly: false };
         }
     }
     // #205: an extension STARTS WITH A LETTER. The Smart Matcher hands over names with the
@@ -171,7 +233,7 @@ function describeIssue(filename: string, seriesName?: string): { number: string 
     const isAnnual = annualTokenRegex.test(clean);
     if (isAnnual) {
         const adjacent = clean.match(/(?<![a-zA-Z])annual\s*#?\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i);
-        if (adjacent) return { number: adjacent[1].replace(/^0+(?=\d)/, ''), isAnnual: true };
+        if (adjacent) return { number: adjacent[1].replace(/^0+(?=\d)/, ''), isAnnual: true, chapterOnly: false };
         clean = clean.replace(/(?<![a-zA-Z])annual(?![a-zA-Z])/gi, ' ');
     }
 
@@ -182,11 +244,19 @@ function describeIssue(filename: string, seriesName?: string): { number: string 
     // This entirely prevents common title hyphens (e.g. "Title - 001.cbz") from becoming negative issues.
     const explicitNegative = clean.match(/(?:#\s*-|issue\s+#?-|issue\s+-|ch(?:apter)?\s+-|vol(?:ume)?\s+-|v\s*-)\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i);
     if (explicitNegative) {
-        return { number: "-" + explicitNegative[1].replace(/^0+(?=\d)/, ''), isAnnual };
+        return { number: "-" + explicitNegative[1].replace(/^0+(?=\d)/, ''), isAnnual, chapterOnly: false };
     }
 
-    const issueMatch = clean.match(/(?:#|(?<=^|[^a-zA-Z])(?:issue\s*#?|ch(?:apter)?\.?))\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i);
-    if (issueMatch) return { number: issueMatch[1].replace(/^0+(?=\d)/, ''), isAnnual };
+    // beta.037: in manga mode a chapter is no explicit marker - its volume's token may outrank it.
+    const issueMatch = manga
+        ? clean.match(/(?:#|(?<=^|[^a-zA-Z])issue\s*#?)\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i)
+        : clean.match(/(?:#|(?<=^|[^a-zA-Z])(?:issue\s*#?|ch(?:apter)?\.?))\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i);
+    if (issueMatch) return { number: issueMatch[1].replace(/^0+(?=\d)/, ''), isAnnual, chapterOnly: false };
+
+    if (manga) {
+        const found = mangaNumber(clean);
+        if (found) return { ...found, isAnnual };
+    }
 
     // #292: Strip only the bare count and word after checking explicit issue and annual numbers.
     clean = clean.replace(/(^|[^a-zA-Z0-9.])[0-9]+[ \t]+(?:variant[ \t]+)?covers?/gi, (match, prefix, offset, input) =>
@@ -207,7 +277,7 @@ function describeIssue(filename: string, seriesName?: string): { number: string 
         if (/[a-zA-Z0-9.]/.test(noVolString.charAt(match.index + match[0].length))) continue;
         const value = Number(match[1]);
         if (value >= 1900 && value <= 2099) continue;
-        return { number: match[1].replace(/^0+(?=\d)/, ''), isAnnual };
+        return { number: match[1].replace(/^0+(?=\d)/, ''), isAnnual, chapterOnly: false };
     }
 
     // 5. SECONDARY PRIORITY: Standalone numbers
@@ -219,14 +289,14 @@ function describeIssue(filename: string, seriesName?: string): { number: string 
             const matchVal = matches[i][1].replace(/^0+(?=\d)/, '');
             const numVal = parseFloat(matchVal);
             if (numVal >= 1900 && numVal <= 2099 && !matchVal.match(/[a-zA-Z]/)) continue;
-            return { number: matchVal, isAnnual };
+            return { number: matchVal, isAnnual, chapterOnly: false };
         }
     }
 
     // 6. TERTIARY PRIORITY: Volume number
-    if (volumeNum) return { number: volumeNum, isAnnual };
+    if (volumeNum) return { number: volumeNum, isAnnual, chapterOnly: false };
 
-    return { number: null, isAnnual };
+    return { number: null, isAnnual, chapterOnly: false };
 }
 
 // Detects a multi-issue / multi-volume RANGE in a release title — e.g. "#0 – 9", "#1-100",

@@ -214,6 +214,31 @@ describe('API Route: Smart Matcher (/api/library/match-series)', () => {
         expect(vi.mocked(omnibusQueue.add).mock.calls.filter(c => c[0] === 'CBR_CONVERSION')).toHaveLength(0);
     });
 
+    // beta.037: a manga series' file is read in manga mode when the Smart Matcher files it, as the
+    // scanner reads it - "Berserk c025" is chapter 25, where a comic's reading finds no number (#1).
+    it.each([
+        { isManga: true, number: '25' },
+        { isManga: false, number: '1' },
+    ])('numbers "Berserk c025.cbz" $number when the series is manga: $isManga', async ({ isManga, number }) => {
+        mocks.findManyLibraries.mockResolvedValue([
+            { id: 'lib_1', path: '/comics', isDefault: true, isManga: false },
+            { id: 'lib_m', path: '/manga', isDefault: true, isManga: true },
+        ]);
+        mocks.findUniqueSeries.mockResolvedValue({ id: 'series_123', year: 1989, isManga, libraryId: isManga ? 'lib_m' : 'lib_1' });
+        vi.mocked(fs.existsSync).mockImplementation((p: any) => String(p) === '/unmatched/Berserk c025.cbz');
+        vi.mocked(fs.promises.stat).mockResolvedValueOnce({ isFile: () => true } as any);
+        vi.mocked(fs.promises.readdir).mockResolvedValueOnce(['Berserk c025.cbz'] as any);
+        mocks.createIssue.mockClear();
+
+        const res = await POST(createReq({
+            oldFolderPath: '/unmatched/Berserk c025.cbz', metadataId: '1234',
+            name: 'Berserk', year: 1989, publisher: 'Dark Horse',
+        }));
+
+        expect(res.status).toBe(200);
+        expect(mocks.createIssue.mock.calls.at(-1)![0].data.number).toBe(number);
+    });
+
     // #255: a run file matched into a series never adopts an attached lane's row of the same number
     // (a Special's "#1", a trade's "Vol. 1") — it would take over that row and its provider link.
     it("never adopts a Special's row for the run's issue of the same number", async () => {

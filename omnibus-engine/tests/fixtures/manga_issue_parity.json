@@ -1,0 +1,32 @@
+{
+  "_about": "beta.037: the number a file name gives, in comic mode (today's rules) and manga mode (a manga series' files), read by BOTH parsers: omnibus-engine scanner.rs (descriptor_from_filename with manga false / true) and src/lib/utils/issue-parser.ts (describeIssueFromFilename with and without { manga: true }). comic = the number with its '1' default; null = a known comic-mode drift between the two (see note), not checked. chapterOnly is the Node importer's (the engine files by the number alone).",
+  "cases": [
+    { "file": "Berserk v03.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false },
+    { "file": "Berserk c025.cbz", "hint": null, "comic": "1", "manga": "25", "chapterOnly": true },
+    { "file": "Berserk c025.cbz", "hint": "Berserk", "comic": "1", "manga": "25", "chapterOnly": true },
+    { "file": "Berserk v03 c025.cbz", "hint": null, "comic": "3", "manga": "25", "chapterOnly": true },
+    { "file": "Berserk Vol.1 Ch.3.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": true },
+    { "file": "Berserk v03 c017-025.cbz", "hint": null, "comic": "25", "manga": "3", "chapterOnly": false },
+    { "file": "Dr. Stone Vol. 3 (Ch. 17-25).cbz", "hint": null, "comic": "17", "manga": "3", "chapterOnly": false },
+    { "file": "Berserk c001-006.cbz", "hint": null, "comic": "6", "manga": "1", "chapterOnly": true },
+    { "file": "Berserk v01-05.cbz", "hint": null, "comic": "5", "manga": "1", "chapterOnly": false },
+    { "file": "Berserk 153b.cbz", "hint": null, "comic": "153b", "manga": "153b", "chapterOnly": false },
+    { "file": "Berserk v10.5.cbz", "hint": null, "comic": "10.5", "manga": "10.5", "chapterOnly": false },
+    { "file": "One Piece c1100.cbz", "hint": null, "comic": "1", "manga": "1100", "chapterOnly": true },
+    { "file": "Berserk c1999.cbz", "hint": null, "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "Kaiju No.8 v01.cbz", "hint": "Kaiju No. 8", "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "Kaiju No.8 v01.cbz", "hint": null, "comic": "8", "manga": "1", "chapterOnly": false },
+    { "file": "Kaiju No. 8 - Chapter 105.cbz", "hint": "Kaiju No. 8", "comic": "105", "manga": "105", "chapterOnly": true },
+    { "file": "Mob Psycho 100 v05.cbz", "hint": null, "comic": "100", "manga": "5", "chapterOnly": false },
+    { "file": "86 v01.cbz", "hint": null, "comic": "86", "manga": "1", "chapterOnly": false },
+    { "file": "Chainsaw Man v01.cbz", "hint": null, "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "Bleach 001.cbz", "hint": null, "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "Batman 001 (c2c).cbz", "hint": null, "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "X Vol. 2016.cbz", "hint": null, "comic": "1", "manga": "1", "chapterOnly": false },
+    { "file": "Solo Leveling 3권.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false },
+    { "file": "Solo Leveling 25화.cbz", "hint": null, "comic": "25", "manga": "25", "chapterOnly": true },
+    { "file": "ベルセルク 第25話.cbz", "hint": null, "comic": "25", "manga": "25", "chapterOnly": true },
+    { "file": "ベルセルク 第３巻.cbz", "hint": null, "comic": null, "manga": "3", "chapterOnly": false, "note": "comic mode: the engine reads the fullwidth digit as \"３\" (Rust's \\d is Unicode), Node as no number (\"1\"); manga mode reads it as 3 in both" },
+    { "file": "Berserk_v03c025.cbz", "hint": null, "comic": null, "manga": "25", "chapterOnly": true, "note": "comic mode: the engine rejects the glued volume (\"1\"), Node reads it (\"3\")" }
+  ]
+}

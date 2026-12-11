@@ -578,6 +578,12 @@ pub(crate) fn manga_volume_queries(name: &str) -> Vec<String> {
     vec![format!("{series} v{n:02}"), format!("{series} Vol. {n}")]
 }
 
+/// The queries Prowlarr is sent (beta.038, moved out of main.rs so it is tested): a manga request also
+/// asks for its volume forms; a comic request's list is exactly the one it was given.
+pub(crate) fn prowlarr_queries(queries: &[String], name: &str, is_manga: bool) -> Vec<String> {
+    if is_manga { with_manga_volume_queries(queries, name) } else { queries.to_vec() }
+}
+
 /// The query list with the manga volume forms placed right after the request name (no duplicates).
 pub(crate) fn with_manga_volume_queries(queries: &[String], name: &str) -> Vec<String> {
     let mut out: Vec<String> = queries.to_vec();
@@ -1705,6 +1711,16 @@ mod tests {
         );
         let plain = vec!["Batman 3".to_string()];
         assert_eq!(with_manga_volume_queries(&plain, "Batman"), plain);
+    }
+
+    // beta.038: a comic request's Prowlarr queries are exactly the list it was given, even when its name
+    // has the "#N" a manga volume query is built from.
+    #[test]
+    fn a_comic_request_never_gets_the_manga_volume_queries() {
+        let comic = vec!["Batman #3".to_string(), "Batman 3".to_string(), "Batman 003".to_string()];
+        assert_eq!(prowlarr_queries(&comic, "Batman #3", false), comic);
+        let manga = vec!["Berserk #3".to_string(), "Berserk 3".to_string()];
+        assert_eq!(prowlarr_queries(&manga, "Berserk #3", true), vec!["Berserk #3", "Berserk v03", "Berserk Vol. 3", "Berserk 3"]);
     }
 
     #[tokio::test]

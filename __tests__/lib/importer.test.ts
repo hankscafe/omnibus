@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import path from 'path';
 import { Importer } from '@/lib/importer';
+import { prisma } from '@/lib/db';
 import fs from 'fs-extra';
 // Import the queue so we can assert against the mock
 import { omnibusQueue } from '@/lib/queue';
@@ -1283,6 +1284,38 @@ describe('File System: Importer Engine', () => {
             const out = await download({ activeDownloadName: 'Kaiju No. 8 Ch. 3.cbz', issueNumber: '3' }, {}, undefined, false);
             expect(out.result).toBe(true);
             expect(out.numbers).toEqual(['3']);
+        });
+    });
+
+    // beta.038: the wrong-download guard (a download without the series' name words is refused unless its
+    // number is one the volume has) reads a comic's name as a comic: "ST v2 021" is #21, which Swamp
+    // Thing has - read as manga it would be volume 2, not in the volume, and the right file refused.
+    describe("beta.038: the wrong-download guard reads a comic's name as a comic", () => {
+        afterEach(() => {
+            vi.mocked(prisma.issue.findMany).mockReset();
+            vi.mocked(prisma.issue.findMany).mockResolvedValue([]);
+        });
+
+        it('imports a comic download whose name lacks the series words but whose number the volume has', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: 'cv_swamp', createdAt: new Date(),
+                activeDownloadName: 'ST v2 021.cbz', issueNumber: '21',
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce({});
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_st', name: 'Swamp Thing', publisher: 'DC Comics', year: 1982, libraryId: 'lib_1', isManga: false,
+            });
+            vi.mocked(prisma.issue.findMany).mockResolvedValue([{ id: 'issue_21', seriesId: 'series_st', number: '21' }] as any);
+            mocks.createIssue.mockClear();
+            mocks.updateRequest.mockClear();
+            notifierSendAlert.mockClear();
+
+            const result = await Importer.importRequest('req_1');
+
+            const statuses = (mocks.updateRequest.mock.calls as any[]).map(([arg]) => arg.data?.status).filter(Boolean);
+            expect(statuses).not.toContain('STALLED');
+            expect(notifierSendAlert.mock.calls.map((c: any[]) => c[0])).not.toContain('download_failed');
+            expect(result).toBe(true);
         });
     });
 

@@ -584,6 +584,7 @@ pub(crate) async fn write_series_json(db: &Db, series_id: &str) -> bool {
         // seriesJsonWritten is CAST for the Any driver — SQLite's BOOLEAN decltype has no mapping.
         r#"SELECT name, publisher, status, description, year, "cvId", "metadataSource", "metadataId",
                   "folderPath", "bookType", "remoteCoverUrl", "coverUrl", imprint, "ageRating", "mangaType",
+                  CAST("isManga" AS INTEGER) AS "isManga",
                   CAST("seriesJsonWritten" AS INTEGER) AS "seriesJsonWritten"
            FROM "Series" WHERE id = $1"#,
     )
@@ -804,7 +805,10 @@ pub(crate) async fn write_series_json(db: &Db, series_id: &str) -> bool {
         omnibus_block.insert("booktype_guessed".to_string(), serde_json::Value::Bool(true));
     }
     // beta.036: the manga type, when the series has one (a file for a series without one is unchanged).
-    if let Some(manga_type) = series.try_get::<Option<String>, _>("mangaType").unwrap_or(None).filter(|s| !s.is_empty()) {
+    // beta.038: and only while the series is manga - a series switched back to a comic keeps its stored
+    // type (it returns if Manga is ticked again) but its series.json says nothing about it.
+    let series_is_manga = series.try_get::<i64, _>("isManga").is_ok_and(|v| v != 0);
+    if let Some(manga_type) = series.try_get::<Option<String>, _>("mangaType").unwrap_or(None).filter(|s| series_is_manga && !s.is_empty()) {
         omnibus_block.insert("manga_type".to_string(), serde_json::Value::String(manga_type));
     }
     if !omnibus_block.is_empty() {
@@ -1982,6 +1986,12 @@ mod tests {
         let raw_mt = std::fs::read_to_string(folder.join("series.json")).expect("series.json");
         let parsed_mt: serde_json::Value = serde_json::from_str(&raw_mt).expect("valid json");
         assert_eq!(parsed_mt["omnibus"]["manga_type"], "MANHWA");
+        // beta.038: Manga unticked, the type kept in the database: the comic's series.json drops it.
+        sqlx::query(r#"UPDATE "Series" SET "isManga" = 0 WHERE id = 's203'"#).execute(&db.pool).await.unwrap();
+        assert!(write_series_json(&db, "s203").await, "series.json rewrites for the comic");
+        let raw_cm = std::fs::read_to_string(folder.join("series.json")).expect("series.json");
+        let parsed_cm: serde_json::Value = serde_json::from_str(&raw_cm).expect("valid json");
+        assert!(parsed_cm.get("omnibus").and_then(|o| o.get("manga_type")).is_none(), "a comic's series.json has no manga type:\n{raw_cm}");
         sqlx::query(r#"UPDATE "Series" SET "isManga" = 0, "mangaType" = NULL WHERE id = 's203'"#).execute(&db.pool).await.unwrap();
 
         // #203 LOCAL: a local edition's books are recorded by NUMBER ("local:1"), never by a

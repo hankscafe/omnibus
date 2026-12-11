@@ -2,6 +2,9 @@
   "_about": "beta.037: the number a file name gives, in comic mode (today's rules) and manga mode (a manga series' files), read by BOTH parsers: omnibus-engine scanner.rs (descriptor_from_filename with manga false / true) and src/lib/utils/issue-parser.ts (describeIssueFromFilename with and without { manga: true }). comic = the number with its '1' default; null = a known comic-mode drift between the two (see note), not checked. chapterOnly is the Node importer's (the engine files by the number alone).",
   "cases": [
     { "file": "Berserk v03.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false },
+    { "file": "Swamp Thing v2 021.cbz", "hint": "Swamp Thing", "comic": "21", "manga": "2", "chapterOnly": false, "note": "beta.038: a Western run's volume mark - why a comic must never be read in manga mode" },
+    { "file": "Daredevil v6 001 (2019).cbz", "hint": null, "comic": "1", "manga": "6", "chapterOnly": false },
+    { "file": "Superman v3 018 (2012).cbz", "hint": "Superman", "comic": "18", "manga": "3", "chapterOnly": false },
     { "file": "Berserk c025.cbz", "hint": null, "comic": "1", "manga": "25", "chapterOnly": true },
     { "file": "Berserk c025.cbz", "hint": "Berserk", "comic": "1", "manga": "25", "chapterOnly": true },
     { "file": "Berserk v03 c025.cbz", "hint": null, "comic": "3", "manga": "25", "chapterOnly": true },

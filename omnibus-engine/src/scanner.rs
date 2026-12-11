@@ -5262,6 +5262,49 @@ mod tests {
         rows.into_iter().map(|(n, f)| (n, f.map(|f| Path::new(&f).file_name().unwrap().to_string_lossy().to_string()).unwrap_or_default())).collect()
     }
 
+    // beta.038: the scanner's comic readers (orphan evidence, attached volumes, every caller that isn't a
+    // manga series' file) never read in manga mode - "Swamp Thing v2 021" is #21, not volume 2.
+    #[test]
+    fn the_comic_readers_never_use_manga_mode() {
+        assert_eq!(issue_descriptor_for_file(None, "Swamp Thing v2 021.cbz", Some("Swamp Thing")).0, "21");
+        assert_eq!(issue_descriptor_for_file(None, "Daredevil v6 001 (2019).cbz", None).0, "1");
+        assert_eq!(issue_descriptor_from_filename("Superman v3 018 (2012).cbz", Some("Superman")).0, "18");
+    }
+
+    // beta.038: a new folder in a comic library, from a Western publisher, is read as comics at both
+    // places the scan reads its names: the rows (#21 and #22, not volume 2 twice) and the #194 check
+    // (two files sharing one embedded id under two numbers - the id is distrusted, as before; read as
+    // manga both would be "2" and the shared id would be trusted).
+    #[tokio::test]
+    async fn a_new_comic_folder_is_read_as_comics_not_manga() {
+        let (base, db) = manga_scan_fixture("m038_comic_folder", false).await;
+        let dir = base.join("DC Comics").join("Swamp Thing (1982)");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["021", "022"] {
+            use std::io::Write as _;
+            let mut zw = zip::ZipWriter::new(File::create(dir.join(format!("Swamp Thing v2 {n}.cbz"))).unwrap());
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Series>Swamp Thing</Series><Publisher>DC Comics</Publisher><Notes>Tagged with ComicTagger using info from Comic Vine [Issue ID 4242]</Notes></ComicInfo>"#).unwrap();
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+        }
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+        let (sid, manga): (String, i64) = sqlx::query_as(r#"SELECT id, CAST("isManga" AS INTEGER) FROM "Series" WHERE name = 'Swamp Thing'"#)
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(manga, 0, "a DC Comics folder in a comic library is a comic");
+        assert_eq!(series_numbers(&db, &sid).await, vec![
+            ("21".to_string(), "Swamp Thing v2 021.cbz".to_string()),
+            ("22".to_string(), "Swamp Thing v2 022.cbz".to_string()),
+        ]);
+        let ids: Vec<Option<String>> = sqlx::query_scalar(r#"SELECT "metadataId" FROM "Issue" WHERE "seriesId" = $1 ORDER BY number"#)
+            .bind(&sid).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| id.as_deref() != Some("4242")), "one id under #21 and #22 is the #194 mistag: neither row trusts it: {ids:?}");
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // beta.037: a new folder of chapter files in a manga library used to collapse onto #1 (a bare "c"
     // read as no number) - one row, the rest left unlinked. Each chapter now has its own.
     #[tokio::test]

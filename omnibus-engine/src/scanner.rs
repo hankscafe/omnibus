@@ -2491,6 +2491,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         files.sort(); // deterministic "first archive" regardless of walk order
         let sem = parse_sem.clone();
         let client = http_client.clone();
+        let pool = db.pool.clone();
         let manga_pubs = manga_pubs.clone();
         let western_pubs = western_pubs.clone();
         folder_parse_set.spawn(async move {
@@ -2518,7 +2519,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             let is_manga = if comicinfo_manga || lib_is_manga {
                 true
             } else {
-                crate::manga_detector::detect_manga(&client, &clean_name, &publisher, year, &manga_pubs, &western_pubs).await
+                crate::manga_detector::detect_manga(&client, &pool, &clean_name, &publisher, year, &manga_pubs, &western_pubs).await
             };
 
             ParsedFolder { folder_path, files, infos, sj, clean_name, year, publisher, is_manga }

@@ -11,6 +11,7 @@ import { prisma } from './db';
 import { Logger } from './logger';
 import { getErrorMessage } from './utils/error';
 import { mangaTypeFromCountry, mangaTypeFromEvidence } from './manga-type';
+import { askAniList } from './anilist-manga';
 
 export const ANILIST_PER_CHUNK = 10;
 export const ANILIST_GAP_MS = 2000;
@@ -21,39 +22,16 @@ type Row = { id: string; name: string; year: number; publisher: string | null; g
 
 export type AniListAnswer = { ok: true; country: string | null } | { ok: false; status?: number };
 
-type AniListMedia = { title?: { romaji?: string | null; english?: string | null } | null; startDate?: { year?: number | null } | null; format?: string | null; countryOfOrigin?: string | null };
-
 /**
- * AniList's country of origin for a manga titled exactly `title` (English or romaji) that started within
- * 4 years of `year` - the detector's rule (manga-detector.ts). A light novel (format NOVEL) never counts.
- * { ok: true, country: null } is "asked, no such manga"; { ok: false } is "AniList didn't answer".
+ * AniList's country of origin for `title` - the detector's own question and rules since beta.039
+ * (anilist-manga.ts: never a light novel, only JP/KR/CN/TW, a normalised title, within 4 years).
+ * { ok: true, country: null } is "asked, no such manga"; { ok: false } is "AniList didn't answer" (or
+ * its lookups are paused after a rate limit).
  */
 export async function aniListCountry(title: string, year: number, fetchImpl: typeof fetch = fetch): Promise<AniListAnswer> {
-    const query = 'query ($search: String) { Page(page: 1, perPage: 5) { media(search: $search, type: MANGA) { title { romaji english } startDate { year } format countryOfOrigin } } }';
-    let res: Response;
-    try {
-        res = await fetchImpl('https://graphql.anilist.co', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify({ query, variables: { search: title } }),
-            signal: AbortSignal.timeout(15_000),
-        });
-    } catch {
-        return { ok: false };
-    }
-    if (!res.ok) return { ok: false, status: res.status };
-    const data = await res.json().catch(() => null) as { data?: { Page?: { media?: AniListMedia[] } } } | null;
-    const media = data?.data?.Page?.media ?? [];
-    const want = title.toLowerCase().trim();
-    for (const m of media) {
-        if (m?.format === 'NOVEL') continue;
-        const titles = [m?.title?.english, m?.title?.romaji].filter((t): t is string => !!t).map(t => t.toLowerCase().trim());
-        if (!titles.includes(want)) continue;
-        const started = m?.startDate?.year;
-        if (year > 0 && started && Math.abs(year - started) > 4) continue;
-        return { ok: true, country: m?.countryOfOrigin ?? null };
-    }
-    return { ok: true, country: null };
+    const answer = await askAniList(title, year, fetchImpl);
+    if (answer.ok) return { ok: true, country: answer.match?.country ?? null };
+    return answer.status === undefined ? { ok: false } : { ok: false, status: answer.status };
 }
 
 async function writeIfUnchanged(row: Row, data: { mangaType: string | null; mangaTypeSource: string }): Promise<boolean> {

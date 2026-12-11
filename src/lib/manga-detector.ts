@@ -8,6 +8,7 @@ import { getErrorMessage } from './utils/error';
 import { prisma } from './db';
 // Default publisher fallbacks — shared with the settings "Load Default Lists" button so they can't drift.
 import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from './utils/default-publishers';
+import { aniListSilence, askAniList } from './anilist-manga';
 
 const MANGA_CONCEPTS = [
     "manga", "shonen", "seinen", "shojo", "josei", 
@@ -119,16 +120,20 @@ export async function detectManga(
     }
 
     // --------------------------------------------------------
-    // WATERFALL STEP 3: AniList API Cross-Reference
+    // WATERFALL STEP 3: AniList API Cross-Reference (anilist-manga.ts: a Japanese, Korean, Chinese or
+    // Taiwanese manga - never a light novel - by its normalised title, within 4 years)
     // --------------------------------------------------------
     if (comicVineData?.name) {
         try {
             const releaseYear = parseInt(comicVineData.year) || parseInt(comicVineData.start_year) || 0;
-            const isAniListMatch = await checkAniList(comicVineData.name, releaseYear);
-            
-            if (isAniListMatch) {
-                Logger.log(`[Manga Engine] Identified via AniList API Match`, 'info');
+            const answer = await askAniList(comicVineData.name, releaseYear);
+            if (answer.ok && answer.match) {
+                Logger.log(`[Manga Engine] Identified via AniList API Match (${answer.match.country})`, 'info');
                 return true;
+            }
+            if (!answer.ok) {
+                // Unknown, not "not manga": nothing is decided from silence (v1.4.12-beta.039).
+                Logger.log(`[Manga Engine] AniList didn't answer for "${comicVineData.name}" (${aniListSilence(answer)}): left as a comic for now.`, 'warn');
             }
         } catch (e) {
             Logger.log(`[Manga Engine] AniList check failed: ${getErrorMessage(e)}`, 'error');
@@ -153,56 +158,6 @@ export async function detectManga(
                     }
                 }
             } catch (e) {}
-        }
-    }
-
-    return false;
-}
-
-/**
- * Helper Function: Queries AniList GraphQL API with Fuzzy Year Logic
- */
-async function checkAniList(title: string, releaseYear: number): Promise<boolean> {
-    Logger.log(`[Manga Engine Debug] Querying AniList GraphQL API for title: "${title}"`, 'debug');
-
-    const query = `
-        query ($search: String) {
-            Page(page: 1, perPage: 3) {
-                media(search: $search, type: MANGA) {
-                    title { romaji english }
-                    startDate { year }
-                    format
-                }
-            }
-        }
-    `;
-
-    const response = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ query, variables: { search: title } })
-    });
-
-    if (!response.ok) return false;
-
-    const data = await response.json();
-    const mediaResults = data?.data?.Page?.media || [];
-
-    const searchTitle = title.toLowerCase().trim();
-
-    for (const media of mediaResults) {
-        const engTitle = media.title?.english?.toLowerCase().trim() || "";
-        const romajiTitle = media.title?.romaji?.toLowerCase().trim() || "";
-
-        if (searchTitle === engTitle || searchTitle === romajiTitle) {
-            if (releaseYear > 0 && media.startDate?.year) {
-                const yearDiff = Math.abs(releaseYear - media.startDate.year);
-                if (yearDiff > 4) {
-                    Logger.log(`[Manga Engine] AniList match rejected due to Year Mismatch (${releaseYear} vs JP ${media.startDate.year})`, 'info');
-                    continue; 
-                }
-            }
-            return true;
         }
     }
 

@@ -1,6 +1,11 @@
+use regex::Regex;
 use reqwest::Client;
 use sqlx::Row;
+use std::sync::OnceLock;
 use std::time::Duration;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+use crate::service_pause::{now_ms, ServicePause};
 
 // Built-in fallbacks (parity with manga-detector.ts).
 const DEFAULT_MANGA_PUBLISHERS: &[&str] = &[
@@ -44,7 +49,8 @@ fn resolve_detector_lists(kv: Vec<(String, String)>) -> (Vec<String>, Vec<String
 /// Manga-detection waterfall (parity with manga-detector.ts, scanner context):
 /// manga-publisher list → western-publisher bypass → AniList API cross-reference.
 /// The ComicInfo `Manga` tag and the library `isManga` flag are handled by the caller before this.
-pub async fn detect_manga(client: &Client, name: &str, publisher: &str, year: i32, manga_pubs: &[String], western_pubs: &[String]) -> bool {
+/// AniList not answering is "unknown" (v1.4.12-beta.039): logged, and the title is left a comic for now.
+pub async fn detect_manga(client: &Client, db: &sqlx::AnyPool, name: &str, publisher: &str, year: i32, manga_pubs: &[String], western_pubs: &[String]) -> bool {
     let pub_lower = publisher.to_lowercase();
 
     // Step 1: known manga publisher.
@@ -64,66 +70,245 @@ pub async fn detect_manga(client: &Client, name: &str, publisher: &str, year: i3
     }
 
     // Step 3: AniList GraphQL cross-reference.
-    match check_anilist(client, name, year).await {
-        Ok(true) => {
-            log::info!("[Manga Engine] Identified via AniList API Match for \"{}\"", name);
+    match ask_anilist(client, db, anilist_pacer(), ANILIST_URL, name, year).await {
+        AniListAnswer::Match { country } => {
+            log::info!("[Manga Engine] Identified via AniList API Match for \"{}\" ({})", name, country);
             true
         }
-        Ok(false) => false,
-        Err(e) => {
-            log::warn!("[Manga Engine] AniList check failed for \"{}\": {}", name, e);
+        AniListAnswer::NoMatch => false,
+        AniListAnswer::Unknown(why) => {
+            log::warn!("[Manga Engine] AniList didn't answer for \"{}\" ({}): left as a comic for now.", name, why);
             false
         }
     }
 }
 
-async fn check_anilist(client: &Client, title: &str, release_year: i32) -> anyhow::Result<bool> {
-    log::debug!("[Manga Engine Debug] Querying AniList GraphQL API for title: \"{}\"", title);
+// --- One AniList question (twin of src/lib/anilist-manga.ts; both read
+// tests/fixtures/manga_anilist_match.json) ---------------------------------------------------------------
+//
+// An entry is a match only when it isn't a light novel (NOVEL), comes from Japan, Korea, China or Taiwan,
+// its English or romaji title equals the asked title once both are normalised (its synonyms count only
+// when the year is known), and it started within 4 years of the asked year when both are known.
+// A 429 pauses every AniList question, the web app's too (lookup_pause_anilist); questions are paced
+// ANILIST_PACE_MS apart across the engine.
 
-    let query = r#"query ($search: String) { Page(page: 1, perPage: 3) { media(search: $search, type: MANGA) { title { romaji english } startDate { year } format } } }"#;
-    let body = serde_json::json!({ "query": query, "variables": { "search": title } });
+pub(crate) const ANILIST_URL: &str = "https://graphql.anilist.co";
+const ANILIST_QUERY: &str = "query ($search: String) { Page(page: 1, perPage: 10) { media(search: $search, type: MANGA) { id title { romaji english native } synonyms format countryOfOrigin startDate { year } } } }";
+pub(crate) const ANILIST_PACE_MS: u64 = 2000;
+const MANGA_COUNTRIES: [&str; 4] = ["JP", "KR", "CN", "TW"];
 
-    let resp = client
-        .post("https://graphql.anilist.co")
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AniListAnswer {
+    Match { country: String },
+    NoMatch,
+    /// AniList didn't answer (or its lookups are paused): why.
+    Unknown(String),
+}
+
+fn year_tail() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*\([0-9]{4}\)\s*$").unwrap())
+}
+
+fn edition_tail() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[\s:,–—-]*[(\[]?\s*(?-u:\b)(?:deluxe edition|omnibus edition|omnibus|vizbig edition|vizbig|collector['’]?s edition|complete edition|perfect edition|boxed set|box set|[0-9]+\s*-?\s*in\s*-?\s*[0-9]+(?:\s+edition)?)\s*[)\]]?\s*$").unwrap()
+    })
+}
+
+/// The title without a trailing "(1999)" or edition word - what AniList is searched for. Never empty
+/// when the title wasn't: "Omnibus" stays "Omnibus".
+pub(crate) fn anilist_search_title(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    loop {
+        let mut changed = false;
+        for tail in [year_tail(), edition_tail()] {
+            let next = tail.replace(&s, "").trim().to_string();
+            if !next.is_empty() && next != s {
+                s = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return s;
+        }
+    }
+}
+
+/// A title as it is compared: no edition word, accents, quotes or punctuation; lower case; single spaces.
+pub(crate) fn normalize_manga_title(title: &str) -> String {
+    let folded: String = anilist_search_title(title).nfkd().filter(|c| !is_combining_mark(*c)).collect::<String>().to_lowercase();
+    let mut out = String::with_capacity(folded.len());
+    for c in folded.chars() {
+        match c {
+            '\'' | '’' | '‘' | 'ʼ' | '`' | '"' | '“' | '”' => {}
+            '×' => out.push_str(" x "),
+            '&' => out.push_str(" and "),
+            c if c.is_alphanumeric() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The country of the first entry that passes every rule, or None.
+pub(crate) fn match_anilist_media(media: &[serde_json::Value], title: &str, year: i32) -> Option<String> {
+    let want = normalize_manga_title(title);
+    if want.is_empty() {
+        return None;
+    }
+    for m in media {
+        if m["format"].as_str() == Some("NOVEL") {
+            continue;
+        }
+        let country = m["countryOfOrigin"].as_str().unwrap_or("").to_uppercase();
+        if !MANGA_COUNTRIES.contains(&country.as_str()) {
+            continue;
+        }
+        let mut names: Vec<&str> = [m["title"]["english"].as_str(), m["title"]["romaji"].as_str()].into_iter().flatten().collect();
+        if year > 0 {
+            names.extend(m["synonyms"].as_array().into_iter().flatten().filter_map(|v| v.as_str()));
+        }
+        if !names.iter().any(|n| normalize_manga_title(n) == want) {
+            continue;
+        }
+        if year > 0 {
+            if let Some(started) = m["startDate"]["year"].as_i64().filter(|y| *y != 0) {
+                if (year as i64 - started).abs() > 4 {
+                    log::info!("[Manga Engine] AniList match rejected due to year mismatch ({} vs {})", year, started);
+                    continue;
+                }
+            }
+        }
+        return Some(country);
+    }
+    None
+}
+
+/// Paces AniList questions: the slot is held while waiting, so callers queue in order.
+pub(crate) struct AniListPacer {
+    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl AniListPacer {
+    pub(crate) fn new() -> Self {
+        Self { last: tokio::sync::Mutex::new(None) }
+    }
+
+    pub(crate) async fn turn(&self, gap: Duration) {
+        let mut last = self.last.lock().await;
+        if let Some(at) = *last {
+            let elapsed = at.elapsed();
+            if elapsed < gap {
+                tokio::time::sleep(gap - elapsed).await;
+            }
+        }
+        *last = Some(tokio::time::Instant::now());
+    }
+}
+
+fn anilist_pacer() -> &'static AniListPacer {
+    static PACER: OnceLock<AniListPacer> = OnceLock::new();
+    PACER.get_or_init(AniListPacer::new)
+}
+
+pub(crate) const ANILIST_PAUSE_KEY: &str = "lookup_pause_anilist";
+const MINUTE_MS: i64 = 60_000;
+pub(crate) const ANILIST_PAUSE_CAP_MS: i64 = 15 * MINUTE_MS;
+
+/// AniList's Retry-After when it sent one, else a minute doubling with each 429 in a row; 1-15 minutes.
+pub(crate) fn anilist_pause_window_ms(strikes: i64, retry_after_ms: Option<i64>) -> i64 {
+    let doubling = MINUTE_MS * (1i64 << (strikes.clamp(1, 16) - 1));
+    retry_after_ms.filter(|ms| *ms > 0).unwrap_or(doubling).clamp(MINUTE_MS, ANILIST_PAUSE_CAP_MS)
+}
+
+/// A stored pause, or None when absent or corrupt; an end past the cap reads as the cap.
+pub(crate) fn parse_anilist_pause(raw: Option<&str>, now: i64) -> Option<ServicePause> {
+    let mut p: ServicePause = serde_json::from_str(raw?).ok()?;
+    if p.reason != "rate_limited" {
+        return None;
+    }
+    p.blocked_until = p.blocked_until.min(now + ANILIST_PAUSE_CAP_MS);
+    p.strikes = p.strikes.max(1);
+    Some(p)
+}
+
+/// The pause after one more 429. A 429 within the cap of the last pause's end counts as the next strike.
+pub(crate) fn next_anilist_pause(prev: Option<&ServicePause>, retry_after_ms: Option<i64>, now: i64) -> ServicePause {
+    let recent = prev.filter(|p| now - p.blocked_until < ANILIST_PAUSE_CAP_MS);
+    let strikes = recent.map(|p| p.strikes + 1).unwrap_or(1);
+    let end = now + anilist_pause_window_ms(strikes, retry_after_ms);
+    let running = prev.filter(|p| p.blocked_until > now).map(|p| p.blocked_until).unwrap_or(0);
+    ServicePause {
+        blocked_until: running.max(end),
+        reason: "rate_limited".into(),
+        since: recent.map(|p| p.since).filter(|s| *s > 0).unwrap_or(now),
+        strikes,
+        updated_at: now,
+    }
+}
+
+async fn read_anilist_pause(db: &sqlx::AnyPool, now: i64) -> Option<ServicePause> {
+    let raw = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = $1"#)
+        .bind(ANILIST_PAUSE_KEY)
+        .fetch_optional(db).await.ok().flatten();
+    parse_anilist_pause(raw.as_deref(), now)
+}
+
+async fn arm_anilist_pause(db: &sqlx::AnyPool, retry_after_ms: Option<i64>) {
+    let now = now_ms();
+    let next = next_anilist_pause(read_anilist_pause(db, now).await.as_ref(), retry_after_ms, now);
+    let Ok(value) = serde_json::to_string(&next) else { return };
+    let written = sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"#)
+        .bind(ANILIST_PAUSE_KEY).bind(&value).execute(db).await;
+    if written.is_ok() {
+        log::warn!("[Manga Engine] AniList is rate limiting us: its lookups pause for {}s (strike {}).", (next.blocked_until - now) / 1000, next.strikes);
+    }
+}
+
+/// Asks AniList (at `url`) about `title`, started around `year` (0 = unknown), in `pacer`'s turn. Never fails.
+pub(crate) async fn ask_anilist(client: &Client, db: &sqlx::AnyPool, pacer: &AniListPacer, url: &str, title: &str, year: i32) -> AniListAnswer {
+    let search = anilist_search_title(title);
+    if normalize_manga_title(&search).is_empty() {
+        return AniListAnswer::NoMatch;
+    }
+    if read_anilist_pause(db, now_ms()).await.is_some_and(|p| p.blocked_until > now_ms()) {
+        return AniListAnswer::Unknown("paused after a rate limit".into());
+    }
+    pacer.turn(Duration::from_millis(ANILIST_PACE_MS)).await;
+    log::debug!("[Manga Engine Debug] Querying AniList GraphQL API for title: \"{}\"", search);
+
+    let body = serde_json::json!({ "query": ANILIST_QUERY, "variables": { "search": search } });
+    let resp = match client
+        .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .timeout(Duration::from_secs(10))
         .json(&body)
         .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        return Ok(false);
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return AniListAnswer::Unknown(if e.is_timeout() { "timed out".into() } else { "no connection".into() }),
+    };
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        let retry_after_ms = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok()).filter(|s| *s > 0).map(|s| s * 1000);
+        arm_anilist_pause(db, retry_after_ms).await;
+        return AniListAnswer::Unknown("HTTP 429".into());
     }
-
-    let data: serde_json::Value = resp.json().await?;
+    if !status.is_success() {
+        return AniListAnswer::Unknown(format!("HTTP {}", status.as_u16()));
+    }
+    let Ok(data) = resp.json::<serde_json::Value>().await else {
+        return AniListAnswer::Unknown(format!("HTTP {}", status.as_u16()));
+    };
     let media = data["data"]["Page"]["media"].as_array().cloned().unwrap_or_default();
-    Ok(anilist_media_matches(&media, title, release_year))
-}
-
-/// True if any AniList media entry's English/Romaji title equals the search title (case-insensitive),
-/// within a ±4-year window of the release year — a same-title match further off is likely a different
-/// work. Split out from the HTTP call so the title/year matching can be unit-tested.
-fn anilist_media_matches(media: &[serde_json::Value], title: &str, release_year: i32) -> bool {
-    let search_title = title.trim().to_lowercase();
-    for m in media {
-        let eng = m["title"]["english"].as_str().map(|s| s.trim().to_lowercase()).unwrap_or_default();
-        let romaji = m["title"]["romaji"].as_str().map(|s| s.trim().to_lowercase()).unwrap_or_default();
-
-        if search_title == eng || search_title == romaji {
-            // Fuzzy year guard: a same-title match more than 4 years off is likely a different work.
-            if release_year > 0 {
-                if let Some(jp_year) = m["startDate"]["year"].as_i64() {
-                    if (release_year as i64 - jp_year).abs() > 4 {
-                        log::info!("[Manga Engine] AniList match rejected due to year mismatch ({} vs JP {})", release_year, jp_year);
-                        continue;
-                    }
-                }
-            }
-            return true;
-        }
+    match match_anilist_media(&media, title, year) {
+        Some(country) => AniListAnswer::Match { country },
+        None => AniListAnswer::NoMatch,
     }
-    false
 }
 
 #[cfg(test)]
@@ -133,28 +318,193 @@ mod tests {
 
     #[test]
     fn anilist_matcher_honors_title_and_year_window() {
-        let media = vec![json!({ "title": { "english": "Berserk", "romaji": "Berserk" }, "startDate": { "year": 1989 } })];
+        let media = vec![json!({ "title": { "english": "Berserk", "romaji": "Berserk" }, "format": "MANGA", "countryOfOrigin": "JP", "startDate": { "year": 1989 } })];
         // Exact title, no year constraint → match.
-        assert!(anilist_media_matches(&media, "berserk", 0));
+        assert!(match_anilist_media(&media, "berserk", 0).is_some());
         // Within ±4 years → match.
-        assert!(anilist_media_matches(&media, "Berserk", 1991));
+        assert!(match_anilist_media(&media, "Berserk", 1991).is_some());
         // Same title but >4 years off → rejected (likely a different work).
-        assert!(!anilist_media_matches(&media, "Berserk", 2010));
+        assert!(match_anilist_media(&media, "Berserk", 2010).is_none());
         // Different title → no match.
-        assert!(!anilist_media_matches(&media, "Naruto", 0));
+        assert!(match_anilist_media(&media, "Naruto", 0).is_none());
         // Romaji-only match still counts.
-        let romaji_only = vec![json!({ "title": { "english": null, "romaji": "Kingdom" }, "startDate": { "year": 2006 } })];
-        assert!(anilist_media_matches(&romaji_only, "kingdom", 2007));
+        let romaji_only = vec![json!({ "title": { "english": null, "romaji": "Kingdom" }, "format": "MANGA", "countryOfOrigin": "JP", "startDate": { "year": 2006 } })];
+        assert_eq!(match_anilist_media(&romaji_only, "kingdom", 2007).as_deref(), Some("JP"));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        why: String,
+        title: String,
+        year: i32,
+        media: Vec<serde_json::Value>,
+        country: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Table {
+        normalize: Vec<(String, String)>,
+        search: Vec<(String, String)>,
+        cases: Vec<Case>,
+    }
+
+    fn table() -> Table {
+        serde_json::from_str(include_str!("../tests/fixtures/manga_anilist_match.json")).expect("manga_anilist_match.json parses")
+    }
+
+    // The web app's twin (src/lib/anilist-manga.ts) passes the same table (__tests__/lib/anilist-manga.test.ts).
+    #[test]
+    fn the_shared_anilist_table_holds() {
+        let t = table();
+        for (input, want) in &t.normalize {
+            assert_eq!(&normalize_manga_title(input), want, "normalize {input:?}");
+        }
+        for (input, want) in &t.search {
+            assert_eq!(&anilist_search_title(input), want, "search title {input:?}");
+        }
+        assert!(t.cases.len() >= 15);
+        for c in &t.cases {
+            assert_eq!(match_anilist_media(&c.media, &c.title, c.year), c.country, "{}", c.why);
+        }
+    }
+
+    #[test]
+    fn the_pause_window_doubles_follows_retry_after_and_stays_within_bounds() {
+        assert_eq!(anilist_pause_window_ms(1, None), MINUTE_MS);
+        assert_eq!(anilist_pause_window_ms(2, None), 2 * MINUTE_MS);
+        assert_eq!(anilist_pause_window_ms(4, None), 8 * MINUTE_MS);
+        assert_eq!(anilist_pause_window_ms(5, None), ANILIST_PAUSE_CAP_MS);
+        assert_eq!(anilist_pause_window_ms(99, None), ANILIST_PAUSE_CAP_MS);
+        assert_eq!(anilist_pause_window_ms(1, Some(90_000)), 90_000, "Retry-After wins");
+        assert_eq!(anilist_pause_window_ms(1, Some(5_000)), MINUTE_MS, "at least a minute");
+        assert_eq!(anilist_pause_window_ms(1, Some(10 * ANILIST_PAUSE_CAP_MS)), ANILIST_PAUSE_CAP_MS);
+    }
+
+    #[test]
+    fn a_429_soon_after_the_last_pause_is_the_next_strike_and_a_late_one_starts_over() {
+        let now = 1_000_000_000_000;
+        let first = next_anilist_pause(None, None, now);
+        assert_eq!((first.blocked_until, first.strikes, first.since), (now + MINUTE_MS, 1, now));
+        let second = next_anilist_pause(Some(&first), None, now + 2 * MINUTE_MS);
+        assert_eq!((second.strikes, second.since), (2, now));
+        assert_eq!(second.blocked_until, now + 4 * MINUTE_MS);
+        // A 429 a full cap after the last pause ended starts a new run of strikes.
+        let later = second.blocked_until + ANILIST_PAUSE_CAP_MS;
+        assert_eq!(next_anilist_pause(Some(&second), None, later - 1).strikes, 3);
+        let fresh = next_anilist_pause(Some(&second), None, later);
+        assert_eq!((fresh.strikes, fresh.since), (1, later));
+        // A short Retry-After never shortens a running pause.
+        let long = next_anilist_pause(None, Some(10 * MINUTE_MS), now);
+        let held = next_anilist_pause(Some(&long), Some(60_000), now + 1_000);
+        assert_eq!((held.blocked_until, held.strikes), (now + 10 * MINUTE_MS, 2));
+    }
+
+    #[test]
+    fn a_corrupt_or_foreign_pause_is_no_pause_and_an_end_past_the_cap_reads_as_the_cap() {
+        let now = 1_000_000_000_000;
+        assert_eq!(parse_anilist_pause(None, now), None);
+        assert_eq!(parse_anilist_pause(Some("{oops"), now), None);
+        assert_eq!(parse_anilist_pause(Some(r#"{"blockedUntil":1,"reason":"quota","since":0,"strikes":1,"updatedAt":0}"#), now), None);
+        let far = format!(r#"{{"blockedUntil":{},"reason":"rate_limited","since":{now},"strikes":2,"updatedAt":{now}}}"#, now + 50 * ANILIST_PAUSE_CAP_MS);
+        assert_eq!(parse_anilist_pause(Some(&far), now).unwrap().blocked_until, now + ANILIST_PAUSE_CAP_MS);
+    }
+
+    // The engine's scanner detects new folders in parallel: two questions never go out under the pace.
+    #[tokio::test(start_paused = true)]
+    async fn the_pacer_spaces_questions_by_the_pace() {
+        let pacer = AniListPacer::new();
+        pacer.turn(Duration::from_millis(ANILIST_PACE_MS)).await;
+        let t0 = tokio::time::Instant::now();
+        pacer.turn(Duration::from_millis(ANILIST_PACE_MS)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(2000), "the second question waited {:?}", t0.elapsed());
+        let t1 = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let t2 = tokio::time::Instant::now();
+        pacer.turn(Duration::from_millis(ANILIST_PACE_MS)).await;
+        assert!(t2.elapsed() < Duration::from_millis(1), "a question after the pace never waits ({:?} after {:?})", t2.elapsed(), t1.elapsed());
+    }
+
+    /// A fake AniList answering every POST with `status`, `headers` and `body`; its URL, and how many
+    /// questions it got.
+    async fn fake_anilist(status: u16, headers: &'static [(&'static str, &'static str)], body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route("/", post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut res = (StatusCode::from_u16(status).unwrap(), body).into_response();
+                for (k, v) in headers {
+                    res.headers_mut().insert(*k, v.parse().unwrap());
+                }
+                res
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{}/", addr), hits)
+    }
+
+    // AniList not answering is "unknown", never "not manga"; a 429 pauses every AniList question (the web
+    // app's too) and a paused AniList isn't asked at all.
+    #[tokio::test]
+    async fn a_429_is_unknown_and_pauses_anilist_and_a_paused_anilist_is_not_asked() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        let db = &owned.pool;
+        let client = reqwest::Client::new();
+        let pacer = AniListPacer::new();
+        let (url, hits) = fake_anilist(429, &[("retry-after", "90")], "{}").await;
+
+        let answer = ask_anilist(&client, db, &pacer, &url, "Naruto", 1999).await;
+        assert_eq!(answer, AniListAnswer::Unknown("HTTP 429".into()));
+        let raw: String = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'lookup_pause_anilist'"#).fetch_one(db).await.unwrap();
+        let pause = parse_anilist_pause(Some(&raw), now_ms()).unwrap();
+        assert_eq!(pause.strikes, 1);
+        assert!(pause.blocked_until > now_ms() + 80_000 && pause.blocked_until <= now_ms() + 90_000, "Retry-After: 90 → about 90 s");
+
+        let again = ask_anilist(&client, db, &pacer, &url, "Naruto", 1999).await;
+        assert_eq!(again, AniListAnswer::Unknown("paused after a rate limit".into()));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a paused AniList is not asked");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_or_no_connection_is_unknown_and_pauses_nothing() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        let db = &owned.pool;
+        let client = reqwest::Client::new();
+        let pacer = AniListPacer::new();
+        let (url, _) = fake_anilist(503, &[], "busy").await;
+        assert_eq!(ask_anilist(&client, db, &pacer, &url, "Naruto", 1999).await, AniListAnswer::Unknown("HTTP 503".into()));
+        let closed = format!("http://{}/", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        assert!(matches!(ask_anilist(&client, db, &pacer, &closed, "Naruto", 1999).await, AniListAnswer::Unknown(_)));
+        let rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "SystemSetting""#).fetch_one(db).await.unwrap();
+        assert_eq!(rows, 0, "only a 429 pauses AniList");
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_matched_by_the_shared_rules_and_searched_without_its_edition_word() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        let db = &owned.pool;
+        let client = reqwest::Client::new();
+        let pacer = AniListPacer::new();
+        let body = r#"{"data":{"Page":{"media":[{"title":{"english":"Berserk","romaji":"Berserk"},"synonyms":[],"format":"MANGA","countryOfOrigin":"JP","startDate":{"year":1989}}]}}}"#;
+        let (url, _) = fake_anilist(200, &[], body).await;
+        assert_eq!(ask_anilist(&client, db, &pacer, &url, "Berserk Deluxe Edition", 1990).await, AniListAnswer::Match { country: "JP".into() });
+        assert_eq!(ask_anilist(&client, db, &pacer, &url, "Berserk", 2003).await, AniListAnswer::NoMatch, "the English edition's year still fails the window");
+        assert_eq!(ask_anilist(&client, db, &pacer, &url, "!!!", 2003).await, AniListAnswer::NoMatch, "nothing to ask");
     }
 
     #[tokio::test]
     async fn detect_manga_short_circuits_on_known_publishers() {
         let client = reqwest::Client::new();
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
         let manga = vec!["viz media".to_string(), "kodansha".to_string()];
         let western = vec!["marvel".to_string(), "dc comics".to_string()];
         // Known manga publisher → true without hitting AniList.
-        assert!(detect_manga(&client, "Any Title", "VIZ Media LLC", 2020, &manga, &western).await);
+        assert!(detect_manga(&client, &owned.pool, "Any Title", "VIZ Media LLC", 2020, &manga, &western).await);
         // Known western publisher → false (AniList bypassed).
-        assert!(!detect_manga(&client, "Any Title", "Marvel Comics", 2020, &manga, &western).await);
+        assert!(!detect_manga(&client, &owned.pool, "Any Title", "Marvel Comics", 2020, &manga, &western).await);
     }
 }

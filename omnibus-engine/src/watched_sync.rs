@@ -472,7 +472,7 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 // instead of landing in the comics library (parity with Node's watched-sync detectManga).
                 if !is_manga {
                     is_manga = crate::manga_detector::detect_manga(
-                        &manga_http, &series_name, &publisher, year, &manga_pubs, &western_pubs,
+                        &manga_http, &db.pool, &series_name, &publisher, year, &manga_pubs, &western_pubs,
                     ).await;
                 }
 

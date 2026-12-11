@@ -5,6 +5,10 @@ vi.mock('@/lib/db', () => ({ prisma: { series: { findMany: mocks.findMany, updat
 vi.mock('@/lib/logger', () => ({ Logger: { log: vi.fn() } }));
 
 import { aniListCountry, ANILIST_GAP_MS, ANILIST_PER_CHUNK, runMangaTypeFillChunk, type AniListAnswer } from '@/lib/manga-type-fill';
+import { aniListPace } from '@/lib/anilist-manga';
+
+// beta.039: the shared AniList question paces itself 2 s apart; these tests ask back to back.
+aniListPace.gapMs = 0;
 
 // beta.036: Series.mangaType is filled for manga series with no work for the admin - the genres and
 // publisher first, then AniList's country of origin, once per series - a chunk at a time.

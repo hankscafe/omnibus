@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { detectManga } from '../../src/lib/manga-detector';
+import { aniListPace, resetAniListTurns } from '../../src/lib/anilist-manga';
+import { Logger } from '../../src/lib/logger';
 
 const fetchMock = vi.fn();
 global.fetch = fetchMock;
@@ -57,7 +59,8 @@ describe('Logic: Manga Detector', () => {
                         { 
                             title: { english: 'Naruto', romaji: 'Naruto' },
                             startDate: { year: 1999 },
-                            format: 'MANGA' 
+                            format: 'MANGA',
+                            countryOfOrigin: 'JP'
                         }
                     ] 
                 } 
@@ -121,5 +124,43 @@ describe('Logic: Manga Detector', () => {
         const result = await detectManga(metadata);
         
         expect(result).toBe(false);
+    });
+});
+
+// v1.4.12-beta.039: AniList's own rules (anilist-manga.ts) and its silence.
+describe('Manga Detector: AniList', () => {
+    const answer = (media: unknown[], status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => ({ data: { Page: { media } } }) });
+
+    beforeEach(() => {
+        fetchMock.mockReset();
+        mocks.findManySettings.mockResolvedValue([]);
+        aniListPace.gapMs = 0;
+        resetAniListTurns();
+    });
+
+    it('a Western publisher never asks AniList, whatever the title', async () => {
+        for (const publisher of ['Marvel Comics', 'DC Comics', 'Image Comics']) {
+            expect(await detectManga({ name: 'Monster', publisher: { name: publisher }, year: 0 })).toBe(false);
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('a light novel or a Western entry of the same name never makes a title manga', async () => {
+        fetchMock.mockResolvedValueOnce(answer([{ title: { english: 'Saga', romaji: 'Saga' }, format: 'MANGA', countryOfOrigin: 'US', startDate: { year: 2012 } }]));
+        expect(await detectManga({ name: 'Saga', publisher: { name: 'Other' }, year: 2012 })).toBe(false);
+        fetchMock.mockResolvedValueOnce(answer([{ title: { english: 'Saga', romaji: 'Saga' }, format: 'NOVEL', countryOfOrigin: 'JP', startDate: { year: 2012 } }]));
+        expect(await detectManga({ name: 'Saga', publisher: { name: 'Other' }, year: 2012 })).toBe(false);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('AniList not answering leaves the title a comic and says so, without throwing', async () => {
+        const log = vi.spyOn(Logger, 'log');
+        fetchMock.mockResolvedValueOnce(answer([], 503));
+        expect(await detectManga({ name: 'Naruto', publisher: { name: '' }, year: 1999 })).toBe(false);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('AniList didn\'t answer for "Naruto" (HTTP 503): left as a comic for now.'), 'warn');
+        fetchMock.mockRejectedValueOnce(new Error('ECONNRESET'));
+        expect(await detectManga({ name: 'Naruto', publisher: { name: '' }, year: 1999 })).toBe(false);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('(no connection)'), 'warn');
+        log.mockRestore();
     });
 });

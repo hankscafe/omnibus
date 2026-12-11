@@ -805,6 +805,28 @@ describe('Cron: BullMQ Worker Router', () => {
         expect(mocks.requestUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'r_live' } }));
     });
 
+    // beta.040: a parked manga list import (no series) is searched again as manga, and the sweep reads the
+    // source it needs to know that.
+    it('re-searches a parked AniList or MyAnimeList list import as manga, and anything else series-less as a comic', async () => {
+        mocks.requestFindMany
+            .mockResolvedValueOnce([]) // Phase 3: UNRELEASED
+            .mockResolvedValueOnce([   // Phase 3b: parked
+                { id: 'r_ani', volumeId: '0', metadataSource: 'ANILIST', activeDownloadName: 'Chainsaw Man v01', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                { id: 'r_mal', volumeId: '0', metadataSource: 'MAL', activeDownloadName: 'Berserk v01', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+                { id: 'r_cv', volumeId: '0', metadataSource: 'COMICVINE', activeDownloadName: 'Saga #61', status: 'NOT_FOUND', retryCount: 0, downloadLink: null },
+            ])
+            .mockResolvedValueOnce([]); // Phase 3c
+        await runMonitor([]);
+
+        type FindArgs = { where?: { status?: { in?: string[] } }; select?: Record<string, boolean> } | undefined;
+        const parkedQuery = (mocks.requestFindMany.mock.calls as unknown as [FindArgs][]).map(c => c[0]).find(a => a?.where?.status?.in?.includes('MANUAL_DDL'));
+        expect(parkedQuery?.select?.metadataSource).toBe(true);
+        const mangaFlag = (id: string) => (mocks.searchAndDownload.mock.calls as unknown as unknown[][]).find(c => c[0] === id)?.[4];
+        expect(mangaFlag('r_ani')).toBe(true);
+        expect(mangaFlag('r_mal')).toBe(true);
+        expect(mangaFlag('r_cv')).toBe(false);
+    });
+
     // A search that found nothing anywhere is NOT_FOUND now; AWAITING_RELEASE is only the dateless park.
     // Both are waiting states, so the parked sweep has to re-search either.
     it('re-searches NOT_FOUND requests on the awaiting cadence too', async () => {

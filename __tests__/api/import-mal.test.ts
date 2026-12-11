@@ -12,7 +12,8 @@ const mocks = vi.hoisted(() => ({
     readingListDeleteMany: vi.fn(),
     readingListCreate: vi.fn().mockResolvedValue({ id: 'list_mal' }),
     issueFindMany: vi.fn().mockResolvedValue([]),
-    readingListItemCreateMany: vi.fn()
+    readingListItemCreateMany: vi.fn(),
+    settingFindUnique: vi.fn()
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -22,7 +23,8 @@ vi.mock('@/lib/db', () => ({
         request: { findFirst: mocks.requestFindFirst, create: mocks.requestCreate },
         readingList: { deleteMany: mocks.readingListDeleteMany, create: mocks.readingListCreate },
         issue: { findMany: mocks.issueFindMany },
-        readingListItem: { createMany: mocks.readingListItemCreateMany }
+        readingListItem: { createMany: mocks.readingListItemCreateMany },
+        systemSetting: { findUnique: mocks.settingFindUnique }
     }
 }));
 
@@ -69,3 +71,53 @@ describe('API Route: MyAnimeList Import', () => {
         );
     });
 });
+
+// v1.4.12-beta.040: the manga-requests switch holds, a novel is never requested, and the requests say MAL.
+describe('API Route: MyAnimeList Import requests only manga, only while manga requests are on', () => {
+    const page = (data: unknown[]) => vi.mocked(global.fetch).mockResolvedValueOnce({
+        ok: true, json: async () => ({ data, pagination: { has_next_page: false } })
+    } as unknown as Response);
+    const importList = async () => (await POST(new Request('http://localhost/api/reading-lists/import-mal', {
+        method: 'POST', body: JSON.stringify({ username: 'testuser', requestMissing: true, isGlobal: false })
+    }))).json();
+
+    beforeEach(() => {
+        mocks.userFindUnique.mockResolvedValue({ role: 'ADMIN', canRequest: true });
+        mocks.seriesFindMany.mockResolvedValue([]);
+        mocks.requestFindFirst.mockResolvedValue(null);
+        mocks.settingFindUnique.mockResolvedValue(null);
+    });
+
+    it('marks its requests as MAL imports and skips novels and light novels', async () => {
+        page([
+            { status: 1, manga: { title: 'Chainsaw Man', type: 'Manga' } },
+            { status: 1, manga: { title: 'Tower of God', type: 'Manhwa' } },
+            { status: 1, manga: { title: 'Overlord', type: 'Light Novel' } },
+            { status: 1, manga: { title: 'Kino no Tabi', type: 'Novel' } },
+        ]);
+
+        const data = await importList();
+
+        expect(mocks.requestCreate).toHaveBeenCalledTimes(2);
+        for (const title of ['Chainsaw Man', 'Tower of God']) {
+            expect(mocks.requestCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ activeDownloadName: title, metadataSource: 'MAL' }) });
+        }
+        expect(data.message).toContain('2 light novels not requested.');
+    });
+
+    it('requests nothing while an admin has switched manga requests off, and says so', async () => {
+        mocks.settingFindUnique.mockResolvedValue({ key: 'manga_requests_enabled', value: 'false' });
+        page([{ status: 1, manga: { title: 'Chainsaw Man', type: 'Manga' } }]);
+
+        const res = await POST(new Request('http://localhost/api/reading-lists/import-mal', {
+            method: 'POST', body: JSON.stringify({ username: 'testuser', requestMissing: true, isGlobal: false })
+        }));
+        const data = await res.json();
+
+        expect(mocks.requestCreate).not.toHaveBeenCalled();
+        expect(processAutomationQueue).not.toHaveBeenCalled();
+        expect(res.status).toBe(404);
+        expect(data.error).toContain('1 missing manga not requested: manga requests are switched off');
+    });
+});
+

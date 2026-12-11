@@ -36,6 +36,9 @@ export interface AdminRequestRow {
     userId: string;
     volumeId: string;
     metadataSource: string;
+    /** beta.040: the request's manga verdict (its series' flag, or a manga list import's), so Interactive
+     *  Search from Request Management searches it as manga (Prowlarr's manga categories, its guards). */
+    isManga: boolean;
     seriesName: string;
     activeDownloadName: string | null;
     seriesPath: string | null;

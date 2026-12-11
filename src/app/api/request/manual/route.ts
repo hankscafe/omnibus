@@ -10,6 +10,7 @@ import { evaluateTrophies } from '@/lib/trophy-evaluator';
 import { Importer } from '@/lib/importer';
 import { getErrorMessage } from '@/lib/utils/error';
 import { detectManga } from '@/lib/manga-detector';
+import { MANGA_REQUESTS_DISABLED, isListImportSource, mangaRequestsEnabled } from '@/lib/request-manga';
 import { DiscordNotifier } from '@/lib/discord';
 import { Mailer } from '@/lib/mailer';
 import { seriesFolderSegments } from '@/lib/utils/naming';
@@ -75,10 +76,23 @@ export async function POST(request: NextRequest) {
         });
     } else {
         // --- CREATE NEW REQUEST ---
+        // beta.040: the request route's manga verdict and switch - the series' own flag when Omnibus has the
+        // series (the scanner's full waterfall), else detection; a manga request is refused while an admin
+        // has switched manga requests off. (A grab for an EXISTING request, above, is never refused.)
+        const safePublisher = publisher || "Unknown";
+        let knownSeries: { isManga: boolean } | null = null;
+        if (cvId && String(cvId) !== '0') {
+            try {
+                knownSeries = await prisma.series.findUnique({ where: { metadataSource_metadataId: { metadataSource: targetMetadataSource, metadataId: cvId.toString() } }, select: { isManga: true } });
+            } catch {
+                knownSeries = null;
+            }
+        }
+        const isManga = knownSeries ? knownSeries.isManga : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year) });
+        if (isManga && !(await mangaRequestsEnabled())) {
+            return NextResponse.json({ error: MANGA_REQUESTS_DISABLED }, { status: 403 });
+        }
         if (type === 'volume' && monitored) {
-            const safePublisher = publisher || "Unknown";
-            const isManga = await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year) });
-            
             const libraries = await prisma.library.findMany();
             let targetLib = isManga 
                 ? libraries.find(l => l.isDefault && l.isManga) || libraries.find(l => l.isManga)
@@ -208,7 +222,7 @@ export async function POST(request: NextRequest) {
 
                 // File manga under its own category/label in the client (manga → second configured category).
                 const mangaSeries = await prisma.series.findFirst({ where: { metadataId: String(cvId), metadataSource: targetMetadataSource }, select: { isManga: true } });
-                await DownloadService.addDownload(client, searchResult.downloadUrl, searchResult.title, searchResult.seedTime || 0, searchResult.seedRatio || 0, mangaSeries?.isManga ?? false);
+                await DownloadService.addDownload(client, searchResult.downloadUrl, searchResult.title, searchResult.seedTime || 0, searchResult.seedRatio || 0, mangaSeries?.isManga ?? isListImportSource(targetMetadataSource));
                 await prisma.request.update({
                   where: { id: targetReqId },
                   data: { downloadLink: trackingHash, indexer: searchResult.indexer }

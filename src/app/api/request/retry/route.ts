@@ -9,6 +9,7 @@ import { Importer } from '@/lib/importer';
 import { omnibusQueue } from '@/lib/queue';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { settleDuplicateOnLink } from '@/lib/request-dedupe';
+import { isListImportSource } from '@/lib/request-manga';
 import { getErrorMessage } from '@/lib/utils/error';
 
 export const dynamic = 'force-dynamic';
@@ -69,7 +70,8 @@ export async function POST(request: NextRequest) {
         const safeTitle = (req.activeDownloadName || "comic").replace(/[<>:"/\\|?*]/g, ' - ').replace(/\s+/g, ' ').trim();
 
         let year = "";
-        let isManga = false;
+        // beta.040: a list import's series-less request is manga (request-manga.ts).
+        let isManga = isListImportSource(req.metadataSource);
         if (req.volumeId && req.volumeId !== "0") {
             const series = await prisma.series.findFirst({ 
                 where: { metadataId: req.volumeId, metadataSource: req.metadataSource || 'COMICVINE' } 

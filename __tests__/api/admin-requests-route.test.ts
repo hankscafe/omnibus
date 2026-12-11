@@ -102,6 +102,25 @@ describe('GET /api/admin/requests', () => {
     const ACTIVE = ['PENDING', 'PENDING_APPROVAL', 'MANUAL_DDL', 'DOWNLOADING', 'STALLED', 'FAILED', 'ERROR', 'NEEDS_REVIEW'];
     const statusesAskedFor = () => (vi.mocked(prisma.request.findMany).mock.calls.at(-1)?.[0] as { where: { status?: { in: string[] } } }).where.status?.in;
 
+    // beta.040: each row carries the request's manga verdict, which Interactive Search passes on.
+    it("gives each request its manga verdict: its series' flag, or a manga list import's", async () => {
+        vi.mocked(prisma.request.findMany).mockResolvedValueOnce([
+            { id: 'a', userId: 'u1', volumeId: '101', metadataSource: 'COMICVINE', activeDownloadName: 'Berserk v01', status: 'NOT_FOUND', createdAt: new Date(), updatedAt: new Date(), user: { username: 'r' } },
+            { id: 'b', userId: 'u1', volumeId: '202', metadataSource: 'COMICVINE', activeDownloadName: 'Saga #61', status: 'NOT_FOUND', createdAt: new Date(), updatedAt: new Date(), user: { username: 'r' } },
+            { id: 'c', userId: 'u1', volumeId: '0', metadataSource: 'ANILIST', activeDownloadName: 'Chainsaw Man', status: 'NOT_FOUND', createdAt: new Date(), updatedAt: new Date(), user: { username: 'r' } },
+            { id: 'd', userId: 'u1', volumeId: '0', metadataSource: 'COMICVINE', activeDownloadName: 'Mystery #1', status: 'NOT_FOUND', createdAt: new Date(), updatedAt: new Date(), user: { username: 'r' } },
+        ] as any);
+        vi.mocked(prisma.series.findMany).mockResolvedValueOnce([
+            { metadataId: '101', metadataSource: 'COMICVINE', name: 'Berserk', year: 2003, folderPath: '/m/Berserk', isManga: true },
+            { metadataId: '202', metadataSource: 'COMICVINE', name: 'Saga', year: 2012, folderPath: '/c/Saga', isManga: false },
+        ] as any);
+
+        const rows = await (await GET(new Request('http://localhost/api/admin/requests'))).json();
+
+        expect(Object.fromEntries(rows.map((r: { id: string; isManga: boolean }) => [r.id, r.isManga]))).toEqual({ a: true, b: false, c: true, d: false });
+        expect(vi.mocked(prisma.series.findMany).mock.calls.at(-1)?.[0]).toMatchObject({ select: expect.objectContaining({ isManga: true }) });
+    });
+
     it('lists the active requests alone when asked for those', async () => {
         await GET(new Request('http://localhost/api/admin/requests?activeOnly=true'));
 

@@ -4,6 +4,7 @@ import { prisma } from './db';
 import { Logger } from './logger';
 import { SystemNotifier } from './notifications'; 
 import { Mailer } from './mailer';
+import { requestIsManga } from './request-manga';
 import { apiClient as axios } from '@/lib/api-client';
 import { isReleasedYet } from '@/lib/utils';
 import { searchAndDownload, waitForSearchSlot } from '@/lib/automation';
@@ -1199,7 +1200,7 @@ export function initWorker() {
                             updatedAt: { lt: awaitingCutoff },
                             OR: [{ snoozedUntil: null }, { snoozedUntil: { lt: nowTs } }]
                         },
-                        select: { id: true, volumeId: true, activeDownloadName: true, issueNumber: true, isAnnual: true, attachedVolumeId: true, status: true, retryCount: true, downloadLink: true }
+                        select: { id: true, volumeId: true, metadataSource: true, activeDownloadName: true, issueNumber: true, isAnnual: true, attachedVolumeId: true, status: true, retryCount: true, downloadLink: true }
                     })).filter(r =>
                         r.status !== 'STALLED'
                         || (r.retryCount || 0) >= 3
@@ -1228,7 +1229,7 @@ export function initWorker() {
                         }
                         // Reset retryCount so a fresh find gets the cron's full download-retry budget.
                         await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, holdCount: 0, progress: 0 } });
-                        searchAndDownload(req.id, req.activeDownloadName || "", searchYear, s?.publisher || "Unknown", s?.isManga || false, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
+                        searchAndDownload(req.id, req.activeDownloadName || "", searchYear, s?.publisher || "Unknown", requestIsManga(req, s), false, JOB_PRIORITY.BACKGROUND).catch(() => {});
                         parkedRetried++;
                     }
                     if (parkedRetried > 0) details += `[PARKED] Re-searched ${parkedRetried} parked request(s) (awaiting/manual/dead-stalled) after ${awaitingRetryDays}d.\n`;

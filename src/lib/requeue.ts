@@ -13,6 +13,7 @@ import { Logger } from '@/lib/logger';
 import { JOB_PRIORITY } from '@/lib/job-priority';
 import { issueNumberOf } from '@/lib/request-dedupe';
 import { laneLabel } from '@/lib/request-lane';
+import { requestIsManga } from '@/lib/request-manga';
 import { getErrorMessage } from '@/lib/utils/error';
 
 const MAX_RETRIES = 3;
@@ -23,6 +24,7 @@ type RequeueableRequest = {
     failedLinks?: string | null;
     downloadLink: string | null;
     volumeId: string | null;
+    metadataSource?: string | null;
     activeDownloadName: string | null;
     name?: string | null;
     issueNumber?: string | null;
@@ -88,7 +90,7 @@ export async function requeueWithNextRelease(
     // title, which needn't carry a "#" - its stored number first (#240), and its lane (15D).
     const { searchAndDownload } = await import('@/lib/automation');
     const series = req.volumeId && req.volumeId !== '0'
-        ? await prisma.series.findFirst({ where: { metadataId: req.volumeId } })
+        ? await prisma.series.findFirst({ where: { metadataId: req.volumeId, ...(req.metadataSource ? { metadataSource: req.metadataSource } : {}) } })
         : null;
 
     let searchYear = series?.year?.toString() || '';
@@ -106,7 +108,7 @@ export async function requeueWithNextRelease(
 
     // Someone is still waiting on this request, so the re-search goes ahead of the Series Monitor's
     // own searches - but behind a fresh single ask (job-priority.ts).
-    const search = searchAndDownload(req.id, searchName, searchYear, series?.publisher || 'Unknown', series?.isManga || false, false, JOB_PRIORITY.BULK);
+    const search = searchAndDownload(req.id, searchName, searchYear, series?.publisher || 'Unknown', requestIsManga(req, series), false, JOB_PRIORITY.BULK);
     if (opts.byAdmin) {
         // The admin's answer never waits on the queue: with Redis down BullMQ retries for minutes (#198).
         search.catch(e => Logger.log(`[Requeue] Couldn't queue the search for "${label}": ${getErrorMessage(e)}`, 'error'));

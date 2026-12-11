@@ -76,6 +76,26 @@ describe('requeueWithNextRelease', () => {
         expect(mocks.searchAndDownload).toHaveBeenCalledWith('r2', 'Invincible Compendium', '2018', 'Unknown', false, false, JOB_PRIORITY.BULK);
     });
 
+    // beta.040: a manga list import's request (no series) is searched again as manga, and a request with
+    // a volume finds its series by its provider too.
+    it.each(['ANILIST', 'MAL'])('searches a %s list import again as manga', async (metadataSource) => {
+        await requeueWithNextRelease(
+            { id: 'r3', retryCount: 0, failedLinks: null, downloadLink: 'abc', volumeId: '0', metadataSource, activeDownloadName: 'Chainsaw Man v01.cbz', name: 'Chainsaw Man' },
+            { title: null },
+        );
+        expect(mocks.searchAndDownload).toHaveBeenCalledWith('r3', 'Chainsaw Man', '', 'Unknown', true, false, JOB_PRIORITY.BULK);
+    });
+
+    it("finds the request's series by its provider as well as its id", async () => {
+        mocks.findFirstSeries.mockResolvedValue({ name: 'X-Men', year: 2024, publisher: 'Marvel', isManga: false });
+        await requeueWithNextRelease(
+            { id: 'r1', retryCount: 0, failedLinks: null, downloadLink: 'x', volumeId: '77', metadataSource: 'METRON', activeDownloadName: 'X-Men #38.cbz' },
+            { title: null },
+        );
+        expect(mocks.findFirstSeries).toHaveBeenCalledWith({ where: { metadataId: '77', metadataSource: 'METRON' } });
+        expect(mocks.searchAndDownload).toHaveBeenCalledWith('r1', 'X-Men #38', '2024', 'Marvel', false, false, JOB_PRIORITY.BULK);
+    });
+
     it('after three tries the request is parked STALLED and nothing is searched', async () => {
         const outcome = await requeueWithNextRelease(
             { id: 'r3', retryCount: 3, failedLinks: '[]', downloadLink: 'https://dl.example/y.cbz', volumeId: 'cv_1', activeDownloadName: 'Y.cbz' },

@@ -14,6 +14,7 @@ import { getToken } from 'next-auth/jwt';
 import { detectManga } from '@/lib/manga-detector';
 import { searchAndDownload } from '@/lib/automation';
 import { JOB_PRIORITY } from '@/lib/job-priority';
+import { providerSeriesFacts } from '@/lib/provider-series';
 
 vi.mock('next-auth/jwt', () => ({ getToken: vi.fn() }));
 vi.mock('@/lib/automation', () => ({
@@ -23,6 +24,7 @@ vi.mock('@/lib/automation', () => ({
 vi.mock('@/lib/trophy-evaluator', () => ({ evaluateTrophies: vi.fn().mockResolvedValue(true) }));
 vi.mock('@/lib/manga-detector', () => ({ detectManga: vi.fn().mockResolvedValue(false) }));
 vi.mock('@/lib/metadata-fetcher', () => ({ syncSeriesMetadata: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('@/lib/provider-series', () => ({ providerSeriesFacts: vi.fn().mockResolvedValue(null) }));
 
 vi.mock('@/lib/db', () => ({
     prisma: {
@@ -207,3 +209,59 @@ describe('API: approving one issue of a series batch is a bulk ask (PATCH)', () 
         expect(searchAndDownload).toHaveBeenCalledWith('req-3', 'Saga #3', '2012', 'Image', false, false, JOB_PRIORITY.BULK);
     });
 });
+
+// v1.4.12-beta.040: an approval with no Series row decides by the SERIES name and the provider's facts,
+// finds the series by its provider too, and a manga list import's request is manga.
+describe('API: request approval without a Series row (PATCH, beta.040)', () => {
+    const approve = () => PATCH(new NextRequest('http://localhost/api/request', { method: 'PATCH', body: JSON.stringify({ id: 'req-9', status: 'PENDING' }) }));
+    const request = (over: Record<string, unknown>) => (prisma.request.findUnique as any).mockResolvedValue({
+        id: 'req-9', userId: 'user-1', volumeId: '555', metadataSource: 'COMICVINE', activeDownloadName: 'Naruto #700', downloadLink: null,
+        createdAt: new Date(), user: { username: 'reader', email: null }, ...over,
+    });
+
+    beforeEach(() => {
+        (getToken as any).mockResolvedValue({ id: 'admin-1', role: 'ADMIN', name: 'Admin' });
+        (prisma.systemSetting.findUnique as any).mockImplementation(settingsByKey());
+        (prisma.request.update as any).mockResolvedValue({});
+        (prisma.request.count as any).mockResolvedValue(0);
+        (prisma.series.findFirst as any).mockResolvedValue(null);
+        (providerSeriesFacts as any).mockResolvedValue(null);
+    });
+
+    it("finds the request's series by its provider as well as its id", async () => {
+        request({ metadataSource: 'METRON' });
+        await approve();
+        expect(prisma.series.findFirst).toHaveBeenCalledWith({ where: { metadataId: '555', metadataSource: 'METRON' } });
+    });
+
+    it("asks with the series' name and the provider's publisher and start year, not the issue's name", async () => {
+        request({});
+        (providerSeriesFacts as any).mockResolvedValue({ publisher: 'VIZ Media', year: 2003 });
+        (detectManga as any).mockResolvedValue(true);
+
+        expect((await approve()).status).toBe(200);
+
+        expect(providerSeriesFacts).toHaveBeenCalledWith('COMICVINE', '555');
+        expect(detectManga).toHaveBeenCalledWith({ name: 'Naruto', publisher: { name: 'VIZ Media' }, year: 2003 });
+        expect(searchAndDownload).toHaveBeenCalledWith('req-9', 'Naruto #700', '', '', true, false, JOB_PRIORITY.REQUESTED);
+    });
+
+    it("never asks the provider about a request with no volume", async () => {
+        request({ volumeId: '0', activeDownloadName: 'Mystery Book #1' });
+        await approve();
+        expect(providerSeriesFacts).not.toHaveBeenCalled();
+        expect(detectManga).toHaveBeenCalledWith({ name: 'Mystery Book', publisher: { name: '' }, year: 0 });
+    });
+
+    it('takes an AniList or MyAnimeList list import as manga without detecting', async () => {
+        for (const source of ['ANILIST', 'MAL']) {
+            vi.mocked(searchAndDownload).mockClear();
+            request({ volumeId: '0', metadataSource: source, activeDownloadName: 'Chainsaw Man' });
+            await approve();
+            expect(searchAndDownload).toHaveBeenCalledWith('req-9', 'Chainsaw Man', '', '', true, false, JOB_PRIORITY.REQUESTED);
+        }
+        expect(detectManga).not.toHaveBeenCalled();
+        expect(providerSeriesFacts).not.toHaveBeenCalled();
+    });
+});
+

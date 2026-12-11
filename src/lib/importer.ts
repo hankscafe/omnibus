@@ -8,6 +8,7 @@ import { resolveRemotePath } from './utils/path-resolver';
 import { SystemNotifier } from './notifications';
 import { arrivalStamp } from './file-added';
 import { detectManga } from './manga-detector';
+import { isListImportSource } from './request-manga';
 import AdmZip from 'adm-zip';
 import { isSameIssue, extractIssueNumber, describeFilenameNumber, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 import { issueNumberOf } from '@/lib/request-dedupe';
@@ -822,14 +823,20 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             });
             const data = cvRes.data.results;
             if (data) {
+                // beta.040: the series' manga flag, decided from the same facts the request route used
+                // (the provider's name, publisher and year, plus the file's ComicInfo) - before, it was
+                // created without one, so a manga requested before its series existed filed as a comic.
+                const year = parseInt(data.start_year) || 0;
+                const prefetchManga = await detectManga({ name: data.name, publisher: { name: data.publisher?.name || '' }, year }, actualSourceFile);
                 series = await prisma.series.create({
                     data: {
                         metadataId: data.id.toString(),
                         metadataSource: 'COMICVINE',
                         matchState: 'MATCHED',
                         name: data.name,
-                        year: parseInt(data.start_year) || 0,
+                        year,
                         publisher: data.publisher?.name || "Other",
+                        isManga: prefetchManga,
                         folderPath: "" 
                     }
                 });
@@ -847,6 +854,8 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             const metron = new MetronProvider({ pace: 'background' });
             const details = await metron.getSeriesDetails(req.volumeId);
             if (details) {
+                // beta.040: the series' manga flag, as for ComicVine above.
+                const prefetchManga = await detectManga({ name: details.name, publisher: { name: details.publisher || '' }, year: details.year || 0 }, actualSourceFile);
                 series = await prisma.series.create({
                     data: {
                         metadataId: details.sourceId,
@@ -855,6 +864,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                         name: details.name,
                         year: details.year || 0,
                         publisher: details.publisher || "Other",
+                        isManga: prefetchManga,
                         folderPath: "" 
                     }
                 });
@@ -875,6 +885,9 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
 
     if (series) {
         isManga = (series as any).isManga || false;
+    } else if (isListImportSource(req.metadataSource)) {
+        // beta.040: an AniList / MyAnimeList list import - everything on those lists is manga.
+        isManga = true;
     } else {
         const seriesYearMatch = (req.activeDownloadName || path.basename(sourcePath)).match(/\((\d{4})\)/);
         const detectedYear = seriesYearMatch ? parseInt(seriesYearMatch[1]) : 0;

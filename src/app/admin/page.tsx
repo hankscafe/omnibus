@@ -1320,7 +1320,8 @@ const mappedRequests = requests.map(req => {
             publisher: "Unknown",
             image: interactiveSearchReq.imageUrl || "",
             type: "issue",
-            metadataSource: interactiveSearchReq.metadataSource || 'COMICVINE' // <-- FIX THIS
+            metadataSource: interactiveSearchReq.metadataSource || 'COMICVINE',
+            isManga: interactiveSearchReq.isManga // beta.040: a manga request is searched as manga
           }}
           requestId={interactiveSearchReq.id}
         />

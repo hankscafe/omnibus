@@ -24,7 +24,7 @@ const PROVIDERS = ['COMICVINE', 'METRON'];
 /** The provider's own publisher and start year, for a search result that lacked them (a Metron list
  *  row can carry no publisher) — the folder is filed by them. One call, as match-series makes it;
  *  null on any failure, and the search result's values stand. */
-async function providerFacts(source: string, id: string): Promise<{ publisher: string; year: number } | null> {
+export async function providerSeriesFacts(source: string, id: string): Promise<{ publisher: string; year: number } | null> {
     try {
         if (source === 'METRON') {
             const d = await new MetronProvider().getSeriesDetails(id);
@@ -73,7 +73,7 @@ export async function findOrCreateProviderSeries(ref: ProviderSeriesRef): Promis
     let publisherRaw = String(ref?.publisher ?? '').trim();
     if (!name) return { error: 'The picked series has no name.', status: 400 };
     if (!publisherRaw || publisherRaw === 'Unknown' || publisherRaw === 'Other' || !year) {
-        const facts = await providerFacts(metadataSource, metadataId);
+        const facts = await providerSeriesFacts(metadataSource, metadataId);
         if (facts?.publisher && (!publisherRaw || publisherRaw === 'Unknown' || publisherRaw === 'Other')) publisherRaw = facts.publisher;
         if (facts?.year && !year) year = facts.year;
     }

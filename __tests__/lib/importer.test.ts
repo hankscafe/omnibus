@@ -48,6 +48,9 @@ const mocks = vi.hoisted(() => ({
     // beta.023: where a file goes without replacing one (its own real-fs tests live in
     // unique-path.test.ts) - the name is free by default.
     resolveUniquePathSync: vi.fn(),
+    createSeries: vi.fn(),
+    cachedCvGet: vi.fn(),
+    metronSeriesDetails: vi.fn(),
 }));
 
 // 2. Deeply Mock Dependencies to save RAM and prevent OOM crashes
@@ -56,7 +59,7 @@ vi.mock('@/lib/db', () => ({
         request: { findUnique: mocks.findUniqueRequest, update: mocks.updateRequest, updateMany: mocks.updateManyRequest, findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(0) },
         systemSetting: { findMany: mocks.findManySettings, findUnique: vi.fn().mockResolvedValue(null) },
         library: { findMany: mocks.findManyLibraries },
-        series: { findFirst: mocks.findFirstSeries, upsert: mocks.upsertSeries, update: mocks.updateSeries },
+        series: { findFirst: mocks.findFirstSeries, upsert: mocks.upsertSeries, update: mocks.updateSeries, create: mocks.createSeries },
         issue: { create: mocks.createIssue, findFirst: vi.fn(), update: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
         downloadClient: { findFirst: mocks.findFirstClient },
         attachedVolume: { findMany: vi.fn().mockResolvedValue([]) },
@@ -114,6 +117,8 @@ vi.mock('@/lib/download-clients', () => ({ DownloadService: { getAllActiveDownlo
 
 // Prevent heavy libraries from loading
 vi.mock('@/lib/manga-detector', () => ({ detectManga: mocks.detectManga }));
+vi.mock('@/lib/metadata/metadata-cache', () => ({ cachedCvGet: mocks.cachedCvGet }));
+vi.mock('@/lib/metadata/providers/metron', () => ({ MetronProvider: class { getSeriesDetails = mocks.metronSeriesDetails; } }));
 vi.mock('@/lib/metadata-extractor', () => ({ parseComicInfo: mocks.parseComicInfo }));
 vi.mock('@/lib/converter', () => ({ convertCbrToCbz: mocks.convertCbrToCbz }));
 vi.mock('@/lib/metadata-fetcher', () => ({ syncSeriesMetadata: mocks.syncSeriesMetadata }));
@@ -1316,6 +1321,94 @@ describe('File System: Importer Engine', () => {
             expect(statuses).not.toContain('STALLED');
             expect(notifierSendAlert.mock.calls.map((c: any[]) => c[0])).not.toContain('download_failed');
             expect(result).toBe(true);
+        });
+    });
+
+    // beta.040: the manga verdict survives a request whose series isn't in the library yet. The importer's
+    // pre-fetch creates the series with the flag the request route would have given it (the provider's
+    // name, publisher and year), and a manga list import's series-less request is manga.
+    describe('beta.040: a request whose series is not in the library yet', () => {
+        const LIBS = [
+            { id: 'lib_1', path: '/library/comics', isManga: false, isDefault: true },
+            { id: 'lib_m', path: '/library/manga', isManga: true, isDefault: true },
+        ];
+        // Where the download was filed (copied or moved), with forward slashes.
+        const movedTo = () => ([...vi.mocked(fs.move).mock.calls, ...vi.mocked(fs.copy).mock.calls] as any[]).map(c => String(c[1]).replace(/\\/g, '/'));
+
+        beforeEach(() => {
+            mocks.findManyLibraries.mockResolvedValue(LIBS);
+            mocks.findFirstSeries.mockReset();
+            mocks.findFirstSeries.mockResolvedValue(null);
+            mocks.createSeries.mockReset();
+            mocks.createSeries.mockImplementation(async ({ data }: any) => ({ id: 'series_new', folderPath: '', libraryId: null, ...data }));
+            mocks.detectManga.mockReset();
+            mocks.detectManga.mockResolvedValue(false);
+            vi.mocked(fs.move).mockClear();
+            vi.mocked(fs.copy).mockClear();
+        });
+        afterEach(() => {
+            mocks.findFirstSeries.mockReset();
+            mocks.detectManga.mockReset();
+            mocks.detectManga.mockResolvedValue(false);
+        });
+
+        it.each([
+            { publisher: 'VIZ Media', manga: true, library: '/library/manga/' },
+            { publisher: 'DC Comics', manga: false, library: '/library/comics/' },
+        ])("a ComicVine request: the new series is $publisher's verdict, decided from the provider's facts", async ({ publisher, manga, library }) => {
+            mocks.findManySettings.mockResolvedValue([
+                { key: 'download_path', value: '/downloads' },
+                { key: 'folder_naming_pattern', value: '{Publisher}/{Series} ({Year})' },
+                { key: 'file_naming_pattern', value: '{Series} #{Issue}' },
+                { key: 'cv_api_key', value: 'cv-test-key' },
+            ]);
+            mocks.cachedCvGet.mockResolvedValueOnce({ data: { results: { id: 4050, name: 'Kaiju', start_year: '2021', publisher: { name: publisher } } } });
+            mocks.detectManga.mockResolvedValueOnce(manga);
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: '4050', metadataSource: 'COMICVINE', createdAt: new Date(), activeDownloadName: 'Kaiju 001.cbz', issueNumber: '1',
+            });
+
+            await Importer.importRequest('req_1');
+
+            expect(mocks.detectManga).toHaveBeenCalledTimes(1);
+            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: publisher }, year: 2021 }, expect.any(String));
+            expect(mocks.createSeries).toHaveBeenCalledWith({ data: expect.objectContaining({ metadataId: '4050', metadataSource: 'COMICVINE', isManga: manga }) });
+            expect(movedTo().some(d => d.startsWith(library))).toBe(true);
+        });
+
+        it("a Metron request: the new series is the provider's verdict too", async () => {
+            mocks.metronSeriesDetails.mockResolvedValueOnce({ sourceId: '77', name: 'Kaiju', year: 2021, publisher: 'VIZ Media' });
+            mocks.detectManga.mockResolvedValueOnce(true);
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: '77', metadataSource: 'METRON', createdAt: new Date(), activeDownloadName: 'Kaiju 001.cbz', issueNumber: '1',
+            });
+
+            await Importer.importRequest('req_1');
+
+            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: 'VIZ Media' }, year: 2021 }, expect.any(String));
+            expect(mocks.createSeries).toHaveBeenCalledWith({ data: expect.objectContaining({ metadataSource: 'METRON', isManga: true }) });
+        });
+
+        it.each(['ANILIST', 'MAL'])('a %s list import is manga without detecting, and lands in the manga library', async (source) => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: '0', metadataSource: source, createdAt: new Date(), activeDownloadName: 'Chainsaw Man v01.cbz',
+            });
+
+            await Importer.importRequest('req_1');
+
+            expect(mocks.detectManga).not.toHaveBeenCalled();
+            expect(movedTo().some(d => d.startsWith('/library/manga/'))).toBe(true);
+        });
+
+        it('a series-less request from anywhere else is still detected, as before', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', volumeId: '0', metadataSource: 'COMICVINE', createdAt: new Date(), activeDownloadName: 'Mystery Book 001.cbz',
+            });
+
+            await Importer.importRequest('req_1');
+
+            expect(mocks.detectManga).toHaveBeenCalledTimes(1);
+            expect(movedTo().some(d => d.startsWith('/library/comics/'))).toBe(true);
         });
     });
 

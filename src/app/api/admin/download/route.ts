@@ -7,6 +7,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { AuditLogger } from '@/lib/audit-logger';
 import { settleDuplicateOnLink } from '@/lib/request-dedupe';
+import { requestIsManga } from '@/lib/request-manga';
 
 export async function POST(req: Request) {
   try {
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
     const dlSeries = dlReq ? await prisma.series.findFirst({ where: { metadataId: dlReq.volumeId, metadataSource: dlReq.metadataSource }, select: { isManga: true } }) : null;
 
     // Send the link to the unified DownloadService
-    await DownloadService.addDownload(client, urlToDownload, title, 0, 0, dlSeries?.isManga ?? false);
+    await DownloadService.addDownload(client, urlToDownload, title, 0, 0, dlReq ? requestIsManga(dlReq, dlSeries) : false);
 
     await prisma.request.update({
       where: { id: requestId },

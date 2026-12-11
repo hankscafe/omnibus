@@ -7,6 +7,7 @@ import { Logger } from '@/lib/logger';
 import { processAutomationQueue } from '@/lib/automation';
 import { JOB_PRIORITY } from '@/lib/job-priority';
 import { getErrorMessage } from '@/lib/utils/error';
+import { mangaRequestsEnabled } from '@/lib/request-manga';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,6 +34,7 @@ export async function POST(request: Request) {
                         entries {
                             media {
                                 title { romaji english }
+                                format
                                 startDate { year }
                                 coverImage { large }
                             }
@@ -64,6 +66,10 @@ export async function POST(request: Request) {
         let listsCreated = 0;
         let totalMatchedSeries = 0;
         let missingRequested = 0;
+        // beta.040: the manga-requests switch holds here too, and a light novel is never requested as manga.
+        const mangaRequestsOn = requestMissing && mayRequest ? await mangaRequestsEnabled() : true;
+        let skippedNovels = 0;
+        let skippedByGate = 0;
         const automationQueue: any[] = [];
 
         for (const list of lists) {
@@ -89,6 +95,11 @@ export async function POST(request: Request) {
                 if (match) {
                     Logger.log(`[AniList Import Debug] SUCCESS -> Matched AniList "${displayTitle}" to local database series [ID: ${match.id}] ("${match.name}")`, 'debug');
                     matchedSeriesIds.add(match.id);
+                } else if (requestMissing && mayRequest && displayTitle && entry.media?.format === 'NOVEL') {
+                    Logger.log(`[AniList Import] "${displayTitle}" is a light novel: not requested.`, 'debug');
+                    skippedNovels++;
+                } else if (requestMissing && mayRequest && displayTitle && !mangaRequestsOn) {
+                    skippedByGate++;
                 } else if (requestMissing && mayRequest && displayTitle) {
                     Logger.log(`[AniList Import Debug] FAILED -> No local match found for "${displayTitle}". Auto-requesting...`, 'debug');
                     const existingReq = await prisma.request.findFirst({
@@ -98,7 +109,8 @@ export async function POST(request: Request) {
                     if (!existingReq) {
                         const newReq = await prisma.request.create({
                             data: {
-                                userId: userId, volumeId: "0", status: 'PENDING',
+                                // 'ANILIST': the importer, retries and re-searches know it is manga (request-manga.ts).
+                                userId: userId, volumeId: "0", metadataSource: 'ANILIST', status: 'PENDING',
                                 activeDownloadName: displayTitle, imageUrl: entry.media?.coverImage?.large || ""
                             }
                         });
@@ -164,13 +176,19 @@ export async function POST(request: Request) {
         // An import is a bulk ask (job-priority.ts): ahead of the Series Monitor, behind a single request.
         if (automationQueue.length > 0) processAutomationQueue(automationQueue, JOB_PRIORITY.BULK).catch(() => {});
 
+        // beta.040: what wasn't requested, and why (light novels; manga requests switched off).
+        const notRequested = [
+            skippedNovels > 0 ? `${skippedNovels} light novel${skippedNovels === 1 ? '' : 's'} not requested.` : '',
+            skippedByGate > 0 ? `${skippedByGate} missing manga not requested: manga requests are switched off (Settings → Filters).` : '',
+        ].filter(Boolean).join(' ');
+
         if (totalMatchedSeries === 0 && missingRequested === 0) {
-            return NextResponse.json({ error: "Found AniList account, but none of the manga matched your server." }, { status: 404 });
+            return NextResponse.json({ error: `Found AniList account, but none of the manga matched your server.${notRequested ? ` ${notRequested}` : ''}` }, { status: 404 });
         }
 
         return NextResponse.json({ 
             success: true, 
-            message: `Synced ${totalMatchedSeries} manga across ${listsCreated} reading lists! ${missingRequested > 0 ? `Queued ${missingRequested} missing manga.` : ''}` 
+            message: `Synced ${totalMatchedSeries} manga across ${listsCreated} reading lists! ${missingRequested > 0 ? `Queued ${missingRequested} missing manga.` : ''}${notRequested ? ` ${notRequested}` : ''}`.trim()
         });
 
     } catch (error: unknown) {

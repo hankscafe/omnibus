@@ -193,6 +193,26 @@ describe('API Route: Request Retry (engine recovery search)', () => {
         });
     });
 
+    // beta.040: a manga list import's request (no series) is searched as manga; any other series-less
+    // request isn't, and a request with a series takes the series' flag.
+    it.each([
+        { metadataSource: 'ANILIST', volumeId: '0', series: null, manga: true },
+        { metadataSource: 'MAL', volumeId: '0', series: null, manga: true },
+        { metadataSource: 'COMICVINE', volumeId: '0', series: null, manga: false },
+        { metadataSource: 'COMICVINE', volumeId: '555', series: { year: 2016, isManga: false }, manga: false },
+        { metadataSource: 'COMICVINE', volumeId: '555', series: { year: 2018, isManga: true }, manga: true },
+    ])('asks the engine to search a $metadataSource request (volume $volumeId) as manga: $manga', async ({ metadataSource, volumeId, series, manga }) => {
+        mocks.requestFindUnique.mockResolvedValue({
+            id: 'req_1', userId: 'user_1', activeDownloadName: 'Chainsaw Man v01', volumeId, metadataSource, failedLinks: '[]', downloadLink: null
+        });
+        mocks.seriesFindFirst.mockResolvedValue(series);
+        mocks.fetch.mockResolvedValue({ ok: true, json: async () => ({ success: false }) });
+
+        await retryRequest();
+
+        expect(JSON.parse(mocks.fetch.mock.calls[0][1].body).is_manga).toBe(manga);
+    });
+
     it('returns the lost-link error when the engine is unreachable', async () => {
         const res = await retryRequest();
         expect(res.status).toBe(400);

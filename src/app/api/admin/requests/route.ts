@@ -14,6 +14,7 @@ import { WAITING_STATUSES } from '@/lib/request-status';
 import { requestedIssueRows } from '@/lib/requested-release';
 import { requeueWithNextRelease } from '@/lib/requeue';
 import type { AdminRequestRow } from '@/types/api/admin';
+import { requestIsManga } from '@/lib/request-manga';
 
 export const dynamic = 'force-dynamic';
 
@@ -44,7 +45,7 @@ export async function GET(request: Request) {
     // (metadataSource, metadataId) so the per-request lookup is O(1) instead of O(requests × series).
     const seriesList = await prisma.series.findMany({
         where: { metadataId: { in: volumeIds } },
-        select: { metadataId: true, metadataSource: true, name: true, year: true, folderPath: true }
+        select: { metadataId: true, metadataSource: true, name: true, year: true, folderPath: true, isManga: true }
     });
     const seriesMap = new Map(seriesList.map(s => [`${s.metadataSource}:${s.metadataId}`, s]));
     // The release date an UNRELEASED request waits for: the one the Series Monitor moves it on by.
@@ -63,6 +64,7 @@ export async function GET(request: Request) {
         userId: req.userId,
         volumeId: req.volumeId,
         metadataSource: req.metadataSource || 'COMICVINE',
+        isManga: requestIsManga(req, series),
         seriesName: req.activeDownloadName || (series ? `${series.name}${issueNumberStr} (${series.year})` : `Volume ${req.volumeId}`), 
         activeDownloadName: req.activeDownloadName,
         seriesPath: series?.folderPath || null,

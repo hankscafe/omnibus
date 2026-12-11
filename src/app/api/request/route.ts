@@ -7,6 +7,8 @@ import { Logger } from '@/lib/logger';
 import { SystemNotifier } from '@/lib/notifications';
 import { evaluateTrophies } from '@/lib/trophy-evaluator'; 
 import { detectManga } from '@/lib/manga-detector'; 
+import { MANGA_REQUESTS_DISABLED, isListImportSource, mangaRequestsEnabled, seriesNameOfRequest } from '@/lib/request-manga';
+import { providerSeriesFacts } from '@/lib/provider-series';
 import { isReleasedYet } from '@/lib/utils';
 import { searchAndDownload, processAutomationQueue } from '@/lib/automation';
 import { JOB_PRIORITY } from '@/lib/job-priority';
@@ -254,11 +256,8 @@ export async function POST(request: NextRequest) {
         ? existingSeries.isManga
         : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year) });
 
-    if (isManga) {
-        const mangaGate = await prisma.systemSetting.findUnique({ where: { key: 'manga_requests_enabled' } });
-        if (mangaGate?.value === 'false') {
-            return NextResponse.json({ error: 'Manga requests are disabled by the administrator (Settings → Filters).' }, { status: 403 });
-        }
+    if (isManga && !(await mangaRequestsEnabled())) {
+        return NextResponse.json({ error: MANGA_REQUESTS_DISABLED }, { status: 403 });
     }
     const libraryTypeFolder = isManga ? 'Manga' : 'Comics';
 
@@ -609,7 +608,8 @@ export async function PATCH(request: NextRequest) {
       let seriesIsManga: boolean | null = null;
 
       if (reqRecord.volumeId && reqRecord.volumeId !== "0") {
-         const series = await prisma.series.findFirst({ where: { metadataId: reqRecord.volumeId } });
+         // beta.040: by the request's provider too - a ComicVine and a Metron series can share an id.
+         const series = await prisma.series.findFirst({ where: { metadataId: reqRecord.volumeId, metadataSource: reqRecord.metadataSource || 'COMICVINE' } });
          if (series) {
              year = series.year.toString();
              publisher = series.publisher || "Unknown";
@@ -676,11 +676,21 @@ export async function PATCH(request: NextRequest) {
           }).catch(() => {});
       }
 
-      // The Series row (upserted at request time with the full-precedence verdict) is authoritative;
-      // re-detection here only has name+publisher and is the fallback for series-less requests.
-      const isManga = seriesIsManga !== null
-          ? seriesIsManga
-          : await detectManga({ name: searchName, publisher: { name: publisher } });
+      // The Series row (upserted at request time with the full-precedence verdict) is authoritative.
+      // Without one (beta.040): a manga list import's request is manga; anything else is detected by its
+      // SERIES name ("Naruto", not "Naruto #700" - AniList never matches the issue's name) with the
+      // provider's publisher and start year when the request has a volume id.
+      let isManga: boolean;
+      if (seriesIsManga !== null) {
+          isManga = seriesIsManga;
+      } else if (isListImportSource(reqRecord.metadataSource)) {
+          isManga = true;
+      } else {
+          const facts = reqRecord.volumeId && reqRecord.volumeId !== "0"
+              ? await providerSeriesFacts(reqRecord.metadataSource || 'COMICVINE', reqRecord.volumeId)
+              : null;
+          isManga = await detectManga({ name: seriesNameOfRequest(searchName), publisher: { name: facts?.publisher || publisher }, year: facts?.year || 0 });
+      }
 
       searchAndDownload(id, searchName, year, publisher, isManga, skipIndexers, approvedInBatch ? JOB_PRIORITY.BULK : JOB_PRIORITY.REQUESTED).catch(e => Logger.log(getErrorMessage(e), 'error'));
     }

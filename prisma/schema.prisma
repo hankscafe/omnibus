@@ -470,6 +470,27 @@ model SeriesCredit {
 
 // A user's "not interested" on a library-aware recommendation (Beta B). Per user — the shelf is
 // library-level, the dismissal is personal — and permanent for that provider volume until undone.
+// v1.4.12-beta.042: what Omnibus decided about a provider volume being manga - for volumes in the library
+// and outside it (Discover, For You, requests), so a verdict is worked out once and kept. Written by the
+// manga detector whenever it runs with a provider id (src/lib/manga-verdict.ts); read from beta.044 on.
+//   verdict  MANGA | COMIC | UNKNOWN (AniList didn't answer, or knew nothing: a later beta asks again)
+//   source   who decided: ADMIN | PUBLISHER | CONCEPT | WESTERN | COMICINFO | ANILIST | MANGAUPDATES | SERIES
+// An ADMIN row is never replaced by anything automatic, and a decided row never goes back to UNKNOWN.
+// Only the verdict and its evidence are kept - never AniList's data (its terms forbid storing it).
+// Strings only, so the engine can read it (the Any-driver rule: no raw DateTime or BOOLEAN in a SELECT).
+model MangaVerdict {
+  id             String   @id @default(cuid())
+  metadataSource String   // COMICVINE | METRON
+  volumeId       String   // the provider's volume / series id
+  verdict        String
+  source         String
+  mangaType      String?  // MANGA | MANHWA | MANHUA | OEL, when the source named one
+  evidence       String?  // a short why, for the admin
+  checkedAt      DateTime @default(now())
+
+  @@unique([metadataSource, volumeId])
+}
+
 model RecommendationDismissal {
   id        String   @id @default(cuid())
   userId    String

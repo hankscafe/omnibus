@@ -9,6 +9,7 @@ import { SystemNotifier } from './notifications';
 import { arrivalStamp } from './file-added';
 import { detectManga } from './manga-detector';
 import { isListImportSource } from './request-manga';
+import { mangaVerdictKey } from './manga-verdict';
 import AdmZip from 'adm-zip';
 import { isSameIssue, extractIssueNumber, describeFilenameNumber, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 import { issueNumberOf } from '@/lib/request-dedupe';
@@ -827,7 +828,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 // (the provider's name, publisher and year, plus the file's ComicInfo) - before, it was
                 // created without one, so a manga requested before its series existed filed as a comic.
                 const year = parseInt(data.start_year) || 0;
-                const prefetchManga = await detectManga({ name: data.name, publisher: { name: data.publisher?.name || '' }, year }, actualSourceFile);
+                const prefetchManga = await detectManga({ name: data.name, publisher: { name: data.publisher?.name || '' }, year, verdictKey: mangaVerdictKey('COMICVINE', data.id) }, actualSourceFile);
                 series = await prisma.series.create({
                     data: {
                         metadataId: data.id.toString(),
@@ -855,7 +856,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             const details = await metron.getSeriesDetails(req.volumeId);
             if (details) {
                 // beta.040: the series' manga flag, as for ComicVine above.
-                const prefetchManga = await detectManga({ name: details.name, publisher: { name: details.publisher || '' }, year: details.year || 0 }, actualSourceFile);
+                const prefetchManga = await detectManga({ name: details.name, publisher: { name: details.publisher || '' }, year: details.year || 0, verdictKey: mangaVerdictKey('METRON', details.sourceId) }, actualSourceFile);
                 series = await prisma.series.create({
                     data: {
                         metadataId: details.sourceId,

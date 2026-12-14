@@ -74,6 +74,13 @@ describe('API: request manga gate (POST)', () => {
         expect(searchAndDownload).not.toHaveBeenCalled();
     });
 
+    // beta.042: the detector keeps its verdict under the requested volume's key.
+    it("hands the detector the requested volume's key", async () => {
+        (detectManga as any).mockResolvedValue(false);
+        await POST(issueRequest('Batman #1'));
+        expect(detectManga).toHaveBeenCalledWith(expect.objectContaining({ verdictKey: { metadataSource: 'COMICVINE', volumeId: '123' } }));
+    });
+
     it('allows manga requests by default (no setting row)', async () => {
         (prisma.systemSetting.findUnique as any).mockImplementation(settingsByKey({ manga_requests_enabled: null }));
         (detectManga as any).mockResolvedValue(true);
@@ -242,7 +249,7 @@ describe('API: request approval without a Series row (PATCH, beta.040)', () => {
         expect((await approve()).status).toBe(200);
 
         expect(providerSeriesFacts).toHaveBeenCalledWith('COMICVINE', '555');
-        expect(detectManga).toHaveBeenCalledWith({ name: 'Naruto', publisher: { name: 'VIZ Media' }, year: 2003 });
+        expect(detectManga).toHaveBeenCalledWith({ name: 'Naruto', publisher: { name: 'VIZ Media' }, year: 2003, verdictKey: { metadataSource: 'COMICVINE', volumeId: '555' } });
         expect(searchAndDownload).toHaveBeenCalledWith('req-9', 'Naruto #700', '', '', true, false, JOB_PRIORITY.REQUESTED);
     });
 
@@ -250,7 +257,7 @@ describe('API: request approval without a Series row (PATCH, beta.040)', () => {
         request({ volumeId: '0', activeDownloadName: 'Mystery Book #1' });
         await approve();
         expect(providerSeriesFacts).not.toHaveBeenCalled();
-        expect(detectManga).toHaveBeenCalledWith({ name: 'Mystery Book', publisher: { name: '' }, year: 0 });
+        expect(detectManga).toHaveBeenCalledWith({ name: 'Mystery Book', publisher: { name: '' }, year: 0, verdictKey: null });
     });
 
     it('takes an AniList or MyAnimeList list import as manga without detecting', async () => {

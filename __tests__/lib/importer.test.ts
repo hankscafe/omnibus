@@ -1371,7 +1371,7 @@ describe('File System: Importer Engine', () => {
             await Importer.importRequest('req_1');
 
             expect(mocks.detectManga).toHaveBeenCalledTimes(1);
-            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: publisher }, year: 2021 }, expect.any(String));
+            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: publisher }, year: 2021, verdictKey: { metadataSource: 'COMICVINE', volumeId: '4050' } }, expect.any(String));
             expect(mocks.createSeries).toHaveBeenCalledWith({ data: expect.objectContaining({ metadataId: '4050', metadataSource: 'COMICVINE', isManga: manga }) });
             expect(movedTo().some(d => d.startsWith(library))).toBe(true);
         });
@@ -1385,7 +1385,7 @@ describe('File System: Importer Engine', () => {
 
             await Importer.importRequest('req_1');
 
-            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: 'VIZ Media' }, year: 2021 }, expect.any(String));
+            expect(mocks.detectManga).toHaveBeenCalledWith({ name: 'Kaiju', publisher: { name: 'VIZ Media' }, year: 2021, verdictKey: { metadataSource: 'METRON', volumeId: '77' } }, expect.any(String));
             expect(mocks.createSeries).toHaveBeenCalledWith({ data: expect.objectContaining({ metadataSource: 'METRON', isManga: true }) });
         });
 

@@ -8,8 +8,10 @@ global.fetch = fetchMock;
 
 // 1. Hoist the mock function
 const mocks = vi.hoisted(() => ({
-    findManySettings: vi.fn()
+    findManySettings: vi.fn(),
+    recordMangaVerdict: vi.fn(),
 }));
+vi.mock('@/lib/manga-verdict', () => ({ recordMangaVerdict: mocks.recordMangaVerdict }));
 
 // 2. Mock the Prisma database so it doesn't crash looking for a DATABASE_URL
 vi.mock('@/lib/db', () => ({
@@ -164,3 +166,51 @@ describe('Manga Detector: AniList', () => {
         log.mockRestore();
     });
 });
+
+// v1.4.12-beta.042: with a provider volume's key, the detector keeps what it decided and why - an UNKNOWN
+// too, so a later beta can ask about it again. Without a key it keeps nothing.
+describe('Manga Detector: the verdict it keeps', () => {
+    const key = { metadataSource: 'COMICVINE', volumeId: '4050' };
+    const answer = (media: unknown[], status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => ({ data: { Page: { media } } }) });
+    const kept = () => mocks.recordMangaVerdict.mock.calls.at(-1);
+
+    beforeEach(() => {
+        fetchMock.mockReset();
+        mocks.recordMangaVerdict.mockReset().mockResolvedValue(undefined);
+        mocks.findManySettings.mockResolvedValue([]);
+        aniListPace.gapMs = 0;
+        resetAniListTurns();
+    });
+
+    it('keeps a manga publisher, a manga concept and a Western publisher with their reasons', async () => {
+        expect(await detectManga({ name: 'X', publisher: { name: 'VIZ Media' }, verdictKey: key })).toBe(true);
+        expect(kept()).toEqual([key, { verdict: 'MANGA', source: 'PUBLISHER', evidence: 'publisher "VIZ Media"' }]);
+        expect(await detectManga({ name: 'X', publisher: { name: 'Unknown' }, concepts: [{ name: 'Manga' }], verdictKey: key })).toBe(true);
+        expect(kept()?.[1]).toMatchObject({ verdict: 'MANGA', source: 'CONCEPT' });
+        expect(await detectManga({ name: 'Batman', publisher: { name: 'DC Comics' }, verdictKey: key })).toBe(false);
+        expect(kept()).toEqual([key, { verdict: 'COMIC', source: 'WESTERN', evidence: 'publisher "DC Comics"' }]);
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps AniList's answer with its type", async () => {
+        fetchMock.mockResolvedValueOnce(answer([{ id: 105398, title: { english: 'Solo Leveling', romaji: 'Na Honjaman Level Up' }, format: 'MANGA', countryOfOrigin: 'KR', startDate: { year: 2018 } }]));
+        expect(await detectManga({ name: 'Solo Leveling', publisher: { name: 'Other' }, year: 2021, verdictKey: key })).toBe(true);
+        expect(kept()).toEqual([key, { verdict: 'MANGA', source: 'ANILIST', mangaType: 'MANHWA', evidence: 'AniList 105398 (KR)' }]);
+    });
+
+    it('keeps an UNKNOWN when AniList knew nothing or did not answer - still filed as a comic', async () => {
+        fetchMock.mockResolvedValueOnce(answer([]));
+        expect(await detectManga({ name: 'Saga', publisher: { name: 'Other' }, year: 2012, verdictKey: key })).toBe(false);
+        expect(kept()).toEqual([key, { verdict: 'UNKNOWN', source: 'ANILIST', evidence: 'not on AniList' }]);
+        fetchMock.mockResolvedValueOnce(answer([], 503));
+        expect(await detectManga({ name: 'Saga', publisher: { name: 'Other' }, year: 2012, verdictKey: key })).toBe(false);
+        expect(kept()).toEqual([key, { verdict: 'UNKNOWN', source: 'ANILIST', evidence: "AniList didn't answer (HTTP 503)" }]);
+    });
+
+    it('keeps nothing without a key', async () => {
+        await detectManga({ name: 'X', publisher: { name: 'VIZ Media' } });
+        await detectManga({ name: 'X', publisher: { name: 'VIZ Media' }, verdictKey: null });
+        expect(mocks.recordMangaVerdict).not.toHaveBeenCalled();
+    });
+});
+

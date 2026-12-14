@@ -10,6 +10,7 @@ import path from 'path';
 import type { Series } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { detectManga } from '@/lib/manga-detector';
+import { mangaVerdictKey } from '@/lib/manga-verdict';
 import { folderOwner } from '@/lib/match-collision';
 import { serverPathProblem } from '@/lib/utils/paths';
 import { ensureLibraryDir } from '@/lib/utils/safe-fs';
@@ -80,7 +81,7 @@ export async function findOrCreateProviderSeries(ref: ProviderSeriesRef): Promis
     const publisher = publisherRaw && publisherRaw !== 'Unknown' ? publisherRaw : 'Other';
 
     const libraries = await prisma.library.findMany();
-    const isManga = await detectManga({ name, publisher: { name: publisher }, year });
+    const isManga = await detectManga({ name, publisher: { name: publisher }, year, verdictKey: mangaVerdictKey(metadataSource, metadataId) });
     const targetLib = (isManga
         ? libraries.find(l => l.isDefault && l.isManga) || libraries.find(l => l.isManga)
         : libraries.find(l => l.isDefault && !l.isManga) || libraries.find(l => !l.isManga)) || libraries[0];

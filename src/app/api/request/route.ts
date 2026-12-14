@@ -8,6 +8,7 @@ import { SystemNotifier } from '@/lib/notifications';
 import { evaluateTrophies } from '@/lib/trophy-evaluator'; 
 import { detectManga } from '@/lib/manga-detector'; 
 import { MANGA_REQUESTS_DISABLED, isListImportSource, mangaRequestsEnabled, seriesNameOfRequest } from '@/lib/request-manga';
+import { mangaVerdictKey } from '@/lib/manga-verdict';
 import { providerSeriesFacts } from '@/lib/provider-series';
 import { isReleasedYet } from '@/lib/utils';
 import { searchAndDownload, processAutomationQueue } from '@/lib/automation';
@@ -254,7 +255,7 @@ export async function POST(request: NextRequest) {
     }
     const isManga = existingSeries
         ? existingSeries.isManga
-        : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year) });
+        : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year), verdictKey: mangaVerdictKey(metadataSource, resolvedCvId) });
 
     if (isManga && !(await mangaRequestsEnabled())) {
         return NextResponse.json({ error: MANGA_REQUESTS_DISABLED }, { status: 403 });
@@ -689,7 +690,7 @@ export async function PATCH(request: NextRequest) {
           const facts = reqRecord.volumeId && reqRecord.volumeId !== "0"
               ? await providerSeriesFacts(reqRecord.metadataSource || 'COMICVINE', reqRecord.volumeId)
               : null;
-          isManga = await detectManga({ name: seriesNameOfRequest(searchName), publisher: { name: facts?.publisher || publisher }, year: facts?.year || 0 });
+          isManga = await detectManga({ name: seriesNameOfRequest(searchName), publisher: { name: facts?.publisher || publisher }, year: facts?.year || 0, verdictKey: mangaVerdictKey(reqRecord.metadataSource, reqRecord.volumeId) });
       }
 
       searchAndDownload(id, searchName, year, publisher, isManga, skipIndexers, approvedInBatch ? JOB_PRIORITY.BULK : JOB_PRIORITY.REQUESTED).catch(e => Logger.log(getErrorMessage(e), 'error'));

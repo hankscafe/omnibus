@@ -1239,6 +1239,8 @@ describe('manga never-demote on match (worklist item 5)', () => {
         expect(mocks.createSeries).toHaveBeenCalledWith(expect.objectContaining({
             data: expect.objectContaining({ isManga: true, libraryId: 'lib_manga' })
         }));
+        // beta.042: the detector keeps its verdict under the matched volume's key.
+        expect(vi.mocked(detectManga)).toHaveBeenCalledWith(expect.objectContaining({ verdictKey: { metadataSource: 'METRON', volumeId: '987' } }));
     });
 });
 

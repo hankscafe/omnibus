@@ -32,6 +32,7 @@ import { ANNUAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
 import { correctedComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
 import type { MatchSeriesFailure, MatchSeriesOk } from '@/types/api/smart-match';
 import { mergedMangaType } from '@/lib/manga-type';
+import { mangaVerdictKey } from '@/lib/manga-verdict';
 
 // One place on disk however it's spelled (slash form, a trailing separator, case), the way this
 // route compares paths elsewhere.
@@ -212,7 +213,7 @@ export async function POST(request: Request) {
     // prior signal exists, so it can PROMOTE but never demote.
     const sourceLibrary = libraries.find(l => l.id === (unmatchedRecord?.libraryId || existingRecord?.libraryId));
     const priorMangaSignal = !!(existingRecord?.isManga || unmatchedRecord?.isManga || sourceLibrary?.isManga);
-    const isManga = priorMangaSignal || await detectManga({ name: safeName, publisher: { name: realPublisher }, year: realYear });
+    const isManga = priorMangaSignal || await detectManga({ name: safeName, publisher: { name: realPublisher }, year: realYear, verdictKey: mangaVerdictKey(targetSource, targetMetaId) });
 
     // Library placement: when the series already lives in a library of the right type, KEEP it there
     // (a re-match must not shuttle it between same-type libraries); move only on promotion or when it

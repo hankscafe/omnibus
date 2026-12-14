@@ -72,6 +72,12 @@ describe('findOrCreateProviderSeries', () => {
         });
     });
 
+    // beta.042: the detector keeps its verdict under the provider volume's key.
+    it("hands the detector the provider volume's key", async () => {
+        await findOrCreateProviderSeries({ metadataSource: 'METRON', metadataId: '42', name: 'Berserk', year: 2003, publisher: 'Dark Horse' });
+        expect(mocks.detectManga).toHaveBeenCalledWith(expect.objectContaining({ name: 'Berserk', verdictKey: { metadataSource: 'METRON', volumeId: '42' } }));
+    });
+
     it('never shares a folder: a series owning the computed folder stops it before anything is created', async () => {
         mocks.folderOwner.mockResolvedValue({ id: 'other', name: 'Power Rangers Prime', year: 2024 });
         const result = await findOrCreateProviderSeries(PARENT);

@@ -73,7 +73,7 @@ describe('manual requests and manga (beta.040)', () => {
         expect(res.status).toBe(403);
         expect((await res.json()).error).toMatch(/manga requests are disabled/i);
         expect(prisma.request.create).not.toHaveBeenCalled();
-        expect(detectManga).toHaveBeenCalledWith({ name: 'Naruto', publisher: { name: 'Unknown' }, year: 1999 });
+        expect(detectManga).toHaveBeenCalledWith({ name: 'Naruto', publisher: { name: 'Unknown' }, year: 1999, verdictKey: { metadataSource: 'COMICVINE', volumeId: '555' } });
     });
 
     it("trusts the series' own flag over detection: a comic series is never refused", async () => {

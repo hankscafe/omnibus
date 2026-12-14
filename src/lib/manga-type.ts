@@ -81,6 +81,20 @@ export function mangaTypeFromEvidence(genres: string | null | undefined, publish
     return null;
 }
 
+// How firmly a type was set: the admin's choice over AniList's answer over free evidence over a NOT_FOUND.
+const SOURCE_RANK: Record<string, number> = { ADMIN: 4, ANILIST: 3, GENRE: 2, PUBLISHER: 2, NOT_FOUND: 1 };
+const sourceRank = (s: string | null | undefined) => (s ? SOURCE_RANK[s] ?? 0 : 0);
+
+/**
+ * When the Smart Matcher merges a folder's row into the series' existing row (match-series), the type the
+ * merged row keeps: the absorbed row's when it was set more firmly than the kept row's, else nothing to
+ * change. Before beta.041 the absorbed row was deleted with its type - even one the admin picked.
+ */
+export function mergedMangaType(kept: Stored, absorbed: Stored | null | undefined): { mangaType: string | null; mangaTypeSource: string | null } | Record<string, never> {
+    if (!absorbed || sourceRank(absorbed.mangaTypeSource) <= sourceRank(kept.mangaTypeSource)) return {};
+    return { mangaType: absorbed.mangaType ?? null, mangaTypeSource: absorbed.mangaTypeSource ?? null };
+}
+
 /** The series dialog's starting choice: the admin's own type, or 'AUTO' for a detected or blank one. */
 export function dialogMangaChoice(stored: Stored): string {
     return stored.mangaTypeSource === 'ADMIN' && isMangaType(stored.mangaType) ? stored.mangaType : 'AUTO';

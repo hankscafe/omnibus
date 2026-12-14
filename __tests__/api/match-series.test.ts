@@ -1241,3 +1241,43 @@ describe('manga never-demote on match (worklist item 5)', () => {
         }));
     });
 });
+
+// beta.041: matching a folder to a series the library already has merges the folder's row into the series'
+// row and deletes it. Its manga type used to go with it - even one the admin picked.
+describe('a merge keeps the manga type set more firmly (beta.041)', () => {
+    const mangaLib = { id: 'lib_manga', path: '/manga', isDefault: true, isManga: true };
+
+    beforeEach(async () => {
+        const { detectManga } = await import('@/lib/manga-detector');
+        vi.mocked(detectManga).mockReset().mockResolvedValue(false);
+        mocks.getSeriesDetails.mockReset().mockResolvedValue({ name: 'Tower of God', year: 2020, publisher: 'Webtoon', coverUrl: null, status: 'Ongoing' });
+        mocks.findManyLibraries.mockResolvedValue([mangaLib]);
+        mocks.updateSeries.mockReset().mockResolvedValue({ id: 'kept', folderPath: '/manga/Webtoon/Tower of God (2020)' });
+        mocks.deleteSeries.mockReset().mockResolvedValue({});
+    });
+    afterEach(() => {
+        mocks.findUniqueSeries.mockReset().mockResolvedValue(null);
+        mocks.findFirstSeries.mockReset();
+    });
+
+    const merge = async (kept: Record<string, unknown>, absorbed: Record<string, unknown>) => {
+        mocks.findUniqueSeries.mockResolvedValue({ id: 'kept', year: 2020, isManga: true, libraryId: 'lib_manga', ...kept });
+        mocks.findFirstSeries.mockResolvedValue({ id: 'absorbed', isManga: true, libraryId: 'lib_manga', folderPath: '/manga/ToG', ...absorbed });
+        const res = await POST(createReq({ oldFolderPath: '/manga/ToG', metadataId: '555', metadataSource: 'METRON' }));
+        expect(res.status).toBe(200);
+        expect(mocks.deleteSeries).toHaveBeenCalledWith({ where: { id: 'absorbed' } });
+        return mocks.updateSeries.mock.calls.find((c: any[]) => c[0].where?.id === 'kept')?.[0].data;
+    };
+
+    it("carries the admin's type from the folder's row onto the series' row", async () => {
+        const data = await merge({ mangaType: 'MANGA', mangaTypeSource: 'ANILIST' }, { mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
+        expect(data).toMatchObject({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
+    });
+
+    it("keeps the series' row's own type when the folder's was set less firmly", async () => {
+        const data = await merge({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' }, { mangaType: 'MANGA', mangaTypeSource: 'ANILIST' });
+        expect(data).not.toHaveProperty('mangaType');
+        expect(data).not.toHaveProperty('mangaTypeSource');
+    });
+});
+

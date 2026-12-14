@@ -31,6 +31,7 @@ import { issueFileName, issuePaddingFromSetting, issueTitleForName, seriesFolder
 import { ANNUAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
 import { correctedComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
 import type { MatchSeriesFailure, MatchSeriesOk } from '@/types/api/smart-match';
+import { mergedMangaType } from '@/lib/manga-type';
 
 // One place on disk however it's spelled (slash form, a trailing separator, case), the way this
 // route compares paths elsewhere.
@@ -469,6 +470,9 @@ export async function POST(request: Request) {
     }
 
     if (existingRecord) {
+        // beta.041: the folder's row is merged into the series' row and deleted - its manga type goes with
+        // the merge when it was set more firmly than the kept row's (an admin's pick over AniList's answer).
+        const carriedType = unmatchedRecord && unmatchedRecord.id !== existingRecord.id ? mergedMangaType(existingRecord, unmatchedRecord) : {};
         if (unmatchedRecord && unmatchedRecord.id !== existingRecord.id) {
             await prisma.issue.updateMany({
                 where: { seriesId: unmatchedRecord.id },
@@ -479,7 +483,7 @@ export async function POST(request: Request) {
         
         existingRecord = await prisma.series.update({
             where: { id: existingRecord.id },
-            data: updateData
+            data: { ...updateData, ...carriedType }
         });
     } else if (unmatchedRecord) {
         existingRecord = await prisma.series.update({

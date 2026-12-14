@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-    automaticMangaLabel, comicInfoMangaValue, dialogMangaChoice, dialogMangaTypePayload, isMangaType,
+    automaticMangaLabel, comicInfoMangaValue, dialogMangaChoice, dialogMangaTypePayload, isMangaType, mergedMangaType,
     mangaDirection, mangaTypeFromCountry, mangaTypeFromEvidence,
 } from '@/lib/manga-type';
 
@@ -75,3 +75,27 @@ describe('manga type', () => {
         expect(automaticMangaLabel(admin)).toBe('Automatic (let AniList and the genres decide)');
     });
 });
+
+// beta.041: the Smart Matcher's merge keeps the more firmly set type of the two rows.
+describe('the type a Smart Matcher merge keeps', () => {
+    const row = (mangaType: string | null, mangaTypeSource: string | null) => ({ isManga: true, mangaType, mangaTypeSource });
+
+    it("takes the absorbed row's type when it was set more firmly", () => {
+        expect(mergedMangaType(row(null, null), row('MANHWA', 'ADMIN'))).toEqual({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
+        expect(mergedMangaType(row('MANGA', 'ANILIST'), row('MANHWA', 'ADMIN'))).toEqual({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
+        expect(mergedMangaType(row('MANHUA', 'GENRE'), row('MANHWA', 'ANILIST'))).toEqual({ mangaType: 'MANHWA', mangaTypeSource: 'ANILIST' });
+        expect(mergedMangaType(row(null, 'NOT_FOUND'), row('MANHWA', 'PUBLISHER'))).toEqual({ mangaType: 'MANHWA', mangaTypeSource: 'PUBLISHER' });
+        expect(mergedMangaType(row(null, null), row(null, 'NOT_FOUND'))).toEqual({ mangaType: null, mangaTypeSource: 'NOT_FOUND' });
+    });
+
+    it("keeps the kept row's type when it was set as firmly or more", () => {
+        expect(mergedMangaType(row('MANGA', 'ADMIN'), row('MANHWA', 'ADMIN'))).toEqual({});
+        expect(mergedMangaType(row('MANGA', 'ADMIN'), row('MANHWA', 'ANILIST'))).toEqual({});
+        expect(mergedMangaType(row('MANHWA', 'ANILIST'), row('MANHUA', 'GENRE'))).toEqual({});
+        expect(mergedMangaType(row('MANHWA', 'GENRE'), row('MANHUA', 'PUBLISHER'))).toEqual({});
+        expect(mergedMangaType(row(null, null), row(null, null))).toEqual({});
+        expect(mergedMangaType(row('MANGA', 'ADMIN'), null)).toEqual({});
+        expect(mergedMangaType(row(null, null), row('MANHWA', 'SOMETHING_NEW'))).toEqual({});
+    });
+});
+

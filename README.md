@@ -845,6 +845,9 @@ Omnibus gets its metadata from two providers, each with its own terms. You use y
 * **Need a higher limit?** A donation to Metron through [Open Collective](https://opencollective.com/metron) raises the daily limit of the account it's matched to, up to 25,000 requests a day. Use the email address confirmed on your Metron account, and don't contribute as Incognito, so the donation can be matched to it.
 * Metron's data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), and Omnibus credits it in the footer of every page. Omnibus also writes metadata into your comic files (`ComicInfo.xml`, `series.json`): keeping them in your own library is fine, but if you share them publicly, the Metron data in them falls under the same license (credit Metron and share it under CC BY-SA 4.0).
 
+**MangaUpdates** (manga only)
+* Omnibus links each manga series to its entry on [MangaUpdates](https://www.mangaupdates.com/) and keeps what it says (alternate titles, type, status, creators, English publishers, genres) beside the series' own ComicVine or Metron metadata - never in its place. No account or key is needed. Their [API terms](https://api.mangaupdates.com/) ask for credit (Omnibus credits MangaUpdates wherever it shows their data), caching (each series' record is read again at most once a month) and reasonable spacing (one request a second, and a pause when MangaUpdates answers 429 or isn't well). Comics are never looked up. Turn it off under Settings → Discovery → Manga details from MangaUpdates.
+
 **Covers**
 * Cover images belong to their publishers and creators. Neither ComicVine's terms nor Metron's license covers them, and Metron's fair-use basis for hosting them doesn't extend to other apps. Omnibus downloads covers to show them in your library; whether that's allowed where you live is your call.
 
@@ -863,6 +866,8 @@ Omnibus stands on the shoulders of giants. This project was heavily inspired by 
 * **[ReadMeABook](https://github.com/kikootwo/ReadMeABook):** For the beautiful UI/UX inspiration and demonstrating what a modern web reader can look like.
 * **[ComicVine](https://comicvine.gamespot.com/):** For providing the API and metadata backbone that keeps our digital collections accurate and beautiful.
 * **[Metron](https://metron.cloud/):** For providing another source of metadata that has allowed for additional features (Release Calendar). Metron's data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+* **[MangaUpdates](https://www.mangaupdates.com/):** For the manga series data (alternate titles, types, creators, English publishers) Omnibus links each manga series to.
+* **[AniList](https://anilist.co/):** For the answers that tell a manga from a comic, and a manga's country of origin.
 
 ---
 

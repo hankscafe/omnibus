@@ -104,6 +104,18 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                                     onCheckedChange={(c) => setConfig({...config, manga_requests_enabled: c ? "true" : "false"})}
                                 />
                             </div>
+
+                            <div className="flex items-center justify-between pt-3 border-t border-border">
+                                <div className="space-y-0.5 pr-4">
+                                    <Label htmlFor="manga-metadata-toggle" className="text-foreground font-semibold">Manga details from MangaUpdates</Label>
+                                    <p className="text-[10px] text-muted-foreground">Links each manga series to its MangaUpdates entry in the background (one request a second) for its alternate titles, type, creators and English publishers. ComicVine or Metron stay the series&apos; source; comics are never looked up.</p>
+                                </div>
+                                <Switch
+                                    id="manga-metadata-toggle"
+                                    checked={config.manga_metadata_enabled !== "false"}
+                                    onCheckedChange={(c) => setConfig({...config, manga_metadata_enabled: c ? "true" : "false"})}
+                                />
+                            </div>
                         </div>
                     </div>
                     <div className="space-y-4 pt-6 border-t border-border mt-4">

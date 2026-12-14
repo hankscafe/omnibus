@@ -30,6 +30,8 @@ export const RUNTIME_SETTING_KEYS = new Set<string>([
     'download_pause_mega',
     // beta.039: AniList's lookups pause after a 429 (anilist-manga.ts and the engine's manga_detector.rs).
     'lookup_pause_anilist',
+    // beta.045: MangaUpdates' lookups pause after a 429 or a 5xx (mangaupdates.ts).
+    'lookup_pause_mangaupdates',
     // API usage counters (Node and the engine).
     'cv_api_usage',
     'metron_api_usage',

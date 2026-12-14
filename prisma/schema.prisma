@@ -259,6 +259,19 @@ model Series {
   // included. 'LIBRARY' (it sits in a manga library), 'DETECTED' (the manga detector, when Omnibus created
   // the row). Null: set before beta.043, or by the engine's scan.
   isMangaSource   String?
+  // v1.4.12-beta.045: the series' MangaUpdates link (src/lib/manga-link.ts) - supplementary manga data only;
+  // ComicVine / Metron stay the series' source of record and their columns are never written from it.
+  //   mangaLinkSource  'MANGAUPDATES'
+  //   mangaLinkId      MangaUpdates' series id (text: they outgrow 32 bits)
+  //   mangaLinkBy      'AUTO' (the fill job found exactly one match) | 'ADMIN' (picked, from beta.048) |
+  //                    'NONE' (the admin said there is none: never looked up) | 'NOT_FOUND' (looked up, no
+  //                    single match: asked again after 90 days)
+  //   mangaInfo        versioned JSON of what MangaUpdates says (titles, type, status, people, publishers,
+  //                    genres, cover), rewritten whole on each monthly refresh; its dates live inside it
+  mangaLinkSource String?
+  mangaLinkId     String?
+  mangaLinkBy     String?
+  mangaInfo       String?
 
   // --- Smart Matcher ComicInfo defaults (#199, concept by CapitanoNemo78): series-wide values the
   // engine embeds into every issue's ComicInfo.xml. The first block MIRRORS an Issue column of the

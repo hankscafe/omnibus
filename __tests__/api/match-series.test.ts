@@ -1276,6 +1276,12 @@ describe('a merge keeps the manga type set more firmly (beta.041)', () => {
         expect(data).toMatchObject({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' });
     });
 
+    // beta.045: the MangaUpdates link goes with the merge the same way.
+    it("carries the folder's MangaUpdates link when the series' row has none", async () => {
+        const data = await merge({}, { mangaLinkSource: 'MANGAUPDATES', mangaLinkId: '55099564912', mangaLinkBy: 'ADMIN', mangaInfo: '{"v":1}' });
+        expect(data).toMatchObject({ mangaLinkSource: 'MANGAUPDATES', mangaLinkId: '55099564912', mangaLinkBy: 'ADMIN', mangaInfo: '{"v":1}' });
+    });
+
     it("keeps the series' row's own type when the folder's was set less firmly", async () => {
         const data = await merge({ mangaType: 'MANHWA', mangaTypeSource: 'ADMIN' }, { mangaType: 'MANGA', mangaTypeSource: 'ANILIST' });
         expect(data).not.toHaveProperty('mangaType');

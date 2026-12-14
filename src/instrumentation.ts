@@ -24,5 +24,8 @@ export async function register() {
         // queue that can't be reached must never hold the start up.
         const { queueMangaTypeFill } = await import('./lib/manga-type-fill');
         void queueMangaTypeFill(60_000);
+        // beta.045: and manga series' MangaUpdates links (manga-link.ts), two minutes after start.
+        const { queueMangaLinkFill } = await import('./lib/manga-link');
+        void queueMangaLinkFill(120_000);
     }
 }

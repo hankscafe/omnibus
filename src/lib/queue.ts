@@ -862,6 +862,21 @@ export function initWorker() {
                     // beta.036: manga series the scan added get their type (manga-type-fill.ts).
                     const { queueMangaTypeFill } = await import('@/lib/manga-type-fill');
                     await queueMangaTypeFill();
+                    // beta.045: and their MangaUpdates link (manga-link.ts).
+                    const { queueMangaLinkFill } = await import('@/lib/manga-link');
+                    await queueMangaLinkFill();
+                    break;
+                }
+
+                case 'MANGA_META_FILL': {
+                    // beta.045: manga series' MangaUpdates links, a chunk at a time (manga-link.ts), the next
+                    // chunk queued behind whatever is waiting.
+                    const { runMangaLinkChunk } = await import('@/lib/manga-link');
+                    if (await runMangaLinkChunk()) {
+                        await omnibusQueue.add('MANGA_META_FILL', { type: 'MANGA_META_FILL' }, {
+                            jobId: `MANGA_META_FILL_${Date.now()}`, priority: JOB_PRIORITY.BACKGROUND, removeOnComplete: true, removeOnFail: true,
+                        });
+                    }
                     break;
                 }
 

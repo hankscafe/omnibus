@@ -128,6 +128,7 @@ export default function SettingsPage() {
     manga_publishers: "", western_publishers: "",
     discover_manga_filter_mode: "SHOW_ALL", discover_manga_allowed_publishers: "",
     manga_requests_enabled: "true",
+    manga_metadata_enabled: "true",
     download_retry_delay: "5",
     awaiting_retry_days: "7", flag_stalled_requests: "true",
     matcher_mode: "confirm", matcher_auto_threshold: "0.90", file_metadata_priority: "false",

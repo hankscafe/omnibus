@@ -121,6 +121,7 @@ export async function findOrCreateProviderSeries(ref: ProviderSeriesRef): Promis
             publisher,
             folderPath,
             isManga,
+            isMangaSource: 'DETECTED', // beta.043: who set the flag
             status: 'Ongoing',
             libraryId: targetLib.id,
         },

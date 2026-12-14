@@ -838,6 +838,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                         year,
                         publisher: data.publisher?.name || "Other",
                         isManga: prefetchManga,
+                        isMangaSource: 'DETECTED', // beta.043: who set the flag
                         folderPath: "" 
                     }
                 });
@@ -866,6 +867,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                         year: details.year || 0,
                         publisher: details.publisher || "Other",
                         isManga: prefetchManga,
+                        isMangaSource: 'DETECTED', // beta.043: who set the flag
                         folderPath: "" 
                     }
                 });

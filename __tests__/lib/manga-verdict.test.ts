@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ updateMany: vi.fn(), findUnique: vi.fn(), create: vi.fn() }));
-vi.mock('@/lib/db', () => ({ prisma: { mangaVerdict: { updateMany: mocks.updateMany, findUnique: mocks.findUnique, create: mocks.create } } }));
+const mocks = vi.hoisted(() => ({ updateMany: vi.fn(), findUnique: vi.fn(), create: vi.fn(), upsert: vi.fn() }));
+vi.mock('@/lib/db', () => ({ prisma: { mangaVerdict: { updateMany: mocks.updateMany, findUnique: mocks.findUnique, create: mocks.create, upsert: mocks.upsert } } }));
 
-import { mangaVerdictKey, recordMangaVerdict } from '@/lib/manga-verdict';
+import { mangaVerdictKey, recordMangaVerdict, setAdminMangaVerdict } from '@/lib/manga-verdict';
 
 // v1.4.12-beta.042: a provider volume's manga verdict is kept, under two rules: an admin's is never
 // replaced, and a decided one never goes back to UNKNOWN.
@@ -72,3 +72,28 @@ describe('keeping a verdict', () => {
         await expect(recordMangaVerdict(key, { verdict: 'COMIC', source: 'WESTERN' })).resolves.toBeUndefined();
     });
 });
+
+// beta.043: an admin's word is written as ADMIN over whatever is there.
+describe("keeping an admin's verdict", () => {
+    const key = { metadataSource: 'METRON', volumeId: '77' };
+    beforeEach(() => { mocks.upsert.mockResolvedValue({}); });
+
+    it('writes MANGA or COMIC as ADMIN, over anything', async () => {
+        await setAdminMangaVerdict(key, true);
+        expect(mocks.upsert).toHaveBeenCalledWith({
+            where: { metadataSource_volumeId: key },
+            update: expect.objectContaining({ verdict: 'MANGA', source: 'ADMIN', evidence: 'set by an admin' }),
+            create: expect.objectContaining({ ...key, verdict: 'MANGA', source: 'ADMIN' }),
+        });
+        await setAdminMangaVerdict(key, false);
+        expect(mocks.upsert.mock.calls.at(-1)?.[0].update).toMatchObject({ verdict: 'COMIC', source: 'ADMIN' });
+    });
+
+    it('does nothing without a key and never throws', async () => {
+        await setAdminMangaVerdict(null, true);
+        expect(mocks.upsert).not.toHaveBeenCalled();
+        mocks.upsert.mockImplementation(async () => { throw new Error('no table'); });
+        await expect(setAdminMangaVerdict(key, true)).resolves.toBeUndefined();
+    });
+});
+

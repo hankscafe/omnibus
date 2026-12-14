@@ -213,7 +213,18 @@ export async function POST(request: Request) {
     // prior signal exists, so it can PROMOTE but never demote.
     const sourceLibrary = libraries.find(l => l.id === (unmatchedRecord?.libraryId || existingRecord?.libraryId));
     const priorMangaSignal = !!(existingRecord?.isManga || unmatchedRecord?.isManga || sourceLibrary?.isManga);
-    const isManga = priorMangaSignal || await detectManga({ name: safeName, publisher: { name: realPublisher }, year: realYear, verdictKey: mangaVerdictKey(targetSource, targetMetaId) });
+    // beta.043: an admin's flag (isMangaSource ADMIN: the series dialog or the bulk action) stands over
+    // everything here - detection and library placement alike, either way.
+    const adminRow = [existingRecord, unmatchedRecord].find(r => r?.isMangaSource === 'ADMIN') ?? null;
+    const isManga = adminRow
+        ? adminRow.isManga
+        : priorMangaSignal || await detectManga({ name: safeName, publisher: { name: realPublisher }, year: realYear, verdictKey: mangaVerdictKey(targetSource, targetMetaId) });
+    // Who set it: the admin's stays; a row's own manga flag keeps its source; the library; else detection.
+    const isMangaSource = adminRow ? 'ADMIN'
+        : existingRecord?.isManga ? (existingRecord.isMangaSource ?? null)
+        : unmatchedRecord?.isManga ? (unmatchedRecord.isMangaSource ?? null)
+        : sourceLibrary?.isManga ? 'LIBRARY'
+        : 'DETECTED';
 
     // Library placement: when the series already lives in a library of the right type, KEEP it there
     // (a re-match must not shuttle it between same-type libraries); move only on promotion or when it
@@ -392,6 +403,7 @@ export async function POST(request: Request) {
         publisher: realPublisher,
         folderPath: newFolderPath,
         isManga: isManga,
+        isMangaSource,
         status: status,
         libraryId: targetLib.id,
         ...(hasNewCustomCover

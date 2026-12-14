@@ -37,6 +37,18 @@ export function mangaVerdictKey(metadataSource: string | null | undefined, volum
     return { metadataSource: source, volumeId: id };
 }
 
+/** An admin said this volume is (or isn't) manga (the series dialog, the bulk action; Discover from beta.044):
+ *  kept as ADMIN, over anything there. Never throws. */
+export async function setAdminMangaVerdict(key: MangaVerdictKey | null | undefined, isManga: boolean, evidence = 'set by an admin'): Promise<void> {
+    if (!key) return;
+    const data = { verdict: isManga ? 'MANGA' : 'COMIC', source: 'ADMIN', mangaType: null, evidence, checkedAt: new Date() };
+    try {
+        await prisma.mangaVerdict.upsert({ where: { metadataSource_volumeId: key }, update: data, create: { ...key, ...data } });
+    } catch (e) {
+        Logger.log(`[Manga Verdict] Couldn't keep the admin's verdict for ${key.metadataSource} ${key.volumeId}: ${getErrorMessage(e)}`, 'warn');
+    }
+}
+
 /** Keeps a verdict for `key` under the two rules above. Never throws. */
 export async function recordMangaVerdict(key: MangaVerdictKey | null | undefined, input: MangaVerdictInput): Promise<void> {
     if (!key || input.source === 'ADMIN') return;

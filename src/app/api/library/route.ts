@@ -10,6 +10,7 @@ import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
+import { applySeriesEdit } from '@/lib/series-edit';
 import { LibraryScanner } from '@/lib/library-scanner';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
 import { isInsideLibraryRoot } from '@/lib/utils/paths';
@@ -422,13 +423,35 @@ export async function POST(request: Request) {
         }
 
         if (action === 'bulk-manga') {
+            // beta.043 (Adam: "move like the dialog"): each series is saved exactly as the series dialog
+            // saves a changed Manga switch (src/lib/series-edit.ts) - into a library of its new kind, its
+            // folder renamed to the pattern, its files' ComicInfo rewritten - and the flag becomes the
+            // admin's (isMangaSource = ADMIN), which nothing automatic replaces. Before, only the flag
+            // changed: the series stayed in the other kind's library and its files said the old kind.
             const isManga = status === 'MANGA';
-            await prisma.series.updateMany({
-                where: { id: { in: seriesIds } },
-                data: { isManga }
-            });
-            await AuditLogger.log('BULK_UPDATE_MANGA', { isManga, seriesCount: seriesIds.length }, userId);
-            return NextResponse.json({ success: true });
+            const rows = await prisma.series.findMany({ where: { id: { in: seriesIds } }, select: { id: true, name: true, folderPath: true } });
+            let saved = 0;
+            const failed: string[] = [];
+            for (const row of rows) {
+                try {
+                    if (!row.folderPath?.trim()) {
+                        // No folder to move (a series known only by its provider): the flag alone, as the admin's.
+                        await prisma.series.update({ where: { id: row.id }, data: { isManga, isMangaSource: 'ADMIN' } });
+                        saved++;
+                        continue;
+                    }
+                    const res = await applySeriesEdit({ currentPath: row.folderPath, isManga }, userId, { claimMangaFlag: true });
+                    if (res.ok) saved++; else failed.push(row.name);
+                } catch (e) {
+                    failed.push(row.name);
+                    Logger.log(`[Library] Bulk ${isManga ? 'Manga' : 'Comic'} couldn't save ${row.name}: ${getErrorMessage(e)}`, 'warn');
+                }
+            }
+            await AuditLogger.log('BULK_UPDATE_MANGA', { isManga, seriesCount: seriesIds.length, saved, failed: failed.length }, userId);
+            if (failed.length && !saved) {
+                return NextResponse.json({ error: `None of the ${failed.length} series could be saved: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '…' : ''}.` }, { status: 500 });
+            }
+            return NextResponse.json({ success: true, saved, failed });
         }
 
         if (action === 'bulk-status') {

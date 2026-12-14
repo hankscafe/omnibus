@@ -22,6 +22,11 @@ const mocks = vi.hoisted(() => ({
     log: vi.fn(),
     fsExistsSync: vi.fn(),
     safeRelocateFolder: vi.fn(),
+    setAdminMangaVerdict: vi.fn(),
+}));
+vi.mock('@/lib/manga-verdict', () => ({
+    mangaVerdictKey: (source: string, id: string) => ({ metadataSource: source, volumeId: String(id) }),
+    setAdminMangaVerdict: mocks.setAdminMangaVerdict,
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -45,6 +50,7 @@ import { POST } from '@/app/api/library/update/route';
 import { COMIC_INFO_DEFAULT_KEYS } from '@/lib/utils/comicinfo-fields';
 import { auditLog } from '../helpers/setup-global';
 import { makePostJson } from '../helpers/request';
+import { applySeriesEdit } from '@/lib/series-edit';
 
 const PATH = '/lib/DC/Batman (2020)';
 
@@ -422,3 +428,71 @@ describe('Manga type (beta.036)', () => {
         expect(fillMocks.queueMangaTypeFill).not.toHaveBeenCalled();
     });
 });
+
+// beta.043: the manga flag becomes the admin's (isMangaSource ADMIN, which detection and library placement
+// never replace) when the dialog changes it, and the series' volume gets an admin verdict. The dialogs
+// always send the flag, so a save that leaves it alone claims nothing and stays inert. The bulk action
+// claims it even when unchanged - and then writes only the claim.
+describe('POST /api/library/update - the manga flag becomes the admin\'s (beta.043)', () => {
+    beforeEach(() => {
+        mocks.setAdminMangaVerdict.mockReset().mockResolvedValue(undefined);
+        mocks.queueAdd.mockReset().mockResolvedValue({});
+        mocks.seriesUpdate.mockClear();
+        mocks.libraryFindMany.mockResolvedValue([
+            { id: 'L1', path: '/lib', isDefault: true, isManga: false },
+            { id: 'LM', path: '/manga', isDefault: true, isManga: true },
+        ]);
+    });
+
+    it("a changed flag is the admin's, keeps an admin verdict, and moves like before", async () => {
+        const res = await POST(req(editorBody({ isManga: true })));
+
+        expect((await res.json()).changed).toBe(true);
+        const data = mocks.seriesUpdate.mock.calls[0][0].data;
+        expect(data).toMatchObject({ isManga: true, isMangaSource: 'ADMIN', libraryId: 'LM' });
+        expect(mocks.setAdminMangaVerdict).toHaveBeenCalledWith({ metadataSource: 'COMICVINE', volumeId: '111' }, true);
+    });
+
+    it('a save that leaves the flag alone claims nothing and stays inert', async () => {
+        const res = await POST(req(editorBody()));
+
+        expect((await res.json()).changed).toBe(false);
+        expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+        expect(mocks.setAdminMangaVerdict).not.toHaveBeenCalled();
+    });
+
+    it('another change without touching the flag never claims it', async () => {
+        await POST(req(editorBody({ name: 'Batman Returns' })));
+        expect(mocks.seriesUpdate.mock.calls[0][0].data).not.toHaveProperty('isMangaSource');
+        expect(mocks.setAdminMangaVerdict).not.toHaveBeenCalled();
+    });
+
+    it('the bulk action claims an unchanged flag - only the claim is written, nothing moved or embedded', async () => {
+        const res = await applySeriesEdit({ currentPath: PATH, isManga: false }, 'admin1', { claimMangaFlag: true });
+
+        expect((await res.json()).changed).toBe(true);
+        expect(mocks.seriesUpdate).toHaveBeenCalledTimes(1);
+        expect(mocks.seriesUpdate).toHaveBeenCalledWith({ where: { id: 'S1' }, data: { isMangaSource: 'ADMIN' } });
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(mocks.queueAdd).not.toHaveBeenCalled();
+        expect(mocks.setAdminMangaVerdict).toHaveBeenCalledWith({ metadataSource: 'COMICVINE', volumeId: '111' }, false);
+    });
+
+    it("the bulk action on a flag that is already the admin's writes nothing", async () => {
+        mocks.seriesFindFirst.mockResolvedValue({ ...record(), isMangaSource: 'ADMIN' });
+        const res = await applySeriesEdit({ currentPath: PATH, isManga: false }, 'admin1', { claimMangaFlag: true });
+
+        expect((await res.json()).changed).toBe(false);
+        expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+    });
+
+    it('the bulk action that changes the flag saves like the dialog: new library, embed, claim', async () => {
+        const res = await applySeriesEdit({ currentPath: PATH, isManga: true }, 'admin1', { claimMangaFlag: true });
+
+        expect((await res.json()).changed).toBe(true);
+        expect(mocks.seriesUpdate.mock.calls[0][0].data).toMatchObject({ isManga: true, isMangaSource: 'ADMIN', libraryId: 'LM', name: 'Batman', year: 2020 });
+        expect(mocks.safeRelocateFolder).toHaveBeenCalledWith(PATH, expect.stringMatching(/^\/manga\//), '/manga');
+        expect(mocks.queueAdd).toHaveBeenCalledWith('EMBED_METADATA', expect.anything(), expect.anything());
+    });
+});
+

@@ -76,6 +76,8 @@ describe('findOrCreateProviderSeries', () => {
     it("hands the detector the provider volume's key", async () => {
         await findOrCreateProviderSeries({ metadataSource: 'METRON', metadataId: '42', name: 'Berserk', year: 2003, publisher: 'Dark Horse' });
         expect(mocks.detectManga).toHaveBeenCalledWith(expect.objectContaining({ name: 'Berserk', verdictKey: { metadataSource: 'METRON', volumeId: '42' } }));
+        // beta.043: who set the new series' flag.
+        expect(mocks.seriesCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ isMangaSource: 'DETECTED' }) });
     });
 
     it('never shares a folder: a series owning the computed folder stops it before anything is created', async () => {

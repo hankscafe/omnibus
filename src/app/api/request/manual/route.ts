@@ -128,6 +128,7 @@ export async function POST(request: NextRequest) {
                     folderPath, // <-- Applies the dynamic custom path
                     monitored: true,
                     isManga: isManga,
+                    isMangaSource: 'DETECTED', // beta.043: who set the flag
                     libraryId: targetLib?.id,
                     coverUrl: image
                 }

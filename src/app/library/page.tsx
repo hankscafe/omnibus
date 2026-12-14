@@ -796,7 +796,9 @@ function LibraryContent() {
       try {
           const res = await fetch('/api/library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seriesIds: Array.from(selectedSeries), action, status }) });
           if (res.ok) {
-              toastRef.current({ title: "Bulk Update Complete" }); 
+              // beta.043: bulk Manga / Comic saves each series like the dialog; say which couldn't be.
+              const done = await res.json().catch(() => ({})) as { failed?: string[] };
+              toastRef.current({ title: "Bulk Update Complete", ...(done.failed?.length ? { description: `${done.failed.length} couldn't be saved: ${done.failed.slice(0, 3).join(', ')}${done.failed.length > 3 ? '…' : ''}` } : {}) }); 
               if (action === 'bulk-remove-list') fetchCollections();
               setPage(1);
               loadLibraryData(1, false, false); 

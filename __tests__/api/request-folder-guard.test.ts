@@ -50,6 +50,11 @@ const CASES = [
     { label: 'a year that is only a path', body: { name: 'Saga', publisher: 'Image', year: '/../../..' }, folder: `${LIBRARY}/Image/Saga` },
 ];
 
+// beta.043: a series a request creates records that the detector set its manga flag.
+function createdSource(): string {
+    return (prisma.series.upsert as any).mock.calls[0][0].create.isMangaSource;
+}
+
 function createdFolder(): string {
     const calls = (prisma.series.upsert as any).mock.calls;
     expect(calls).toHaveLength(1);
@@ -81,6 +86,7 @@ describe('volume requests never place a series folder outside the library', () =
 
             expect(res.status).toBe(200);
             expect(createdFolder()).toBe(folder);
+            expect(createdSource()).toBe('DETECTED');
         });
     });
 
@@ -93,6 +99,7 @@ describe('volume requests never place a series folder outside the library', () =
 
             expect(res.status).toBe(200);
             expect(createdFolder()).toBe(folder);
+            expect(createdSource()).toBe('DETECTED');
         });
     });
 

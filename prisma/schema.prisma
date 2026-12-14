@@ -254,6 +254,11 @@ model Series {
   // Who set mangaType: 'ADMIN' (never replaced) | 'ANILIST' | 'GENRE' | 'PUBLISHER' | 'NOT_FOUND'
   // (AniList asked, no answer: not asked again). src/lib/manga-type-fill.ts.
   mangaTypeSource String?
+  // v1.4.12-beta.043: who set isManga. 'ADMIN' (the series dialog changed it, or the bulk Manga / Comic
+  // action) is never replaced by anything automatic - the Smart Matcher's detection and library placement
+  // included. 'LIBRARY' (it sits in a manga library), 'DETECTED' (the manga detector, when Omnibus created
+  // the row). Null: set before beta.043, or by the engine's scan.
+  isMangaSource   String?
 
   // --- Smart Matcher ComicInfo defaults (#199, concept by CapitanoNemo78): series-wide values the
   // engine embeds into every issue's ComicInfo.xml. The first block MIRRORS an Issue column of the

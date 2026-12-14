@@ -312,6 +312,7 @@ export async function POST(request: NextRequest) {
               folderPath,
               monitored: monitorSeries,
               isManga: isManga,
+              isMangaSource: 'DETECTED', // beta.043: who set the flag
               libraryId: targetLib?.id,
               coverUrl: image,
               description

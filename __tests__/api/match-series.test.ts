@@ -1283,3 +1283,53 @@ describe('a merge keeps the manga type set more firmly (beta.041)', () => {
     });
 });
 
+// beta.043: an admin's flag (isMangaSource ADMIN) stands over detection and library placement, either
+// way; a match records who set the flag otherwise.
+describe("the Smart Matcher and an admin's manga flag (beta.043)", () => {
+    const comicLib = { id: 'lib_1', path: '/comics', isDefault: true, isManga: false };
+    const mangaLib = { id: 'lib_manga', path: '/manga', isDefault: true, isManga: true };
+    const saved = () => (mocks.updateSeries.mock.calls.at(-1) ?? mocks.createSeries.mock.calls.at(-1))?.[0].data;
+
+    beforeEach(async () => {
+        const { detectManga } = await import('@/lib/manga-detector');
+        vi.mocked(detectManga).mockReset().mockResolvedValue(true);
+        mocks.getSeriesDetails.mockReset().mockResolvedValue({ name: 'Monster', year: 2006, publisher: 'Other', coverUrl: null, status: 'Ongoing' });
+        mocks.findManyLibraries.mockResolvedValue([comicLib, mangaLib]);
+        mocks.updateSeries.mockReset().mockResolvedValue({ id: 's', folderPath: '/x' });
+        mocks.createSeries.mockReset().mockResolvedValue({ id: 's_new', folderPath: '/x' });
+    });
+    afterEach(() => { mocks.findFirstSeries.mockReset(); });
+
+    it("keeps an admin's comic a comic in a manga library, with no detection, and moves it to the comics library", async () => {
+        const { detectManga } = await import('@/lib/manga-detector');
+        mocks.findFirstSeries.mockResolvedValue({ id: 's', folderPath: '/manga/Monster', isManga: false, isMangaSource: 'ADMIN', libraryId: 'lib_manga' });
+
+        expect((await POST(createReq({ oldFolderPath: '/manga/Monster', metadataId: '987', metadataSource: 'METRON' }))).status).toBe(200);
+
+        expect(saved()).toMatchObject({ isManga: false, isMangaSource: 'ADMIN', libraryId: 'lib_1' });
+        expect(vi.mocked(detectManga)).not.toHaveBeenCalled();
+    });
+
+    it("keeps an admin's manga manga", async () => {
+        mocks.findFirstSeries.mockResolvedValue({ id: 's', folderPath: '/comics/Monster', isManga: true, isMangaSource: 'ADMIN', libraryId: 'lib_1' });
+        await POST(createReq({ oldFolderPath: '/comics/Monster', metadataId: '987', metadataSource: 'METRON' }));
+        expect(saved()).toMatchObject({ isManga: true, isMangaSource: 'ADMIN' });
+    });
+
+    it('records the library, a detection, or keeps a manga row\'s own source', async () => {
+        mocks.findFirstSeries.mockResolvedValue({ id: 's', folderPath: '/manga/Monster', isManga: false, libraryId: 'lib_manga' });
+        await POST(createReq({ oldFolderPath: '/manga/Monster', metadataId: '987', metadataSource: 'METRON' }));
+        expect(saved()).toMatchObject({ isManga: true, isMangaSource: 'LIBRARY' });
+
+        mocks.updateSeries.mockClear(); mocks.createSeries.mockClear();
+        mocks.findFirstSeries.mockResolvedValue(null);
+        await POST(createReq({ oldFolderPath: '/unmatched/Monster', metadataId: '987', metadataSource: 'METRON' }));
+        expect(saved()).toMatchObject({ isManga: true, isMangaSource: 'DETECTED' });
+
+        mocks.updateSeries.mockClear(); mocks.createSeries.mockClear();
+        mocks.findFirstSeries.mockResolvedValue({ id: 's', folderPath: '/manga/Monster', isManga: true, isMangaSource: 'LIBRARY', libraryId: 'lib_manga' });
+        await POST(createReq({ oldFolderPath: '/manga/Monster', metadataId: '987', metadataSource: 'METRON' }));
+        expect(saved()).toMatchObject({ isManga: true, isMangaSource: 'LIBRARY' });
+    });
+});
+

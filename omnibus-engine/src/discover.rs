@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use regex::Regex;
 use std::sync::OnceLock;
+use crate::manga_verdict::{classify, keep_verdict, Classified, KnownVolumes, MangaFacts};
 
 /// Default manga-publisher list, kept in parity with the manga detector (manga_detector.rs /
 /// src/lib/manga-detector.ts). Flags manga in the Discover feed when no `manga_publishers` override is set.
@@ -22,8 +23,7 @@ const DEFAULT_MANGA_PUBLISHERS: &[&str] = &[
     "gee-whiz", "suiseisha", "ascii media works", "ichijinsha", "project-h", "irodori", "eros comix",
 ];
 
-// Parity with MANGA_CONCEPTS in src/lib/manga-detector.ts — keep the two lists identical.
-const MANGA_CONCEPTS: &[&str] = &["manga", "shonen", "seinen", "shojo", "josei", "manhwa", "manhua", "webtoon", "tankobon", "doujinshi"];
+// The manga concepts live with the classifier since beta.044 (manga_verdict.rs MANGA_CONCEPTS).
 
 fn re_year_paren() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -97,6 +97,20 @@ pub(crate) struct DiscoverConfig {
     pub(crate) manga_filter_mode: String,
     allowed_manga_pubs: Vec<String>,
     manga_publishers: Vec<String>,
+    /// beta.044: the manga classifier's Western list (a publisher on it is a comic).
+    western_publishers: Vec<String>,
+}
+
+/// What the sync judged about a volume, kept after the build (manga_verdict.rs keep_verdict).
+pub(crate) type Judged = (String, Classified, String);
+
+/// The reason kept with a verdict the Discover sync decided.
+pub(crate) fn discover_evidence(c: &Classified, publisher: &str) -> String {
+    match c.source.as_str() {
+        "PUBLISHER" | "WESTERN" => format!("publisher \"{}\" (Discover)", publisher),
+        "CONCEPT" => "a manga concept or genre (Discover)".to_string(),
+        _ => "nothing on Discover said manga".to_string(),
+    }
 }
 
 /// ComicVine's API, for the Discover fetch (a test points it at a local server).
@@ -139,7 +153,14 @@ impl DiscoverConfig {
     /// `item` is issue-shaped: `volume.{publisher,name,concepts}` + top-level `deck`/`description`.
     /// The For-You builder (recommendations.rs) wraps a bare volume the same way so both feeds
     /// apply ONE filter.
+    #[cfg(test)]
     pub(crate) fn is_valid(&self, item: &Value) -> bool {
+        self.judge(item, &KnownVolumes::default()).0
+    }
+
+    /// is_valid with what the library and the kept verdicts say about the item's volume (beta.044), and
+    /// the manga classifier's answer (None when the blocklist dropped the item before it was asked).
+    pub(crate) fn judge(&self, item: &Value, known: &KnownVolumes) -> (bool, Option<Classified>) {
         let pub_name = item.pointer("/volume/publisher/name").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
         let vol_name = item.pointer("/volume/name").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
         let empty: Vec<Value> = Vec::new();
@@ -152,39 +173,44 @@ impl DiscoverConfig {
         let haystack = format!("{} {} {}", vol_name, deck, strip_html_tags(desc)).to_lowercase();
         if !self.blocklist_allows(&pub_name, &haystack) {
             log::debug!("[Discover Sync Debug] Filtered out \"{}\" by publisher/keyword blocklist", vol_name);
-            return false;
+            return (false, None);
         }
 
-        let is_manga = self.manga_publishers.iter().any(|mp| pub_name.contains(mp.as_str()))
-            || concepts.iter().any(|c| {
-                let n = c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                MANGA_CONCEPTS.contains(&n.as_str())
-            });
-        if !self.manga_mode_allows(is_manga, &pub_name, &vol_name) {
-            log::debug!("[Discover Sync Debug] Filtered out \"{}\" by manga mode {}", vol_name, self.manga_filter_mode);
-            return false;
+        let volume_id = item.pointer("/volume/id").map(|v| value_to_display(Some(v))).unwrap_or_default();
+        let concept_names: Vec<String> = concepts.iter().filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+        let classified = classify(&known.facts(&volume_id, &pub_name, concept_names), &self.manga_publishers, &self.western_publishers);
+        if !self.manga_mode_allows(classified.verdict == "MANGA", &pub_name, &vol_name) {
+            log::debug!("[Discover Sync Debug] Filtered out \"{}\" by manga mode {} ({})", vol_name, self.manga_filter_mode, classified.source);
+            return (false, Some(classified));
         }
-        true
+        (true, Some(classified))
     }
 
     /// Metron-path filtering with the fields Metron actually supplies: no CV concepts, so the
     /// manga signal is publisher list + series genres (Metron has a literal "Manga" genre).
     /// Previously the Metron branch pushed every item unfiltered — the manga filter was CV-only.
+    #[cfg(test)]
     fn is_valid_metron(&self, publisher: &str, series_name: &str, desc: &str, genres: &[String]) -> bool {
+        let facts = MangaFacts { publisher: publisher.to_string(), concepts: genres.to_vec(), ..Default::default() };
+        self.judge_metron(publisher, series_name, desc, facts).0
+    }
+
+    /// The Metron path's filter (beta.044: with the series' own publisher and genres, and what the
+    /// library and the kept verdicts say, in `facts`).
+    fn judge_metron(&self, publisher: &str, series_name: &str, desc: &str, facts: MangaFacts) -> (bool, Option<Classified>) {
         let pub_name = publisher.trim().to_lowercase();
         let name = series_name.trim().to_lowercase();
         let haystack = format!("{} {}", name, desc.to_lowercase());
         if !self.blocklist_allows(&pub_name, &haystack) {
             log::debug!("[Discover Sync Debug] Filtered out Metron \"{}\" by publisher/keyword blocklist", series_name);
-            return false;
+            return (false, None);
         }
-        let is_manga = self.manga_publishers.iter().any(|mp| pub_name.contains(mp.as_str()))
-            || genres.iter().any(|g| MANGA_CONCEPTS.contains(&g.to_lowercase().as_str()));
-        if !self.manga_mode_allows(is_manga, &pub_name, &name) {
-            log::debug!("[Discover Sync Debug] Filtered out Metron \"{}\" by manga mode {}", series_name, self.manga_filter_mode);
-            return false;
+        let classified = classify(&facts, &self.manga_publishers, &self.western_publishers);
+        if !self.manga_mode_allows(classified.verdict == "MANGA", &pub_name, &name) {
+            log::debug!("[Discover Sync Debug] Filtered out Metron \"{}\" by manga mode {} ({})", series_name, self.manga_filter_mode, classified.source);
+            return (false, Some(classified));
         }
-        true
+        (true, Some(classified))
     }
 
     /// Builds the cached ComicVine item (parity with queue.ts `formatItem`).
@@ -243,8 +269,17 @@ impl DiscoverConfig {
 
     /// Paginates ComicVine /api/issues/ for one sort order, enriching each item's volume with
     /// publisher+concepts (batched /api/volumes/), until 112 valid items or 15 API calls.
+    #[cfg(test)]
     async fn fetch_category(&self, pool: &sqlx::AnyPool, client: &Client, cv_base: &str, sort: &str) -> Result<Vec<Value>> {
+        Ok(self.fetch_category_judged(pool, client, cv_base, sort).await?.0)
+    }
+
+    /// The feed, and (beta.044) what the manga classifier decided about each item it was asked about -
+    /// only when a manga mode hides something: under SHOW_ALL the feed is built exactly as before.
+    async fn fetch_category_judged(&self, pool: &sqlx::AnyPool, client: &Client, cv_base: &str, sort: &str) -> Result<(Vec<Value>, Vec<Judged>)> {
         let mut valid_items: Vec<Value> = Vec::new();
+        let mut judged: Vec<Judged> = Vec::new();
+        let classifies = self.manga_filter_mode != "SHOW_ALL";
         let mut offset = 0i64;
         let mut api_calls = 0;
 
@@ -323,6 +358,11 @@ impl DiscoverConfig {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
 
+            let known = if classifies {
+                KnownVolumes::load(pool, "COMICVINE", &vol_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()).await
+            } else {
+                KnownVolumes::default()
+            };
             for item in items.iter_mut() {
                 let vol = item.pointer("/volume/id").and_then(|v| v.as_i64()).and_then(|vid| volumes_map.get(&vid));
                 match vol {
@@ -338,14 +378,41 @@ impl DiscoverConfig {
                     }
                     None => {}
                 }
-                if self.is_valid(item) {
+                let (shown, classified) = self.judge(item, &known);
+                if let (true, Some(c)) = (classifies, classified) {
+                    let id = item.pointer("/volume/id").map(|v| value_to_display(Some(v))).unwrap_or_default();
+                    let publisher = item.pointer("/volume/publisher/name").and_then(|v| v.as_str()).unwrap_or("");
+                    let evidence = discover_evidence(&c, publisher);
+                    judged.push((id, c, evidence));
+                }
+                if shown {
                     valid_items.push(Self::format_item(item));
                 }
                 if valid_items.len() == 112 { break; }
             }
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         }
-        Ok(valid_items)
+        Ok((valid_items, judged))
+    }
+}
+
+/// Genre names from a Metron payload's genres (objects with a name, or plain strings).
+fn genre_names(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|g| {
+            g.as_str().map(|s| s.to_string())
+                .or_else(|| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        }).collect())
+        .unwrap_or_default()
+}
+
+/// Keeps what a sync judged, once per volume (beta.042's rules, manga_verdict.rs keep_verdict).
+pub(crate) async fn keep_judged(db: &Db, source: &str, judged: &[Judged]) {
+    let mut seen = HashSet::new();
+    for (id, c, evidence) in judged {
+        if seen.insert(id.clone()) {
+            keep_verdict(db, source, id, c, evidence).await;
+        }
     }
 }
 
@@ -388,6 +455,11 @@ pub(crate) async fn load_discover_config(db: &Db) -> Result<(DiscoverConfig, Has
     } else {
         split_lower(get("manga_publishers"))
     };
+    let western_publishers = if get("western_publishers").is_empty() {
+        crate::manga_detector::DEFAULT_WESTERN_PUBLISHERS.iter().map(|s| s.to_string()).collect()
+    } else {
+        split_lower(get("western_publishers"))
+    };
 
     // One filter config for BOTH source branches: the Metron path previously bypassed the
     // blocklists and manga mode entirely (they were ComicVine-only).
@@ -399,6 +471,7 @@ pub(crate) async fn load_discover_config(db: &Db) -> Result<(DiscoverConfig, Has
         manga_filter_mode,
         allowed_manga_pubs: split_lower(get("discover_manga_allowed_publishers")),
         manga_publishers,
+        western_publishers,
     };
     Ok((cfg, config))
 }
@@ -421,6 +494,12 @@ pub async fn run_discover_sync(db: Db) -> Result<(i32, String)> {
         let mut next_url: Option<String> = Some(format!("https://metron.cloud/api/issue/?store_date_range_after={}", thirty_days_ago));
         let mut releases: Vec<Value> = Vec::new();
         let mut series_name_cache: HashMap<String, i64> = HashMap::new();
+        // beta.044: Metron's issue list carries no publisher or genres, so "Hide All Manga" hid nothing
+        // on a Metron install. While a manga mode hides something, each series' own record is read once
+        // per sync (cached and paced by the Metron client, at most 50 series) for its publisher and genres.
+        let classifies = cfg.manga_filter_mode != "SHOW_ALL";
+        let mut series_facts: HashMap<i64, (String, Vec<String>)> = HashMap::new();
+        let mut metron_judged: Vec<Judged> = Vec::new();
 
         // Every request goes through the shared Metron client, which paces from Metron's rate-limit
         // headers — no fixed sleeps here.
@@ -500,15 +579,38 @@ pub async fn run_discover_sync(db: Db) -> Result<(i32, String)> {
                 let description = item.get("desc").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("No description available.");
 
                 // Series genres when the payload carries them (objects with a name, or plain strings).
-                let genres: Vec<String> = item.pointer("/series/genres").and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|g| {
-                        g.as_str().map(|s| s.to_string())
-                            .or_else(|| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
-                    }).collect())
-                    .unwrap_or_default();
-                if !cfg.is_valid_metron(publisher, &series_display, description, &genres) {
+                let mut genres: Vec<String> = genre_names(item.pointer("/series/genres"));
+                let mut publisher = publisher.to_string();
+                let mut known = KnownVolumes::default();
+                if let (true, Some(sid)) = (classifies, parsed_series_id) {
+                    if !series_facts.contains_key(&sid) && series_facts.len() < 50 {
+                        let detail_url = format!("https://metron.cloud/api/series/{}/", sid);
+                        let facts = match crate::metron_client::metron_get(&db, &client, &auth, crate::metron_client::MetronRequest::new(&detail_url)).await {
+                            Ok((200, d)) => (
+                                d.pointer("/publisher/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                genre_names(d.get("genres")),
+                            ),
+                            Err(e) if e.to_string().contains("FATAL_RATE_LIMIT") => return Err(e),
+                            _ => (String::new(), Vec::new()),
+                        };
+                        series_facts.insert(sid, facts);
+                    }
+                    if let Some((p, g)) = series_facts.get(&sid) {
+                        if publisher == "Metron" && !p.is_empty() { publisher = p.clone(); }
+                        for name in g { if !genres.contains(name) { genres.push(name.clone()); } }
+                    }
+                    known = KnownVolumes::load(&db.pool, "METRON", &[sid.to_string()]).await;
+                }
+                let facts = known.facts(&parsed_series_id.map(|s| s.to_string()).unwrap_or_default(), &publisher, genres);
+                let (shown, classified) = cfg.judge_metron(&publisher, &series_display, description, facts);
+                if let (true, Some(sid), Some(c)) = (classifies, parsed_series_id, classified) {
+                    let evidence = discover_evidence(&c, &publisher);
+                    metron_judged.push((sid.to_string(), c, evidence));
+                }
+                if !shown {
                     continue;
                 }
+                let publisher = publisher.as_str();
 
                 releases.push(json!({
                     "id": item.get("id").cloned().unwrap_or(Value::Null),
@@ -528,14 +630,18 @@ pub async fn run_discover_sync(db: Db) -> Result<(i32, String)> {
             next_url = res.get("next").and_then(|v| v.as_str()).map(|s| s.to_string());
         }
 
+        keep_judged(&db, "METRON", &metron_judged).await;
         (releases, Vec::new())
     } else {
         // Run both categories concurrently (parity with Promise.all). Either error fails the job.
         let (new_res, pop_res) = tokio::join!(
-            cfg.fetch_category(&db.pool, &client, COMICVINE, "store_date:desc"),
-            cfg.fetch_category(&db.pool, &client, COMICVINE, "cover_date:desc")
+            cfg.fetch_category_judged(&db.pool, &client, COMICVINE, "store_date:desc"),
+            cfg.fetch_category_judged(&db.pool, &client, COMICVINE, "cover_date:desc")
         );
-        (new_res?, pop_res?)
+        let ((new_items, new_judged), (pop_items, pop_judged)) = (new_res?, pop_res?);
+        keep_judged(&db, "COMICVINE", &new_judged).await;
+        keep_judged(&db, "COMICVINE", &pop_judged).await;
+        (new_items, pop_items)
     };
 
     upsert_setting(&db, "discover_cache_new", &serde_json::to_string(&new_releases)?).await?;
@@ -572,6 +678,7 @@ mod tests {
             manga_filter_mode: mode.to_string(),
             allowed_manga_pubs: vec!["viz media".to_string()],
             manga_publishers: vec!["viz media".to_string(), "kodansha".to_string()],
+            western_publishers: vec!["marvel".to_string(), "dc comics".to_string()],
         }
     }
 
@@ -714,6 +821,7 @@ mod tests {
             manga_filter_mode: manga_mode.to_string(),
             allowed_manga_pubs: Vec::new(),
             manga_publishers: Vec::new(),
+            western_publishers: Vec::new(),
         }
     }
 
@@ -818,4 +926,59 @@ mod tests {
         assert_eq!(names(&c.unwrap()), ["Alpha #1", "Beta #1", "Gamma #1"]);
         assert_eq!(names(&d.unwrap()), ["Alpha #1", "Beta #1", "Gamma #1"]);
     }
+
+    // beta.044: the sync asks the shared classifier with what the library and the kept verdicts say.
+    async fn with_verdict_tables(pool: &sqlx::AnyPool) {
+        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "metadataSource" TEXT NOT NULL, "metadataId" TEXT, "isManga" BOOLEAN NOT NULL DEFAULT false, "isMangaSource" TEXT)"#).execute(pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "MangaVerdict" (id TEXT PRIMARY KEY, "metadataSource" TEXT NOT NULL, "volumeId" TEXT NOT NULL, verdict TEXT NOT NULL, source TEXT NOT NULL, "mangaType" TEXT, evidence TEXT, "checkedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"#).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hide_all_hides_a_volume_an_admin_or_the_library_calls_manga_and_reports_what_it_judged() {
+        let base = discover_comicvine(200, 200).await;
+        let pool = discover_pool().await;
+        with_verdict_tables(&pool).await;
+        // Volume 10 (Marvel): an admin marked it manga on Discover. Volume 20 (Blocked Press): unknown.
+        sqlx::query(r#"INSERT INTO "MangaVerdict" (id, "metadataSource", "volumeId", verdict, source) VALUES ('v', 'COMICVINE', '10', 'MANGA', 'ADMIN')"#).execute(&pool).await.unwrap();
+
+        let (items, judged) = discover_cfg(false, &[], "HIDE_ALL").fetch_category_judged(&pool, &Client::new(), &base, "store_date:desc").await.unwrap();
+
+        assert_eq!(names(&items), ["Beta #1"], "the admin's manga mark hides Marvel's volume; Gamma's volume can't be judged");
+        let by_id: HashMap<String, (&str, String)> = judged.iter().map(|(id, c, _)| (id.clone(), (c.verdict, c.source.clone()))).collect();
+        assert_eq!(by_id.get("10"), Some(&("MANGA", "ADMIN".to_string())));
+        assert_eq!(by_id.get("20"), Some(&("UNKNOWN", "NONE".to_string())));
+
+        // A library series flagged manga does it too.
+        sqlx::query(r#"DELETE FROM "MangaVerdict""#).execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, "metadataSource", "metadataId", "isManga") VALUES ('s', 'COMICVINE', '20', true)"#).execute(&pool).await.unwrap();
+        let (items, _) = discover_cfg(false, &[], "HIDE_ALL").fetch_category_judged(&pool, &Client::new(), &base, "store_date:desc").await.unwrap();
+        assert_eq!(names(&items), ["Alpha #1"], "a library series flagged manga hides its volume");
+    }
+
+    #[tokio::test]
+    async fn show_all_builds_the_same_feed_and_judges_nothing() {
+        let base = discover_comicvine(200, 200).await;
+        let pool = discover_pool().await;
+        with_verdict_tables(&pool).await;
+        sqlx::query(r#"INSERT INTO "MangaVerdict" (id, "metadataSource", "volumeId", verdict, source) VALUES ('v', 'COMICVINE', '10', 'MANGA', 'ADMIN')"#).execute(&pool).await.unwrap();
+
+        let (items, judged) = discover_cfg(false, &[], "SHOW_ALL").fetch_category_judged(&pool, &Client::new(), &base, "store_date:desc").await.unwrap();
+
+        assert_eq!(names(&items), ["Alpha #1", "Beta #1", "Gamma #1"]);
+        assert!(judged.is_empty());
+    }
+
+    #[test]
+    fn a_metron_series_record_s_publisher_and_genres_decide_like_comicvine_s() {
+        let hide = cfg("HIDE_ALL", false);
+        let facts = |publisher: &str, genres: &[&str]| MangaFacts { publisher: publisher.into(), concepts: genres.iter().map(|g| g.to_string()).collect(), ..Default::default() };
+        assert!(!hide.judge_metron("VIZ Media", "Naruto", "", facts("VIZ Media", &[])).0);
+        assert!(!hide.judge_metron("Metron", "Chainsaw Man", "", facts("Metron", &["Manga", "Horror"])).0, "the series record's Manga genre");
+        assert!(hide.judge_metron("Marvel", "Spider-Man", "", facts("Marvel", &["Super-Hero"])).0);
+        let admin_comic = MangaFacts { admin: Some("COMIC".into()), ..facts("VIZ Media", &["Manga"]) };
+        assert!(hide.judge_metron("VIZ Media", "Not Manga After All", "", admin_comic).0, "an admin's 'not manga' shows it");
+        assert_eq!(genre_names(Some(&json!([{"id": 1, "name": "Manga"}, "Horror", 7]))), vec!["Manga".to_string(), "Horror".to_string()]);
+        assert!(genre_names(None).is_empty());
+    }
 }
+

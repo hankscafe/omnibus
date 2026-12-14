@@ -14,7 +14,10 @@ const mocks = vi.hoisted(() => ({
     settingUpsert: vi.fn(),
     transaction: vi.fn(),
     syncSchedules: vi.fn(),
+    mangaFilterSettings: vi.fn(),
+    queueSyncs: vi.fn(),
 }));
+vi.mock('@/lib/discover-manga-filter', () => ({ mangaFilterSettings: mocks.mangaFilterSettings, queueSyncsIfMangaFilterChanged: mocks.queueSyncs }));
 
 vi.mock('next-auth/next', () => ({ getServerSession: mocks.getServerSession }));
 
@@ -53,6 +56,17 @@ describe("Settings save leaves the app's own rows alone", () => {
         mocks.transaction.mockImplementation(async (fn: any) => fn({ systemSetting: { upsert: mocks.settingUpsert } }));
         auditLog.mockResolvedValue(undefined);
         mocks.syncSchedules.mockResolvedValue(undefined);
+    });
+
+    // beta.044: a save hands the manga filter as it was and the rows it wrote to the Discover rebuild check.
+    it('hands the manga filter before and after the save to the Discover rebuild check', async () => {
+        mocks.mangaFilterSettings.mockResolvedValue({ discover_manga_filter_mode: 'SHOW_ALL' });
+        mocks.queueSyncs.mockResolvedValue(true);
+
+        const res = await POST(mockReq({ settings: { discover_manga_filter_mode: 'HIDE_ALL', setup_complete: 'true' } }));
+
+        expect(res.status).toBe(200);
+        expect(mocks.queueSyncs).toHaveBeenCalledWith({ discover_manga_filter_mode: 'SHOW_ALL' }, expect.arrayContaining([['discover_manga_filter_mode', 'HIDE_ALL']]));
     });
 
     it('writes the admin settings and skips every runtime row the page posted back', async () => {

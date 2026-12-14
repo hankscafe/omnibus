@@ -470,6 +470,16 @@ pub async fn run_for_you_sync(db: Db) -> Result<(usize, String)> {
     let mut items: Vec<Value> = Vec::new();
     let mut filtered = 0usize;
     let mut reprints = 0usize;
+    // beta.044: the shared manga classifier (manga_verdict.rs) with what the library and the kept verdicts
+    // say about these volumes - an admin's "manga" mark hides one, an admin's "not manga" shows one - and
+    // what it judged is kept, as the Discover sync does. Only while a manga mode hides something.
+    let classifies = cfg.manga_filter_mode != "SHOW_ALL";
+    let known = if classifies {
+        crate::manga_verdict::KnownVolumes::load(&db.pool, "COMICVINE", &candidates.iter().map(|c| c.volume_id.clone()).collect::<Vec<_>>()).await
+    } else {
+        crate::manga_verdict::KnownVolumes::default()
+    };
+    let mut judged: Vec<crate::discover::Judged> = Vec::new();
     for c in &candidates {
         let Some(v) = details.get(&c.volume_id) else { continue };
         let count = v.get("count_of_issues").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -480,7 +490,13 @@ pub async fn run_for_you_sync(db: Db) -> Result<(usize, String)> {
         }
         // Discover's is_valid reads an issue-shaped item: wrap the volume the way that feed sees it.
         let wrapped = json!({ "volume": v, "deck": v.get("deck").cloned().unwrap_or(Value::Null), "description": v.get("description").cloned().unwrap_or(Value::Null) });
-        if !cfg.is_valid(&wrapped) { filtered += 1; continue; }
+        let (shown, classified) = cfg.judge(&wrapped, &known);
+        if let (true, Some(verdict)) = (classifies, classified) {
+            let publisher = v.pointer("/publisher/name").and_then(|x| x.as_str()).unwrap_or("");
+            let evidence = crate::discover::discover_evidence(&verdict, publisher).replace("(Discover)", "(For You)");
+            judged.push((c.volume_id.clone(), verdict, evidence));
+        }
+        if !shown { filtered += 1; continue; }
         let deck = v.get("deck").and_then(|x| x.as_str()).unwrap_or("").trim();
         items.push(json!({
             "volumeId": c.volume_id,
@@ -503,6 +519,7 @@ pub async fn run_for_you_sync(db: Db) -> Result<(usize, String)> {
         "items": items,
     });
     crate::discover::upsert_setting(&db, CACHE_KEY, &payload.to_string()).await?;
+    crate::discover::keep_judged(&db, "COMICVINE", &judged).await;
 
     let n = payload["items"].as_array().map(|a| a.len()).unwrap_or(0);
     Ok((n, format!(

@@ -11,7 +11,7 @@ import { Importer } from '@/lib/importer';
 import { getErrorMessage } from '@/lib/utils/error';
 import { detectManga } from '@/lib/manga-detector';
 import { MANGA_REQUESTS_DISABLED, isListImportSource, mangaRequestsEnabled } from '@/lib/request-manga';
-import { mangaVerdictKey } from '@/lib/manga-verdict';
+import { keptMangaVerdict, mangaVerdictKey } from '@/lib/manga-verdict';
 import { DiscordNotifier } from '@/lib/discord';
 import { Mailer } from '@/lib/mailer';
 import { seriesFolderSegments } from '@/lib/utils/naming';
@@ -89,7 +89,11 @@ export async function POST(request: NextRequest) {
                 knownSeries = null;
             }
         }
-        const isManga = knownSeries ? knownSeries.isManga : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year), verdictKey: mangaVerdictKey(targetMetadataSource, cvId) });
+        // beta.044: with no series, a verdict already kept for the volume is taken before detecting again.
+        const kept = knownSeries ? null : await keptMangaVerdict(mangaVerdictKey(targetMetadataSource, cvId));
+        const isManga = knownSeries ? knownSeries.isManga
+            : kept ? kept.isManga
+            : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year), verdictKey: mangaVerdictKey(targetMetadataSource, cvId) });
         if (isManga && !(await mangaRequestsEnabled())) {
             return NextResponse.json({ error: MANGA_REQUESTS_DISABLED }, { status: 403 });
         }

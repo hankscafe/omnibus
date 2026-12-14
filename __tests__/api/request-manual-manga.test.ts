@@ -38,6 +38,7 @@ vi.mock('@/lib/db', () => ({
         library: { findMany: vi.fn() },
         systemSetting: { findUnique: vi.fn(), findMany: vi.fn() },
         downloadClient: { findMany: vi.fn() },
+        mangaVerdict: { findUnique: vi.fn() },
     }
 }));
 
@@ -94,6 +95,13 @@ describe('manual requests and manga (beta.040)', () => {
         (prisma.series.findUnique as any).mockResolvedValue({ isManga: true });
 
         expect((await manual({})).status).toBe(403);
+        expect(detectManga).not.toHaveBeenCalled();
+    });
+
+    it('takes a kept verdict for the volume before detecting (beta.044)', async () => {
+        switchedOff();
+        (prisma as any).mangaVerdict.findUnique.mockResolvedValueOnce({ verdict: 'MANGA', source: 'ADMIN' });
+        expect((await manual({ name: 'Western-sounding Title' })).status).toBe(403);
         expect(detectManga).not.toHaveBeenCalled();
     });
 

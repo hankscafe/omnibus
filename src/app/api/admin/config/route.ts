@@ -13,6 +13,7 @@ import { SECRET_SETTING_KEYS } from '@/lib/secret-keys';
 import { testAnnasArchiveKey } from '@/lib/annas-test';
 import { isRuntimeSettingKey, SERVER_ONLY_SETTING_KEYS } from '@/lib/runtime-setting-keys';
 import type { AdminConfigPayload } from '@/types/api/config';
+import { mangaFilterSettings, queueSyncsIfMangaFilterChanged } from '@/lib/discover-manga-filter';
 
 // Masked on the way out: every credential stored encrypted (apprise_url included - it can carry basic
 // auth), plus two that aren't encrypted but still mustn't reach the browser. Derived from
@@ -274,6 +275,9 @@ export async function POST(request: Request) {
         }
     }
 
+    // beta.044: the manga filter as it was, so a change to it can rebuild Discover after the save.
+    const mangaFilterBefore = await mangaFilterSettings();
+
     await prisma.$transaction(async (tx) => {
 
         for (const [key, stringValue] of preparedSettings) {
@@ -413,6 +417,8 @@ export async function POST(request: Request) {
         // for minutes while the button sat disabled and the save looked lost. The schedules
         // reconcile in the background exactly as before; the response never waits on Redis.
         Promise.resolve(syncSchedules()).catch(e => Logger.log(`Failed to sync BullMQ schedules: ${getErrorMessage(e)}`, 'error'));
+        // Fire-and-forget for the same reason: Discover and For You are rebuilt when the manga filter changed.
+        void queueSyncsIfMangaFilterChanged(mangaFilterBefore, preparedSettings);
     }
 
     return NextResponse.json({ success: true, warnings: gateWarnings });

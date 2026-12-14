@@ -76,6 +76,7 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                                         <SelectItem value="HIDE_ALL">Hide All Manga</SelectItem>
                                     </SelectContent>
                                 </Select>
+                                <p className="text-[10px] text-muted-foreground">Applies to New Releases, Popular and For You. A title counts as manga when an admin marked it so (the &quot;This is manga&quot; button on a Discover item), when your library has its series as manga, or by its publisher, its genres or what AniList says about it. A title nothing has decided yet stays visible. Saving a change here rebuilds Discover.</p>
                             </div>
         
                             {config.discover_manga_filter_mode === "ALLOWED_ONLY" && (
@@ -111,7 +112,7 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                                 <h3 className="text-lg font-bold text-foreground flex items-center gap-2 pb-2">
                                     <Database className="w-5 h-5 text-primary" /> Auto-Tagging Logic
                                 </h3>
-                                <p className="text-[0.8rem] text-muted-foreground">Omnibus automatically detects if an imported series is Manga based on the publisher. Customize the keywords used for detection below.</p>
+                                <p className="text-[0.8rem] text-muted-foreground">Omnibus detects whether a series is manga from these publisher lists first, then from its genres, the file&apos;s ComicInfo and AniList. A publisher on the Western list is always a comic. The same lists decide manga on Discover.</p>
                             </div>
                             <Button
                                 variant="outline"

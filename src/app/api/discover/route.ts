@@ -7,6 +7,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
+import { showByMangaMode } from '@/lib/discover-manga-filter';
 
 export async function GET(request: Request) {
   try {
@@ -35,7 +36,8 @@ export async function GET(request: Request) {
       });
 
       if (cache && cache.value) {
-          const allResults = JSON.parse(cache.value);
+          // beta.044: the manga mode asked again with what is known now (an admin's mark, the library).
+          const allResults = await showByMangaMode(JSON.parse(cache.value));
           const slice = allResults.slice(offset, offset + limit);
 
           // --- FIX: Cross-reference with Library and Requests ---

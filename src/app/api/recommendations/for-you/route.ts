@@ -11,6 +11,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { getErrorMessage } from '@/lib/utils/error';
 import { Logger } from '@/lib/logger';
+import { showByMangaMode } from '@/lib/discover-manga-filter';
 
 export const dynamic = 'force-dynamic';
 
@@ -48,7 +49,8 @@ export async function GET(request: Request) {
 
         let parsed: { builtAt?: string; seeds?: any[]; items?: ForYouItem[]; reason?: string };
         try { parsed = JSON.parse(cache.value); } catch { parsed = {}; }
-        const all: ForYouItem[] = Array.isArray(parsed.items) ? parsed.items : [];
+        // beta.044: the manga mode asked again with what is known now (an admin's mark on Discover).
+        const all: ForYouItem[] = await showByMangaMode(Array.isArray(parsed.items) ? parsed.items : []);
         const ids = all.map(i => String(i.volumeId));
 
         // Stale-between-rebuilds exclusions: acquired / attached / requested since, and this user's

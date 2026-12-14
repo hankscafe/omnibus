@@ -85,6 +85,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
   const { toast } = useToast()
   const [interactiveQuery, setInteractiveQuery] = useState<{ query: string, type: 'volume' | 'issue' } | null>(null)
   const [monitorPrompt, setMonitorPrompt] = useState<{ id: number, name: string, image: string, year: string, publisher: string, directSource?: string, metadataSource?: string } | null>(null);
+  const [markingManga, setMarkingManga] = useState(false)
 
   useEffect(() => {
     const savedLimit = localStorage.getItem(`omnibus-grid-limit-${type}`);
@@ -155,6 +156,30 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
       })
       .finally(() => setLoadingRelated(false))
   }, [selectedComic?.volumeId, selectedComic])
+
+  // beta.044: an admin says whether this volume is manga. Discover, Popular and For You follow it at their
+  // next read; a request for it takes it. A library series with that id is changed in its own dialog.
+  const markManga = async (isManga: boolean) => {
+    if (!selectedComic) return
+    setMarkingManga(true)
+    try {
+      const res = await fetch('/api/admin/manga-verdict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ metadataSource: selectedComic.metadataSource || 'COMICVINE', volumeId: String(selectedComic.volumeId), isManga }),
+      })
+      const data = await res.json().catch(() => ({})) as { error?: string; librarySays?: string | null }
+      if (!res.ok) throw new Error(data.error || 'The mark was not saved.')
+      toast({
+        title: isManga ? 'Marked as manga' : 'Marked as not manga',
+        description: [isManga ? 'Discover hides it while manga is hidden.' : 'Discover shows it.', data.librarySays].filter(Boolean).join(' '),
+      })
+    } catch (e) {
+      toast({ title: 'Mark failed', description: e instanceof Error ? e.message : String(e), variant: 'destructive' })
+    } finally {
+      setMarkingManga(false)
+    }
+  }
 
   const handleRequest = async (id: number, name: string, image: string | null, year: string, type: 'volume' | 'issue', publisher: string, monitored: boolean = false, directSource?: string, issueNumber?: string, monitorOnly: boolean = false, metadataSource: string = 'COMICVINE') => {
     if (!canRequest) {
@@ -463,6 +488,13 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                                               <><SearchIcon className="w-4 h-4 text-primary shrink-0" /> <span className="leading-tight">Interactive Search</span></>
                                           )}
                                       </Button>
+                                      {session?.user?.role === 'ADMIN' && !!selectedComic.volumeId && String(selectedComic.volumeId) !== '0' && (
+                                          <div className="w-full flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground" data-testid="manga-mark">
+                                              <span>Is this manga?</span>
+                                              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={markingManga} onClick={() => markManga(true)}>This is manga</Button>
+                                              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={markingManga} onClick={() => markManga(false)}>This is not manga</Button>
+                                          </div>
+                                      )}
                                   </div>
                                 );
                             })()}

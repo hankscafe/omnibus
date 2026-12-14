@@ -1,0 +1,21 @@
+{
+  "_about": "v1.4.12-beta.044: the one manga classifier Discover, Popular, For You and the requests share. Read by omnibus-engine/src/manga_verdict.rs (classify) and __tests__/lib/manga-classify.test.ts (classifyManga), so the twins can't drift. Facts: admin = an admin's word for the volume (an ADMIN verdict, or the library series' ADMIN flag); libraryManga = a library series with this id is flagged manga; stored = a kept verdict from AniList / MangaUpdates / ComicInfo. The lists are the built-in defaults unless a case gives its own. `shown` is per manga mode: HIDE_ALL, ALLOWED_ONLY with allowed = [\"viz media\"], SHOW_ALL.",
+  "cases": [
+    { "why": "an admin's 'manga' wins over everything", "facts": { "admin": "MANGA", "publisher": "Marvel Comics" }, "verdict": "MANGA", "source": "ADMIN", "shown": [false, false, true] },
+    { "why": "an admin's 'not manga' wins over a manga publisher and a library flag", "facts": { "admin": "COMIC", "libraryManga": true, "publisher": "VIZ Media" }, "verdict": "COMIC", "source": "ADMIN", "shown": [true, true, true] },
+    { "why": "a library series flagged manga hides its volume though its publisher is on no list", "facts": { "libraryManga": true, "publisher": "Dark Horse Comics" }, "verdict": "MANGA", "source": "SERIES", "shown": [false, false, true] },
+    { "why": "a manga publisher", "facts": { "publisher": "VIZ Media LLC" }, "verdict": "MANGA", "source": "PUBLISHER", "shown": [false, true, true] },
+    { "why": "a manga publisher not on the allowed list is hidden under Allowed Only", "facts": { "publisher": "Kodansha USA" }, "verdict": "MANGA", "source": "PUBLISHER", "shown": [false, false, true] },
+    { "why": "a manga concept (ComicVine) or genre (Metron)", "facts": { "publisher": "Unknown", "concepts": ["Superhero", "Manga"] }, "verdict": "MANGA", "source": "CONCEPT", "shown": [false, false, true] },
+    { "why": "a genre with a macron still counts", "facts": { "publisher": "Unknown", "concepts": ["Shōnen"] }, "verdict": "MANGA", "source": "CONCEPT", "shown": [false, false, true] },
+    { "why": "a Western publisher is a comic: shown in every mode", "facts": { "publisher": "Marvel Comics", "concepts": ["Superhero"] }, "verdict": "COMIC", "source": "WESTERN", "shown": [true, true, true] },
+    { "why": "DC is a comic even when AniList once matched the title", "facts": { "publisher": "DC Comics", "stored": { "verdict": "MANGA", "source": "ANILIST" } }, "verdict": "COMIC", "source": "WESTERN", "shown": [true, true, true] },
+    { "why": "a kept AniList answer for an unlisted publisher", "facts": { "publisher": "Other", "stored": { "verdict": "MANGA", "source": "ANILIST" } }, "verdict": "MANGA", "source": "ANILIST", "shown": [false, false, true] },
+    { "why": "a kept MangaUpdates 'not manga'", "facts": { "publisher": "Ablaze", "stored": { "verdict": "COMIC", "source": "MANGAUPDATES" } }, "verdict": "COMIC", "source": "MANGAUPDATES", "shown": [true, true, true] },
+    { "why": "a kept UNKNOWN stays unknown: shown until it is decided", "facts": { "publisher": "Ablaze", "stored": { "verdict": "UNKNOWN", "source": "ANILIST" } }, "verdict": "UNKNOWN", "source": "NONE", "shown": [true, true, true] },
+    { "why": "nothing known: shown", "facts": { "publisher": "" }, "verdict": "UNKNOWN", "source": "NONE", "shown": [true, true, true] },
+    { "why": "a library comic flag that isn't the admin's never un-hides a manga concept", "facts": { "publisher": "Unknown", "concepts": ["Manga"], "libraryManga": false }, "verdict": "MANGA", "source": "CONCEPT", "shown": [false, false, true] },
+    { "why": "an admin's own lists: 'titan comics' moved off the Western list", "facts": { "publisher": "Titan Comics", "mangaPublishers": ["viz media"], "westernPublishers": ["marvel", "dc comics"] }, "verdict": "UNKNOWN", "source": "NONE", "shown": [true, true, true] },
+    { "why": "a manga concept beats the Western list (the order before beta.044, kept)", "facts": { "publisher": "Image Comics", "concepts": ["Manga"] }, "verdict": "MANGA", "source": "CONCEPT", "shown": [false, false, true] }
+  ]
+}

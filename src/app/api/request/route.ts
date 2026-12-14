@@ -8,7 +8,7 @@ import { SystemNotifier } from '@/lib/notifications';
 import { evaluateTrophies } from '@/lib/trophy-evaluator'; 
 import { detectManga } from '@/lib/manga-detector'; 
 import { MANGA_REQUESTS_DISABLED, isListImportSource, mangaRequestsEnabled, seriesNameOfRequest } from '@/lib/request-manga';
-import { mangaVerdictKey } from '@/lib/manga-verdict';
+import { keptMangaVerdict, mangaVerdictKey } from '@/lib/manga-verdict';
 import { providerSeriesFacts } from '@/lib/provider-series';
 import { isReleasedYet } from '@/lib/utils';
 import { searchAndDownload, processAutomationQueue } from '@/lib/automation';
@@ -253,9 +253,14 @@ export async function POST(request: NextRequest) {
             })) ?? null;
         } catch {}
     }
+    // beta.044: with no series, a verdict already kept for the volume (an admin's mark on Discover, an
+    // earlier detection) is taken before the detector is asked again.
+    const requestKey = mangaVerdictKey(metadataSource, resolvedCvId);
+    const kept = existingSeries ? null : await keptMangaVerdict(requestKey);
     const isManga = existingSeries
         ? existingSeries.isManga
-        : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year), verdictKey: mangaVerdictKey(metadataSource, resolvedCvId) });
+        : kept ? kept.isManga
+        : await detectManga({ name, publisher: { name: safePublisher }, year: parseInt(year), verdictKey: requestKey });
 
     if (isManga && !(await mangaRequestsEnabled())) {
         return NextResponse.json({ error: MANGA_REQUESTS_DISABLED }, { status: 403 });
@@ -682,11 +687,17 @@ export async function PATCH(request: NextRequest) {
       // Without one (beta.040): a manga list import's request is manga; anything else is detected by its
       // SERIES name ("Naruto", not "Naruto #700" - AniList never matches the issue's name) with the
       // provider's publisher and start year when the request has a volume id.
+      // beta.044: a verdict already kept for the volume (an admin's mark, an earlier detection) next.
+      const keptForApproval = seriesIsManga === null && !isListImportSource(reqRecord.metadataSource)
+          ? await keptMangaVerdict(mangaVerdictKey(reqRecord.metadataSource, reqRecord.volumeId))
+          : null;
       let isManga: boolean;
       if (seriesIsManga !== null) {
           isManga = seriesIsManga;
       } else if (isListImportSource(reqRecord.metadataSource)) {
           isManga = true;
+      } else if (keptForApproval) {
+          isManga = keptForApproval.isManga;
       } else {
           const facts = reqRecord.volumeId && reqRecord.volumeId !== "0"
               ? await providerSeriesFacts(reqRecord.metadataSource || 'COMICVINE', reqRecord.volumeId)

@@ -31,7 +31,8 @@ vi.mock('@/lib/db', () => ({
         user: { findUnique: vi.fn() },
         request: { create: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), count: vi.fn() },
         series: { upsert: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn() },
-        systemSetting: { findUnique: vi.fn(), findMany: vi.fn() }
+        systemSetting: { findUnique: vi.fn(), findMany: vi.fn() },
+        mangaVerdict: { findUnique: vi.fn() }
     }
 }));
 
@@ -267,6 +268,62 @@ describe('API: request approval without a Series row (PATCH, beta.040)', () => {
             await approve();
             expect(searchAndDownload).toHaveBeenCalledWith('req-9', 'Chainsaw Man', '', '', true, false, JOB_PRIORITY.REQUESTED);
         }
+        expect(detectManga).not.toHaveBeenCalled();
+        expect(providerSeriesFacts).not.toHaveBeenCalled();
+    });
+});
+
+// beta.044: with no series, a verdict already kept for the volume (an admin's mark on Discover, an earlier
+// detection) is taken before the detector is asked again.
+describe('API: a kept manga verdict (beta.044)', () => {
+    beforeEach(() => {
+        (getToken as any).mockResolvedValue({ id: 'admin-1', role: 'ADMIN', autoApproveRequests: true, name: 'Admin' });
+        (prisma.user.findUnique as any).mockResolvedValue({ id: 'admin-1', role: 'ADMIN', canRequest: true, autoApproveRequests: true });
+        (prisma.systemSetting.findMany as any).mockResolvedValue([]);
+        (prisma.series.findUnique as any).mockResolvedValue(null);
+        (prisma.series.findFirst as any).mockResolvedValue(null);
+        (prisma.request.create as any).mockResolvedValue({ id: 'req-1', status: 'PENDING' });
+        (prisma.request.findFirst as any).mockResolvedValue(null);
+        (prisma.request.update as any).mockResolvedValue({});
+        (prisma.request.count as any).mockResolvedValue(0);
+        (detectManga as any).mockReset().mockResolvedValue(false);
+        (prisma as any).mangaVerdict.findUnique.mockReset().mockResolvedValue(null);
+    });
+
+    it("refuses a volume an admin marked manga while manga requests are off, without detecting", async () => {
+        (prisma.systemSetting.findUnique as any).mockImplementation(settingsByKey({ manga_requests_enabled: 'false' }));
+        (prisma as any).mangaVerdict.findUnique.mockResolvedValue({ verdict: 'MANGA', source: 'ADMIN' });
+
+        const res = await POST(issueRequest('Totally Western Title #1'));
+
+        expect(res.status).toBe(403);
+        expect(detectManga).not.toHaveBeenCalled();
+        expect((prisma as any).mangaVerdict.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { metadataSource_volumeId: { metadataSource: 'COMICVINE', volumeId: '123' } } }));
+    });
+
+    it('takes a kept "not manga" too, and still detects when only an UNKNOWN is kept', async () => {
+        (prisma.systemSetting.findUnique as any).mockImplementation(settingsByKey({ manga_requests_enabled: 'false' }));
+        (prisma as any).mangaVerdict.findUnique.mockResolvedValue({ verdict: 'COMIC', source: 'ANILIST' });
+        (detectManga as any).mockResolvedValue(true);
+        expect((await POST(issueRequest('Naruto #700'))).status).toBe(200);
+        expect(detectManga).not.toHaveBeenCalled();
+
+        (prisma as any).mangaVerdict.findUnique.mockResolvedValue({ verdict: 'UNKNOWN', source: 'DISCOVER' });
+        expect((await POST(issueRequest('Naruto #700'))).status).toBe(403);
+        expect(detectManga).toHaveBeenCalledTimes(1);
+    });
+
+    it('an approval with no series takes the kept verdict before asking the provider or the detector', async () => {
+        (prisma.systemSetting.findUnique as any).mockImplementation(settingsByKey());
+        (prisma.request.findUnique as any).mockResolvedValue({
+            id: 'req-9', userId: 'user-1', volumeId: '555', metadataSource: 'COMICVINE', activeDownloadName: 'Berserk #3', downloadLink: null,
+            createdAt: new Date(), user: { username: 'reader', email: null },
+        });
+        (prisma as any).mangaVerdict.findUnique.mockResolvedValue({ verdict: 'MANGA', source: 'ADMIN' });
+
+        await PATCH(new NextRequest('http://localhost/api/request', { method: 'PATCH', body: JSON.stringify({ id: 'req-9', status: 'PENDING' }) }));
+
+        expect(searchAndDownload).toHaveBeenCalledWith('req-9', 'Berserk #3', '', '', true, false, JOB_PRIORITY.REQUESTED);
         expect(detectManga).not.toHaveBeenCalled();
         expect(providerSeriesFacts).not.toHaveBeenCalled();
     });

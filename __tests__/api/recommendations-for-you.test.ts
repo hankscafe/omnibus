@@ -15,7 +15,9 @@ const mocks = vi.hoisted(() => ({
     dismissalUpsert: vi.fn(),
     dismissalDeleteMany: vi.fn(),
     log: vi.fn(),
+    showByMangaMode: vi.fn(async <T,>(items: T[]) => items),
 }));
+vi.mock('../../src/lib/discover-manga-filter', () => ({ showByMangaMode: mocks.showByMangaMode }));
 
 vi.mock('next-auth/next', () => ({ getServerSession: mocks.getServerSession }));
 vi.mock('../../src/app/api/auth/[...nextauth]/options', () => ({ getAuthOptions: vi.fn().mockResolvedValue({}) }));
@@ -77,6 +79,15 @@ describe('GET /api/recommendations/for-you', () => {
         expect(body.total).toBe(1);
         // The dismissal lookup is scoped to the caller.
         expect(mocks.dismissalFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: 'u1' }) }));
+    });
+
+    // beta.044: the manga mode is asked again at read time, so an admin's mark applies before the next sync.
+    it('leaves out what the manga mode hides now, before paging', async () => {
+        mocks.settingFindUnique.mockResolvedValue(cache([item('1', 'A'), item('2', 'Berserk'), item('3', 'C')]));
+        mocks.showByMangaMode.mockImplementationOnce(async (items: unknown[]) => (items as { volumeId: string }[]).filter(i => i.volumeId !== '2'));
+        const body = await (await GET(new Request('http://localhost/api/recommendations/for-you?limit=2'))).json();
+        expect(body.items.map((i: { volumeId: string }) => i.volumeId)).toEqual(['1', '3']);
+        expect(mocks.showByMangaMode).toHaveBeenCalledTimes(1);
     });
 
     it('pages with offset/limit over the visible set', async () => {

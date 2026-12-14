@@ -18,6 +18,7 @@ mod backup;
 mod diagnostics;
 mod manga_detector;
 mod manga_type;
+mod manga_verdict;
 mod matcher;
 mod metadata_cache;
 mod metron_client;

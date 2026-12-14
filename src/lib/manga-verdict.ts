@@ -11,7 +11,8 @@ import { Logger } from './logger';
 import { getErrorMessage } from './utils/error';
 
 export type MangaVerdictValue = 'MANGA' | 'COMIC' | 'UNKNOWN';
-export type MangaVerdictSource = 'ADMIN' | 'PUBLISHER' | 'CONCEPT' | 'WESTERN' | 'COMICINFO' | 'ANILIST' | 'MANGAUPDATES' | 'SERIES';
+// DISCOVER: an UNKNOWN the engine's Discover / For You sync kept (beta.044), for the fill job to ask about.
+export type MangaVerdictSource = 'ADMIN' | 'PUBLISHER' | 'CONCEPT' | 'WESTERN' | 'COMICINFO' | 'ANILIST' | 'MANGAUPDATES' | 'SERIES' | 'DISCOVER';
 
 export interface MangaVerdictKey {
     metadataSource: string;
@@ -46,6 +47,19 @@ export async function setAdminMangaVerdict(key: MangaVerdictKey | null | undefin
         await prisma.mangaVerdict.upsert({ where: { metadataSource_volumeId: key }, update: data, create: { ...key, ...data } });
     } catch (e) {
         Logger.log(`[Manga Verdict] Couldn't keep the admin's verdict for ${key.metadataSource} ${key.volumeId}: ${getErrorMessage(e)}`, 'warn');
+    }
+}
+
+/** A decided verdict kept for `key` - an admin's, or MANGA / COMIC from any source - or null (none, an
+ *  UNKNOWN, or the table can't be read). The request routes take it before asking the detector again. */
+export async function keptMangaVerdict(key: MangaVerdictKey | null | undefined): Promise<{ isManga: boolean; source: string } | null> {
+    if (!key) return null;
+    try {
+        const row = await prisma.mangaVerdict.findUnique({ where: { metadataSource_volumeId: key }, select: { verdict: true, source: true } });
+        if (!row || (row.verdict !== 'MANGA' && row.verdict !== 'COMIC')) return null;
+        return { isManga: row.verdict === 'MANGA', source: row.source };
+    } catch {
+        return null;
     }
 }
 

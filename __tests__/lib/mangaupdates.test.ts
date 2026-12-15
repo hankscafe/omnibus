@@ -24,6 +24,7 @@ const SERIES = {
     authors: [{ name: 'MIURA Kentarou', type: 'Author' }, { name: 'MIURA Kentarou', type: 'Artist' }, { name: 'Studio Gaga', type: 'Artist' }],
     publishers: [{ publisher_name: 'Hakusensha', type: 'Original' }, { publisher_name: 'Dark Horse', type: 'English', notes: 'Deluxe Edition' }],
     image: { url: { original: 'https://cdn.mangaupdates.com/image/i1.jpg', thumb: 'x' } },
+    description: 'Guts, a former mercenary...<br>',
 };
 
 describe('reading MangaUpdates replies', () => {
@@ -40,7 +41,7 @@ describe('reading MangaUpdates replies', () => {
             associated: ['ベルセルク', 'Berserk (Deluxe)'], type: 'Manga', year: 1989, status: '42 Volumes (Ongoing)', completed: false, licensed: true,
             genres: ['Action', 'Seinen'], authors: ['MIURA Kentarou'], artists: ['MIURA Kentarou', 'Studio Gaga'],
             publishers: { original: ['Hakusensha'], english: [{ name: 'Dark Horse', notes: 'Deluxe Edition' }] },
-            cover: 'https://cdn.mangaupdates.com/image/i1.jpg',
+            cover: 'https://cdn.mangaupdates.com/image/i1.jpg', description: 'Guts, a former mercenary...<br>',
         });
     });
 

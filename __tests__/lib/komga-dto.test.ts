@@ -356,3 +356,34 @@ describe('komga dto: books, pages, libraries, collections', () => {
         expect(dto).toEqual(expect.objectContaining({ id: 'col_1', name: 'Bat-family', ordered: false, seriesIds: [], filtered: false }));
     });
 });
+
+// beta.048: a manga series' MangaUpdates link gives Komga its alternate titles and link, and fills only
+// what ComicVine / Metron left blank; a comic's DTO is the same whatever is stored.
+describe('toSeriesDto and the MangaUpdates link', () => {
+    const INFO = JSON.stringify({ v: 1, fetchedAt: 1, title: 'Berserk', url: 'https://www.mangaupdates.com/series/x/berserk', associated: ['ベルセルク', 'Berserk (Deluxe)'],
+        type: 'Manga', authors: ['MIURA Kentarou'], artists: ['Studio Gaga'], publishers: { original: [], english: [] }, description: 'Guts<br>the Black Swordsman' });
+    const counts = { booksCount: 1, booksReadCount: 0, booksInProgressCount: 0 };
+
+    it('adds the alternate titles and the link for a manga, and keeps its own summary and authors', () => {
+        const dto = toSeriesDto(baseSeries({ isManga: true, mangaLinkBy: 'AUTO', mangaInfo: INFO }), counts, [{ name: 'Kentaro Miura', role: 'writer' }]);
+        expect(dto.metadata.alternateTitles).toEqual([{ label: 'MangaUpdates', title: 'ベルセルク' }, { label: 'MangaUpdates', title: 'Berserk (Deluxe)' }]);
+        expect(dto.metadata.links).toEqual([{ label: 'MangaUpdates', url: 'https://www.mangaupdates.com/series/x/berserk' }]);
+        expect(dto.metadata.summary).toBe('Gotham after Rebirth.');
+        expect(dto.booksMetadata.authors).toEqual([{ name: 'Kentaro Miura', role: 'writer' }]);
+    });
+
+    it("fills a blank summary and empty authors from MangaUpdates", () => {
+        const dto = toSeriesDto(baseSeries({ isManga: true, mangaLinkBy: 'ADMIN', mangaInfo: INFO, description: null }), counts, []);
+        expect(dto.metadata.summary).toBe('Guts\nthe Black Swordsman');
+        expect(dto.booksMetadata.authors).toEqual([{ name: 'MIURA Kentarou', role: 'writer' }, { name: 'Studio Gaga', role: 'penciller' }]);
+    });
+
+    it("gives a comic exactly the DTO it had, a stray link and all", () => {
+        const plain = toSeriesDto(baseSeries({ description: null }), counts, []);
+        const stray = toSeriesDto(baseSeries({ description: null, mangaLinkBy: 'AUTO', mangaInfo: INFO }), counts, []);
+        expect(stray).toEqual(plain);
+        expect(stray.metadata.alternateTitles).toEqual([]);
+        expect(stray.metadata.links).toEqual([]);
+    });
+});
+

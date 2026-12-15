@@ -10,15 +10,16 @@
 import { prisma } from './db';
 import { Logger } from './logger';
 import { getErrorMessage } from './utils/error';
-import { mangaTypeFromCountry, mangaTypeFromEvidence } from './manga-type';
+import { mangaTypeFromCountry, mangaTypeFromEvidence, mangaTypeFromMangaUpdates } from './manga-type';
+import { mangaInfoView } from './manga-info';
 import { askAniList } from './anilist-manga';
 
 export const ANILIST_PER_CHUNK = 10;
 export const ANILIST_GAP_MS = 2000;
 /** Sources free evidence may write over (null: never set). */
-export const REFILLABLE_SOURCES = ['NOT_FOUND', 'GENRE', 'PUBLISHER'];
+export const REFILLABLE_SOURCES = ['NOT_FOUND', 'MANGAUPDATES', 'GENRE', 'PUBLISHER'];
 
-type Row = { id: string; name: string; year: number; publisher: string | null; genres: string | null; mangaType: string | null; mangaTypeSource: string | null };
+type Row = { id: string; name: string; year: number; publisher: string | null; genres: string | null; mangaType: string | null; mangaTypeSource: string | null; mangaLinkBy?: string | null; mangaInfo?: string | null };
 
 export type AniListAnswer = { ok: true; country: string | null } | { ok: false; status?: number };
 
@@ -50,14 +51,17 @@ export async function runMangaTypeFillChunk(deps: FillDeps = {}): Promise<boolea
     const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
     const rows: Row[] = await prisma.series.findMany({
         where: { isManga: true, OR: [{ mangaTypeSource: null }, { mangaTypeSource: { in: REFILLABLE_SOURCES } }] },
-        select: { id: true, name: true, year: true, publisher: true, genres: true, mangaType: true, mangaTypeSource: true },
+        select: { id: true, name: true, year: true, publisher: true, genres: true, mangaType: true, mangaTypeSource: true, mangaLinkBy: true, mangaInfo: true },
         orderBy: { id: 'asc' },
     });
 
     let fromEvidence = 0;
     const toAsk: Row[] = [];
     for (const row of rows) {
-        const evidence = mangaTypeFromEvidence(row.genres, row.publisher);
+        // beta.048: the MangaUpdates link's type first (it knows OEL and manhwa from webtoon platforms), then
+        // the genres and the publisher.
+        const linked = mangaTypeFromMangaUpdates(mangaInfoView({ isManga: true, mangaLinkBy: row.mangaLinkBy, mangaInfo: row.mangaInfo })?.type);
+        const evidence = linked ? { mangaType: linked, mangaTypeSource: 'MANGAUPDATES' as const } : mangaTypeFromEvidence(row.genres, row.publisher);
         if (evidence) {
             if ((evidence.mangaType !== row.mangaType || evidence.mangaTypeSource !== row.mangaTypeSource) && await writeIfUnchanged(row, evidence)) fromEvidence++;
             continue;

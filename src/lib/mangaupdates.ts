@@ -40,6 +40,8 @@ export interface MuSeries {
     artists: string[];
     publishers: { original: string[]; english: { name: string; notes: string | null }[] };
     cover: string | null;
+    /** MangaUpdates' synopsis, as it sends it (HTML-ish); sanitised wherever it is shown. */
+    description: string | null;
 }
 
 export type MuAnswer<T> = { ok: true; value: T } | { ok: false; status?: number; paused?: true };
@@ -179,6 +181,7 @@ export function parseSeries(data: unknown): MuSeries | null {
             english: publishers.filter(p => p.type === 'english').map(p => ({ name: p.name, notes: p.notes })),
         },
         cover: str(image) || null,
+        description: str(d.description) || null,
     };
 }
 

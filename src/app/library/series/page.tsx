@@ -49,6 +49,8 @@ import type { LibraryIssueDetail, LibraryIssueDetailReply } from '@/types/api/li
 import type { SearchReply, SearchResult } from '@/types/api/search';
 import type { ReviewsReply, SeriesReview } from '@/types/api/reviews';
 import type { LibrarySearchReply, RenamePreviewReply, RenamePreviewRow } from '@/types/api/library';
+import { MangaInfoCard } from '@/components/manga-info-card';
+import type { MangaInfoView } from '@/lib/manga-info';
 
 // The issue the detail panel shows: a shelf row (any shelf, or a covered issue), topped up from
 // GET /api/library/issue with the credits and the description the shelf rows don't carry, and by the
@@ -141,7 +143,7 @@ function SeriesContent() {
   // not on disk; each carries `coveredBy` naming the book.
   const [coveredIssues, setCoveredIssues] = useState<CoveredIssue[]>([]);
 
-  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, mangaType?: string | null, mangaTypeSource?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
+  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, mangaType?: string | null, mangaTypeSource?: string | null, mangaInfo?: MangaInfoView | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
     name: "", cover: null, cvId: null, metadataId: null, metadataSource: 'COMICVINE', path: null, id: null, isFavorite: false, isFollowing: false, publisher: null, year: null, description: null, status: null, bookType: null, monitored: false, isManga: false, matchState: 'MATCHED', hasCustomCover: false, genres: []
   });
 
@@ -388,6 +390,7 @@ function SeriesContent() {
                 bookTypeSource: data.bookTypeSource || null,
                 mangaType: data.mangaType || null,
                 mangaTypeSource: data.mangaTypeSource || null,
+                mangaInfo: data.mangaInfo || null,
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 universe: data.universe || null,
@@ -479,7 +482,8 @@ function SeriesContent() {
   const teams = activeIssue?.teams || [];
   const locations = activeIssue?.locations || [];
 
-  const displayDescription = activeIssue?.description || seriesInfo.description || "No synopsis available.";
+  // beta.048: a manga series with no synopsis of its own shows its MangaUpdates one (sanitised by the route).
+  const displayDescription = activeIssue?.description || seriesInfo.description || seriesInfo.mangaInfo?.description || "No synopsis available.";
   const displayCover = activeIssue?.coverUrl || seriesInfo.cover;
   
   const hasCreators = writers.length > 0 || artists.length > 0 || coverArtists.length > 0 || colorists.length > 0 || letterers.length > 0;
@@ -1647,6 +1651,8 @@ function SeriesContent() {
     )}
 </div>
               </div>
+
+              {!activeIssue && seriesInfo.isManga && seriesInfo.mangaInfo && <MangaInfoCard info={seriesInfo.mangaInfo} />}
 
               <div className="space-y-3">
                   <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground px-1">

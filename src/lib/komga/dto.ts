@@ -7,6 +7,7 @@
 // so every mapper here yields a complete, typed object: arrays are never null, strings never
 // undefined, numbers never NaN. Pure functions; the DB side lives in ./data.ts.
 import { mangaDirection } from '@/lib/manga-type';
+import { mangaInfoView, plainText } from '@/lib/manga-info';
 import path from 'path';
 import { normalizeFractionNumbers } from '@/lib/utils/issue-parser';
 import { laneLabel, sortIssuesForDisplay } from '@/lib/utils/issue-sort';
@@ -24,6 +25,9 @@ export interface KomgaSeriesRow {
     libraryId?: string | null;
     isManga?: boolean | null;
     mangaType?: string | null;
+    /** beta.048: the MangaUpdates link (manga-info.ts) - alternate titles, a link and blank-only fallbacks. */
+    mangaLinkBy?: string | null;
+    mangaInfo?: string | null;
     description?: string | null;
     status?: string | null;
     genres?: string | null;
@@ -316,7 +320,11 @@ export function toCollectionDto(c: { id: string; name: string; createdAt: Date; 
     };
 }
 
-export function toSeriesDto(series: KomgaSeriesRow, counts: SeriesCounts, authors: KomgaAuthor[] = seriesAuthors(series)) {
+export function toSeriesDto(series: KomgaSeriesRow, counts: SeriesCounts, givenAuthors: KomgaAuthor[] = seriesAuthors(series)) {
+    // beta.048: a manga series' MangaUpdates link fills only what ComicVine / Metron left blank - never a comic.
+    const manga = mangaInfoView(series);
+    const authors = givenAuthors.length || !manga ? givenAuthors
+        : [...manga.authors.map(name => ({ name, role: 'writer' as const })), ...manga.artists.map(name => ({ name, role: 'penciller' as const }))];
     const created = series.createdAt.toISOString();
     // When the series last gained a file (#206 follow-up) — the same key /series/updated orders by,
     // which Paperback's update check relies on (it stops at the first lastModified older than its
@@ -344,7 +352,7 @@ export function toSeriesDto(series: KomgaSeriesRow, counts: SeriesCounts, author
             titleLock: false,
             titleSort: titleSortKey(title),
             titleSortLock: false,
-            summary: series.description ?? '',
+            summary: series.description || (manga ? plainText(manga.description) : '') || '',
             summaryLock: false,
             readingDirection: mangaDirection(series) === 'rtl' ? 'RIGHT_TO_LEFT' : 'LEFT_TO_RIGHT',
             readingDirectionLock: false,
@@ -363,9 +371,9 @@ export function toSeriesDto(series: KomgaSeriesRow, counts: SeriesCounts, author
             totalBookCountLock: false,
             sharingLabels: [] as string[],
             sharingLabelsLock: false,
-            links: [] as { label: string; url: string }[],
+            links: (manga?.url ? [{ label: 'MangaUpdates', url: manga.url }] : []) as { label: string; url: string }[],
             linksLock: false,
-            alternateTitles: [] as { label: string; title: string }[],
+            alternateTitles: (manga ? manga.associated.map(title => ({ label: 'MangaUpdates', title })) : []) as { label: string; title: string }[],
             alternateTitlesLock: false,
             created,
             lastModified,

@@ -16,7 +16,7 @@ import type { MuSearchHit, MuSeries } from '@/lib/mangaupdates';
 const hit = (over: Partial<MuSearchHit> = {}): MuSearchHit => ({ id: '1', title: 'Berserk', hitTitle: 'Berserk', type: 'Manga', year: 1989, ...over });
 const record = (over: Partial<MuSeries> = {}): MuSeries => ({
     id: '1', url: 'https://www.mangaupdates.com/series/x/berserk', title: 'Berserk', associated: [], type: 'Manga', year: 1989, status: null, completed: null,
-    licensed: null, genres: [], authors: [], artists: [], publishers: { original: [], english: [{ name: 'Dark Horse', notes: null }] }, cover: null, ...over,
+    licensed: null, genres: [], authors: [], artists: [], publishers: { original: [], english: [{ name: 'Dark Horse', notes: null }] }, cover: null, description: null, ...over,
 });
 
 describe('picking the MangaUpdates series', () => {

@@ -62,3 +62,37 @@ describe('series page file keying in manga mode (beta.037)', () => {
         expect(created.map((r: any) => r.number)).toEqual([number]);
     });
 });
+
+// beta.048: the series page gets the MangaUpdates link's record for a manga series only, its synopsis sanitised.
+describe("the series page's manga info (beta.048)", () => {
+    const INFO = JSON.stringify({ v: 1, fetchedAt: 1, title: 'Berserk', url: 'https://www.mangaupdates.com/series/x/berserk', associated: ['ベルセルク'], type: 'Manga',
+        publishers: { original: [], english: [] }, description: 'Guts<script>alert(1)</script><b>!</b>' });
+    const load = async (isManga: boolean) => {
+        (prisma.library.findMany as any).mockResolvedValue([{ id: 'lib1', path: '/library', isManga: false }]);
+        (prisma.series.findFirst as any).mockResolvedValue({
+            id: 's1', name: 'Berserk', year: 1989, folderPath: F, metadataId: '9999', metadataSource: 'COMICVINE', isManga, libraryId: 'lib1',
+            mangaLinkBy: 'AUTO', mangaInfo: INFO,
+        });
+        return (await GET(getReq(`http://localhost/api/library/series?path=${encodeURIComponent(F)}`))).json();
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        (prisma.issue.findMany as any).mockResolvedValue([]);
+        (prisma.issue.deleteMany as any).mockResolvedValue({ count: 0 });
+        (prisma.issue.createMany as any).mockResolvedValue({ count: 1 });
+        (prisma.readProgress.findMany as any).mockResolvedValue([]);
+    });
+
+    it('sends it for a manga series, with the synopsis sanitised', async () => {
+        const body = await load(true);
+        expect(body.mangaInfo).toMatchObject({ title: 'Berserk', associated: ['ベルセルク'], url: 'https://www.mangaupdates.com/series/x/berserk' });
+        expect(body.mangaInfo.description).not.toContain('<script');
+        expect(body.mangaInfo.description).toContain('Guts');
+    });
+
+    it('sends nothing for a comic', async () => {
+        expect((await load(false)).mangaInfo).toBeNull();
+    });
+});
+

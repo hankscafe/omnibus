@@ -20,7 +20,7 @@ import type { MuSearchHit, MuSeries } from '@/lib/mangaupdates';
 const muHit = (over: Partial<MuSearchHit> = {}): MuSearchHit => ({ id: '9', title: 'Tower of God', hitTitle: 'Tower of God', type: 'Manhwa', year: 2010, ...over });
 const muRecord = (over: Partial<MuSeries> = {}): MuSeries => ({
     id: '9', url: null, title: 'Tower of God', associated: [], type: 'Manhwa', year: 2010, status: null, completed: null, licensed: null,
-    genres: [], authors: [], artists: [], publishers: { original: [], english: [{ name: 'Ize Press', notes: null }] }, cover: null, ...over,
+    genres: [], authors: [], artists: [], publishers: { original: [], english: [{ name: 'Ize Press', notes: null }] }, cover: null, description: null, ...over,
 });
 const deps = (o: { aniList?: unknown; search?: unknown; get?: unknown } = {}) => ({
     aniList: vi.fn(async () => o.aniList ?? { ok: true, match: null }) as never,

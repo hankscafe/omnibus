@@ -4,6 +4,7 @@
 // onto shelves (the run, annuals in with it, collected editions, specials - each owned or missing),
 // what owned collected editions cover, and folders holding more than one file per number.
 import type { Jsonified } from './json';
+import type { MangaInfoView } from '@/lib/manga-info';
 
 /** One issue (or book) on a shelf, as the route builds it. */
 export interface SeriesIssueRow {
@@ -109,6 +110,8 @@ export interface SeriesPayload {
     /** beta.036: 'MANGA' | 'MANHWA' | 'MANHUA' | 'OEL' or null (src/lib/manga-type.ts), and who set it. */
     mangaType: string | null;
     mangaTypeSource: string | null;
+    /** beta.048: what the series' MangaUpdates link says (manga only; src/lib/manga-info.ts), its synopsis sanitised. */
+    mangaInfo: MangaInfoView | null;
     description: string | null;
     universe: string | null;
     genres: string[];

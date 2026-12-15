@@ -101,6 +101,8 @@ export interface MangaInfoV1 {
     artists: string[];
     publishers: MuSeries['publishers'];
     cover: string | null;
+    /** beta.048: MangaUpdates' synopsis (the series page and Komga fall back to it). */
+    description?: string | null;
 }
 
 export function mangaInfoOf(record: MuSeries, now: number): MangaInfoV1 {
@@ -108,6 +110,7 @@ export function mangaInfoOf(record: MuSeries, now: number): MangaInfoV1 {
         v: 1, fetchedAt: now, url: record.url, title: record.title, associated: record.associated, type: record.type, year: record.year,
         status: record.status, completed: record.completed, licensed: record.licensed, genres: record.genres,
         authors: record.authors, artists: record.artists, publishers: record.publishers, cover: record.cover,
+        description: record.description,
     };
 }
 

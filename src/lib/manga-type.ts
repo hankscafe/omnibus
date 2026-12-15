@@ -11,13 +11,14 @@
 // Who set it (Series.mangaTypeSource):
 //   ADMIN      chosen in the series dialog - never replaced.
 //   ANILIST    AniList's country of origin - asked once, replaced only by the admin.
+//   MANGAUPDATES  the series' MangaUpdates link's type (beta.048) - kept up to date with it; under AniList's.
 //   GENRE, PUBLISHER  free evidence (a Manhwa/Manhua/Webtoon genre, a Korean webtoon publisher) - kept
 //              up to date with that evidence.
 //   NOT_FOUND  AniList was asked and had no answer - never asked again; free evidence may still fill it.
 
 export const MANGA_TYPES = ['MANGA', 'MANHWA', 'MANHUA', 'OEL'] as const;
 export type MangaType = (typeof MANGA_TYPES)[number];
-export type MangaTypeSource = 'ADMIN' | 'ANILIST' | 'GENRE' | 'PUBLISHER' | 'NOT_FOUND';
+export type MangaTypeSource = 'ADMIN' | 'ANILIST' | 'MANGAUPDATES' | 'GENRE' | 'PUBLISHER' | 'NOT_FOUND';
 
 export const MANGA_TYPE_LABELS: Record<MangaType, string> = {
     MANGA: 'Manga (right-to-left)',
@@ -82,7 +83,7 @@ export function mangaTypeFromEvidence(genres: string | null | undefined, publish
 }
 
 // How firmly a type was set: the admin's choice over AniList's answer over free evidence over a NOT_FOUND.
-const SOURCE_RANK: Record<string, number> = { ADMIN: 4, ANILIST: 3, GENRE: 2, PUBLISHER: 2, NOT_FOUND: 1 };
+const SOURCE_RANK: Record<string, number> = { ADMIN: 5, ANILIST: 4, MANGAUPDATES: 3, GENRE: 2, PUBLISHER: 2, NOT_FOUND: 1 };
 const sourceRank = (s: string | null | undefined) => (s ? SOURCE_RANK[s] ?? 0 : 0);
 
 /**
@@ -93,6 +94,13 @@ const sourceRank = (s: string | null | undefined) => (s ? SOURCE_RANK[s] ?? 0 : 
 export function mergedMangaType(kept: Stored, absorbed: Stored | null | undefined): { mangaType: string | null; mangaTypeSource: string | null } | Record<string, never> {
     if (!absorbed || sourceRank(absorbed.mangaTypeSource) <= sourceRank(kept.mangaTypeSource)) return {};
     return { mangaType: absorbed.mangaType ?? null, mangaTypeSource: absorbed.mangaTypeSource ?? null };
+}
+
+const MU_TYPES: Record<string, MangaType> = { manga: 'MANGA', manhwa: 'MANHWA', manhua: 'MANHUA', oel: 'OEL' };
+
+/** beta.048: the type a MangaUpdates link's record names ("Manhwa" → MANHWA), or null. */
+export function mangaTypeFromMangaUpdates(type: string | null | undefined): MangaType | null {
+    return MU_TYPES[(type || '').trim().toLowerCase()] ?? null;
 }
 
 /** The series dialog's starting choice: the admin's own type, or 'AUTO' for a detected or blank one. */

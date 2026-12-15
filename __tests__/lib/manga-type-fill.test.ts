@@ -28,7 +28,7 @@ describe('manga type fill', () => {
         await runMangaTypeFillChunk({ aniList: vi.fn() });
         const where = mocks.findMany.mock.calls[0][0].where;
         expect(where.isManga).toBe(true);
-        expect(where.OR).toEqual([{ mangaTypeSource: null }, { mangaTypeSource: { in: ['NOT_FOUND', 'GENRE', 'PUBLISHER'] } }]);
+        expect(where.OR).toEqual([{ mangaTypeSource: null }, { mangaTypeSource: { in: ['NOT_FOUND', 'MANGAUPDATES', 'GENRE', 'PUBLISHER'] } }]);
     });
 
     it('takes the genres without asking AniList, and writes only when the value or its source changes', async () => {
@@ -133,3 +133,36 @@ describe("AniList's country of origin", () => {
         expect(body.variables).toEqual({ search: 'Solo Leveling' });
     });
 });
+
+// beta.048: the series' MangaUpdates link's type comes before the genres and the publisher, and is kept up
+// to date with the link - never over AniList's answer or the admin's choice (neither is read at all).
+describe('the manga type from MangaUpdates', () => {
+    const linked = (type: string, by = 'AUTO') => ({ mangaLinkBy: by, mangaInfo: JSON.stringify({ v: 1, title: 'Tower of God', type, publishers: { original: [], english: [] } }) });
+
+    beforeEach(() => {
+        mocks.findMany.mockReset();
+        mocks.updateMany.mockReset().mockResolvedValue({ count: 1 });
+    });
+
+    it("takes the link's type over a genre's, without asking AniList", async () => {
+        const aniList = vi.fn();
+        mocks.findMany.mockResolvedValue([row({ id: 'a', genres: '["Manhua"]', mangaType: 'MANHUA', mangaTypeSource: 'GENRE', ...linked('Manhwa') })]);
+        await runMangaTypeFillChunk({ aniList });
+        expect(written()).toEqual([{ where: { id: 'a', mangaTypeSource: 'GENRE' }, data: { mangaType: 'MANHWA', mangaTypeSource: 'MANGAUPDATES' } }]);
+        expect(aniList).not.toHaveBeenCalled();
+        expect(mocks.findMany.mock.calls[0][0].select).toMatchObject({ mangaLinkBy: true, mangaInfo: true });
+    });
+
+    it("follows the link's type when it changes, and ignores a link that isn't live", async () => {
+        mocks.findMany.mockResolvedValue([
+            row({ id: 'a', mangaType: 'MANHWA', mangaTypeSource: 'MANGAUPDATES', ...linked('OEL') }),
+            row({ id: 'b', genres: '["Manhwa"]', ...linked('Manga', 'NONE') }),
+        ]);
+        await runMangaTypeFillChunk({ aniList: vi.fn() });
+        expect(written()).toEqual([
+            { where: { id: 'a', mangaTypeSource: 'MANGAUPDATES' }, data: { mangaType: 'OEL', mangaTypeSource: 'MANGAUPDATES' } },
+            { where: { id: 'b', mangaTypeSource: null }, data: { mangaType: 'MANHWA', mangaTypeSource: 'GENRE' } },
+        ]);
+    });
+});
+

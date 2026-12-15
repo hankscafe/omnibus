@@ -20,6 +20,7 @@ import { getAccessibleLibraryPaths, canAccessPath } from '@/lib/library-access';
 import { arrivalStamp, rescanStamp } from '@/lib/file-added';
 import { isInsideLibraryRoot } from '@/lib/utils/paths';
 import { retainedChildren } from '@/lib/retained-attachments';
+import { mangaInfoView } from '@/lib/manga-info';
 import type { SeriesIssueRow, OwnedSeriesIssueRow, CoveredIssueRow, DuplicateGroup, SeriesPayload } from '@/types/api/series';
 
 export async function GET(request: Request) {
@@ -560,6 +561,11 @@ export async function GET(request: Request) {
       isManga: seriesRecord?.isManga || false,
       mangaType: seriesRecord?.mangaType || null,
       mangaTypeSource: seriesRecord?.mangaTypeSource || null,
+      // beta.048: the MangaUpdates link's record, for a manga series only; its synopsis sanitised like ours.
+      mangaInfo: (() => {
+          const info = mangaInfoView(seriesRecord);
+          return info ? { ...info, description: sanitizeDescription(info.description, null) || null } : null;
+      })(),
       // Sanitize provider HTML before it reaches the dangerouslySetInnerHTML synopsis sink (stored
       // XSS), resolving provider-relative wiki links so they stop 404ing on the Omnibus origin.
       description: sanitizeDescription(seriesRecord?.description, providerWikiBase(seriesRecord?.metadataSource)) || null,

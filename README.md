@@ -848,6 +848,9 @@ Omnibus gets its metadata from two providers, each with its own terms. You use y
 **MangaUpdates** (manga only)
 * Omnibus links each manga series to its entry on [MangaUpdates](https://www.mangaupdates.com/) and keeps what it says (alternate titles, type, status, creators, English publishers, genres) beside the series' own ComicVine or Metron metadata - never in its place. No account or key is needed. Their [API terms](https://api.mangaupdates.com/) ask for credit (Omnibus credits MangaUpdates wherever it shows their data), caching (each series' record is read again at most once a month) and reasonable spacing (one request a second, and a pause when MangaUpdates answers 429 or isn't well). Comics are never looked up. Turn it off under Settings → Discovery → Manga details from MangaUpdates.
 
+**MangaBaka** (manga only, on request)
+* Settings → Discovery → MangaBaka coverage asks [MangaBaka](https://mangabaka.org/) about up to 25 of your manga series that have a MangaUpdates link: whether it knows them, their English edition, and whether that edition's volumes have release dates, ISBNs and covers. It only reads - nothing is saved - and runs only when an admin clicks it, one request every 2 seconds, stopping when MangaBaka asks it to wait, as its [developer terms](https://mangabaka.org/developers) ask. "Copy report" copies the result. It measures what a future import of English volume dates could rely on.
+
 **Covers**
 * Cover images belong to their publishers and creators. Neither ComicVine's terms nor Metron's license covers them, and Metron's fair-use basis for hosting them doesn't extend to other apps. Omnibus downloads covers to show them in your library; whether that's allowed where you live is your call.
 
@@ -868,6 +871,7 @@ Omnibus stands on the shoulders of giants. This project was heavily inspired by 
 * **[Metron](https://metron.cloud/):** For providing another source of metadata that has allowed for additional features (Release Calendar). Metron's data is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 * **[MangaUpdates](https://www.mangaupdates.com/):** For the manga series data (alternate titles, types, creators, English publishers) Omnibus links each manga series to.
 * **[AniList](https://anilist.co/):** For the answers that tell a manga from a comic, and a manga's country of origin.
+* **[MangaBaka](https://mangabaka.org/):** For the English editions and volume details its coverage check reads (Settings → Discovery).
 
 ---
 

@@ -11,6 +11,7 @@ import { Switch } from "@/components/ui/switch"
 import { Filter, Database } from "lucide-react"
 import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_MIXED_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from "@/lib/utils/default-publishers"
 import { MangaCheckCard } from "@/components/manga-check-card"
+import { MangaBakaProbeCard } from "@/components/mangabaka-probe-card"
 
 import type { SettingsBag } from "./shared"
 
@@ -119,6 +120,7 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                             </div>
 
                             <MangaCheckCard />
+                            <MangaBakaProbeCard />
                         </div>
                     </div>
                     <div className="space-y-4 pt-6 border-t border-border mt-4">

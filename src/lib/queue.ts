@@ -865,6 +865,20 @@ export function initWorker() {
                     // beta.045: and their MangaUpdates link (manga-link.ts).
                     const { queueMangaLinkFill } = await import('@/lib/manga-link');
                     await queueMangaLinkFill();
+                    // beta.046: and undecided manga verdicts (manga-verdict-fill.ts).
+                    const { queueMangaVerdictFill } = await import('@/lib/manga-verdict-fill');
+                    await queueMangaVerdictFill();
+                    break;
+                }
+
+                case 'MANGA_VERDICT_FILL': {
+                    // beta.046: undecided manga verdicts, a chunk at a time (manga-verdict-fill.ts).
+                    const { runMangaVerdictFillChunk } = await import('@/lib/manga-verdict-fill');
+                    if (await runMangaVerdictFillChunk()) {
+                        await omnibusQueue.add('MANGA_VERDICT_FILL', { type: 'MANGA_VERDICT_FILL' }, {
+                            jobId: `MANGA_VERDICT_FILL_${Date.now()}`, priority: JOB_PRIORITY.BACKGROUND, removeOnComplete: true, removeOnFail: true,
+                        });
+                    }
                     break;
                 }
 
@@ -1369,6 +1383,9 @@ export function initWorker() {
                         const rustResponse = await fetch(ENGINE_URL + '/api/discover/sync', { method: 'POST', headers: engineHeaders() });
                         if (!rustResponse.ok) throw new Error(`Rust returned status ${rustResponse.status}`);
                         Logger.log(`[BullMQ] Rust Engine successfully took over the Discover Sync!`, 'info');
+                        // beta.046: the titles it couldn't place are looked up once the sync has kept them.
+                        const { queueMangaVerdictFill } = await import('@/lib/manga-verdict-fill');
+                        await queueMangaVerdictFill(5 * 60_000);
                     } catch (e) {
                         Logger.log(`[BullMQ] Failed to offload Discover Sync to Rust: ${getErrorMessage(e)}`, 'error');
                         throw e;
@@ -1391,6 +1408,8 @@ export function initWorker() {
                         const rustResponse = await fetch(ENGINE_URL + '/api/discover/for-you', { method: 'POST', headers: engineHeaders() });
                         if (!rustResponse.ok) throw new Error(`Rust returned status ${rustResponse.status}`);
                         Logger.log(`[BullMQ] Rust Engine successfully took over the For-You sync!`, 'info');
+                        const { queueMangaVerdictFill } = await import('@/lib/manga-verdict-fill');
+                        await queueMangaVerdictFill(5 * 60_000);
                     } catch (e) {
                         Logger.log(`[BullMQ] Failed to offload For-You sync to Rust: ${getErrorMessage(e)}`, 'error');
                         throw e;

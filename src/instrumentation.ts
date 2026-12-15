@@ -27,5 +27,8 @@ export async function register() {
         // beta.045: and manga series' MangaUpdates links (manga-link.ts), two minutes after start.
         const { queueMangaLinkFill } = await import('./lib/manga-link');
         void queueMangaLinkFill(120_000);
+        // beta.046: and undecided manga verdicts, three minutes after start.
+        const { queueMangaVerdictFill } = await import('./lib/manga-verdict-fill');
+        void queueMangaVerdictFill(180_000);
     }
 }

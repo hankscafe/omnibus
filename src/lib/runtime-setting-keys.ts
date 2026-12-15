@@ -32,6 +32,8 @@ export const RUNTIME_SETTING_KEYS = new Set<string>([
     'lookup_pause_anilist',
     // beta.045: MangaUpdates' lookups pause after a 429 or a 5xx (mangaupdates.ts).
     'lookup_pause_mangaupdates',
+    // beta.046: how many undecided manga titles were looked up today (manga-verdict-fill.ts).
+    'manga_verdict_fill_day',
     // API usage counters (Node and the engine).
     'cv_api_usage',
     'metron_api_usage',

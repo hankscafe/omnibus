@@ -20,6 +20,9 @@ const mocks = vi.hoisted(() => ({
         downloadClient: { upsert: vi.fn() },
         series: { upsert: vi.fn() },
         issue: { upsert: vi.fn() },
+        attachedVolume: { upsert: vi.fn() },
+        mangaVerdict: { upsert: vi.fn() },
+        seriesFollow: { upsert: vi.fn() },
     },
 }));
 
@@ -185,3 +188,49 @@ describe('Backup restore: the folders it brings back', () => {
         expect(mocks.storedFolderProblem).toHaveBeenCalledWith('/data/comics', expect.objectContaining({ example: '/data/comics' }));
     });
 });
+
+// beta.052: the tables backups used to leave out come back - attached volumes before the issues that point at
+// them, and the tables nothing points at matched on their own unique key.
+describe('Backup restore: the tables that were missing', () => {
+    beforeEach(() => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'admin_1', role: 'ADMIN' } });
+        mocks.settingFindUnique.mockResolvedValue({ key: 'setup_complete', value: 'true' });
+        mocks.transaction.mockImplementation(async (fn: (tx: typeof mocks.tx) => unknown) => fn(mocks.tx));
+        mocks.storedFolderProblem.mockReturnValue(null);
+        auditLog.mockResolvedValue(undefined);
+        for (const m of Object.values(mocks.tx)) m.upsert.mockReset().mockResolvedValue({});
+    });
+
+    it('restores the attached volumes after their series and before the issues', async () => {
+        await restore({
+            series: [{ id: 's1', folderPath: '/x' }],
+            attachedVolumes: [{ id: 'av1', seriesId: 's1', metadataSource: 'COMICVINE', volumeId: '9' }],
+            issues: [{ id: 'i1', seriesId: 's1', attachedVolumeId: 'av1' }],
+        });
+        const order = (m: { upsert: ReturnType<typeof vi.fn> }) => m.upsert.mock.invocationCallOrder[0];
+        expect(mocks.tx.attachedVolume.upsert).toHaveBeenCalledWith({ where: { id: 'av1' }, update: expect.anything(), create: expect.anything() });
+        expect(order(mocks.tx.series)).toBeLessThan(order(mocks.tx.attachedVolume));
+        expect(order(mocks.tx.attachedVolume)).toBeLessThan(order(mocks.tx.issue));
+    });
+
+    it("matches a manga verdict and a follow on their own unique key, the backup's row winning", async () => {
+        await restore({
+            mangaVerdicts: [{ id: 'v1', metadataSource: 'COMICVINE', volumeId: '4050', verdict: 'MANGA', source: 'ADMIN' }],
+            seriesFollows: [{ id: 'f1', userId: 'u1', seriesId: 's1' }],
+        });
+        expect(mocks.tx.mangaVerdict.upsert).toHaveBeenCalledWith({
+            where: { metadataSource_volumeId: { metadataSource: 'COMICVINE', volumeId: '4050' } },
+            update: { metadataSource: 'COMICVINE', volumeId: '4050', verdict: 'MANGA', source: 'ADMIN' },
+            create: { id: 'v1', metadataSource: 'COMICVINE', volumeId: '4050', verdict: 'MANGA', source: 'ADMIN' },
+        });
+        expect(mocks.tx.seriesFollow.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { userId_seriesId: { userId: 'u1', seriesId: 's1' } } }));
+    });
+
+    it('restores an older backup without these tables as before', async () => {
+        const res = await restore({ series: [{ id: 's1', folderPath: '/x' }] });
+        expect(res.status).toBe(200);
+        expect(mocks.tx.attachedVolume.upsert).not.toHaveBeenCalled();
+        expect(mocks.tx.mangaVerdict.upsert).not.toHaveBeenCalled();
+    });
+});
+

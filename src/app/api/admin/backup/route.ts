@@ -85,7 +85,15 @@ export async function GET() {
                     // Permissions + per-user reader settings — historically backed up by neither the
                     // Node route nor the Rust engine; included so they survive a restore round-trip.
                     { name: 'userLibraryAccess', model: prisma.userLibraryAccess },
-                    { name: 'readerPreferences', model: prisma.readerPreference }
+                    { name: 'readerPreferences', model: prisma.readerPreference },
+                    // v1.4.12-beta.052: missing until now - a series' attached annuals and collected editions
+                    // (their issues point at them), its credits (For You's ledger), follows, For You's
+                    // dismissals, and the manga verdicts (an admin's Manga / Not manga marks among them).
+                    { name: 'attachedVolumes', model: prisma.attachedVolume },
+                    { name: 'seriesCredits', model: prisma.seriesCredit },
+                    { name: 'seriesFollows', model: prisma.seriesFollow },
+                    { name: 'recommendationDismissals', model: prisma.recommendationDismissal },
+                    { name: 'mangaVerdicts', model: prisma.mangaVerdict }
                 ];
 
                 let firstTable = true;

@@ -88,6 +88,20 @@ export async function POST(request: Request) {
                 }
             };
 
+            // beta.052: a table nothing points at is matched on its own unique key, not its id, so a restore
+            // into a database that has since kept the same credit / follow / verdict under another id doesn't
+            // fail the whole restore on the unique key; the backup's row wins.
+            type Upserts = { upsert(args: { where: object; update: object; create: object }): Promise<unknown> };
+            const restoreByKey = async (dataArray: unknown, model: Upserts, keyName: string, keyFields: string[]) => {
+                if (!Array.isArray(dataArray)) return;
+                for (const item of dataArray as Record<string, unknown>[]) {
+                    const { id: _id, ...rest } = item;
+                    void _id;
+                    const key = Object.fromEntries(keyFields.map(f => [f, item[f]]));
+                    await model.upsert({ where: { [keyName]: key }, update: rest, create: item });
+                }
+            };
+
             await restoreTable(backup.data.users, tx.user);
             await restoreTable(backup.data.settings, tx.systemSetting, 'key');
             await restoreTable(backup.data.libraries, tx.library);
@@ -98,6 +112,8 @@ export async function POST(request: Request) {
             await restoreTable(backup.data.searchAcronyms, tx.searchAcronym);
             await restoreTable(backup.data.trophies, tx.trophy);
             await restoreTable(backup.data.series, tx.series);
+            // beta.052: a series' attached volumes before its issues - an annual's issue points at its volume.
+            await restoreTable(backup.data.attachedVolumes, tx.attachedVolume);
             await restoreTable(backup.data.collections, tx.collection);
             await restoreTable(backup.data.readingLists, tx.readingList);
             await restoreTable(backup.data.issues, tx.issue);
@@ -126,6 +142,12 @@ export async function POST(request: Request) {
             // restored above; older backups lack these keys and restoreTable no-ops on them.
             await restoreTable(backup.data.userLibraryAccess, tx.userLibraryAccess);
             await restoreTable(backup.data.readerPreferences, tx.readerPreference);
+            // beta.052: series credits, follows, For You's dismissals and the manga verdicts (their users and
+            // series are restored above; older backups lack these keys and restoreTable no-ops on them).
+            await restoreByKey(backup.data.seriesCredits, tx.seriesCredit, 'seriesId_source_kind_providerId', ['seriesId', 'source', 'kind', 'providerId']);
+            await restoreByKey(backup.data.seriesFollows, tx.seriesFollow, 'userId_seriesId', ['userId', 'seriesId']);
+            await restoreByKey(backup.data.recommendationDismissals, tx.recommendationDismissal, 'userId_source_volumeId', ['userId', 'source', 'volumeId']);
+            await restoreByKey(backup.data.mangaVerdicts, tx.mangaVerdict, 'metadataSource_volumeId', ['metadataSource', 'volumeId']);
             // Generous limit: restore is a one-time op on an idle DB and large libraries are slow.
         }, { maxWait: 15000, timeout: 600000 });
 

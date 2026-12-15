@@ -107,6 +107,12 @@ fn backup_tables() -> Vec<(&'static str, &'static str)> {
         // here (and in the Node route) so they survive a backup/restore round-trip.
         ("userLibraryAccess", "UserLibraryAccess"),
         ("readerPreferences", "ReaderPreference"),
+        // v1.4.12-beta.052: missing until now (admin/backup/route.ts lists the same).
+        ("attachedVolumes", "AttachedVolume"),
+        ("seriesCredits", "SeriesCredit"),
+        ("seriesFollows", "SeriesFollow"),
+        ("recommendationDismissals", "RecommendationDismissal"),
+        ("mangaVerdicts", "MangaVerdict"),
     ]
 }
 
@@ -259,6 +265,8 @@ mod tests {
             "readingListItems", "issueReports", "digestHistory", "hosterAccounts", "apiKeys",
             "opdsKeys", "koreaderSyncs", "favorites", "reviews", "bookmarks", "dailyReadingStats",
             "dailyIssueReads", "auditLogs", "userLibraryAccess", "readerPreferences",
+            // v1.4.12-beta.052 (backup-tables-parity.test.ts reads the restore route itself)
+            "attachedVolumes", "seriesCredits", "seriesFollows", "recommendationDismissals", "mangaVerdicts",
         ];
         let mut backup_keys: Vec<&str> = backup_tables().iter().map(|(k, _)| *k).collect();
         let mut restore_sorted: Vec<&str> = restore_keys.to_vec();

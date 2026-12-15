@@ -17,6 +17,7 @@ mod naming;
 mod backup;
 mod diagnostics;
 mod manga_detector;
+mod manga_info;
 mod manga_type;
 mod manga_verdict;
 mod matcher;

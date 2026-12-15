@@ -180,6 +180,9 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
         }
     }
 
+    // beta.050: what each manga series' MangaUpdates link says, for the fields its issues and the series left blank.
+    let manga_infos = crate::manga_info::load(&db, &involved_series).await;
+
     // 1. Build the full ComicInfo XML for each issue (in the async context, where we have the data).
     let mut tasks = Vec::new();
     for row in &rows {
@@ -196,7 +199,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
             log::warn!("[Writer] Issue id on {} #{} is duplicated across different numbers in the series — omitting it from ComicInfo.xml (issue #194 guard).", series_name, number);
         }
 
-        let xml_content = build_comic_info_xml(row, omit_issue_id);
+        let xml_content = build_comic_info_xml(row, omit_issue_id, manga_infos.get(&series_id));
         log::debug!("[Metadata Writer Debug] Generated XML content for: {} #{}", series_name, number);
 
         tasks.push(EmbedTask { file_path, xml_content, series_id });
@@ -245,7 +248,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
 /// Builds the full ComicInfo.xml (parity with metadata-writer.ts writeComicInfo — all ~21 tags).
 /// `omit_issue_id` blanks the issue-level provider id (issue #194 (c3)): a suspect id must never
 /// be embedded into a file, where it would outlive the DB and re-poison future scans.
-fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String {
+fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool, manga: Option<&crate::manga_info::MangaInfo>) -> String {
     let g = |c: &str| -> Option<String> { row.try_get::<Option<String>, _>(c).unwrap_or(None) };
 
     let series_name = g("series_name").unwrap_or_default();
@@ -267,8 +270,10 @@ fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String 
         let iv = clean_json_array(g(issue_col).as_deref());
         if !iv.is_empty() { iv } else { clean_json_array(g(series_col).as_deref()) }
     };
-    let writers = paired("writers", "series_writers");
-    let artists = paired("artists", "series_artists");
+    // beta.050: a manga series' MangaUpdates link is a third tier, under the issue and the series (manga only).
+    let third = |own: String, names: Option<&Vec<String>>| if own.is_empty() { names.map(|n| n.join(", ")).unwrap_or_default() } else { own };
+    let writers = third(paired("writers", "series_writers"), manga.map(|m| &m.authors));
+    let artists = third(paired("artists", "series_artists"), manga.map(|m| &m.artists));
     let characters = paired("characters", "series_characters");
     let cover_artists = paired("coverArtists", "series_cover_artists");
     let colorists = paired("colorists", "series_colorists");
@@ -280,6 +285,11 @@ fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String 
     let mut genre_list = parse_json_array(g("genres").as_deref());
     if genre_list.is_empty() {
         genre_list = parse_json_array(g("series_genres").as_deref());
+    }
+    if genre_list.is_empty() {
+        if let Some(m) = manga {
+            genre_list = m.genres.clone();
+        }
     }
     if is_manga && !genre_list.iter().any(|x| x == "Manga") {
         genre_list.push("Manga".to_string());
@@ -399,7 +409,8 @@ fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String 
         (_, Some(id)) if is_metron_series => format!("https://metron.cloud/series/{}/", id),
         (Some(id), _) if is_cv_issue => format!("https://comicvine.gamespot.com/issue/4000-{}/", id),
         (_, Some(id)) if is_cv_series => format!("https://comicvine.gamespot.com/volume/4050-{}/", id),
-        _ => String::new(),
+        // beta.050: a manga with no ComicVine or Metron link points at its MangaUpdates entry.
+        _ => manga.and_then(|m| m.url.clone()).unwrap_or_default(),
     };
 
     let cv_vol_id = if is_cv_series { series_id_ok.unwrap_or("") } else { "" };
@@ -810,6 +821,24 @@ pub(crate) async fn write_series_json(db: &Db, series_id: &str) -> bool {
     let series_is_manga = series.try_get::<i64, _>("isManga").is_ok_and(|v| v != 0);
     if let Some(manga_type) = series.try_get::<Option<String>, _>("mangaType").unwrap_or(None).filter(|s| series_is_manga && !s.is_empty()) {
         omnibus_block.insert("manga_type".to_string(), serde_json::Value::String(manga_type));
+    }
+    // beta.050: the MangaUpdates link (and who set it), while the series is manga, so a rebuilt database can
+    // keep an admin's pick or "none". Read on its own: a database without the columns has none.
+    if series_is_manga {
+        let link = sqlx::query(r#"SELECT "mangaLinkSource", "mangaLinkId", "mangaLinkBy" FROM "Series" WHERE id = $1"#)
+            .bind(series_id).fetch_optional(&db.pool).await.ok().flatten();
+        if let Some(link) = link {
+            let by: Option<String> = link.try_get("mangaLinkBy").ok().flatten();
+            if let Some(by) = by.filter(|b| matches!(b.as_str(), "AUTO" | "ADMIN" | "NONE")) {
+                let mut entry = serde_json::Map::new();
+                if by != "NONE" {
+                    if let Some(source) = link.try_get::<Option<String>, _>("mangaLinkSource").ok().flatten() { entry.insert("source".into(), serde_json::Value::String(source)); }
+                    if let Some(id) = link.try_get::<Option<String>, _>("mangaLinkId").ok().flatten() { entry.insert("id".into(), serde_json::Value::String(id)); }
+                }
+                entry.insert("by".into(), serde_json::Value::String(by));
+                omnibus_block.insert("manga_link".to_string(), serde_json::Value::Object(entry));
+            }
+        }
     }
     if !omnibus_block.is_empty() {
         series_json["omnibus"] = serde_json::Value::Object(omnibus_block);
@@ -2113,5 +2142,93 @@ mod tests {
         assert!(!writes_comicinfo(Some("false"), None), "off: Omnibus never writes ComicInfo.xml on its own");
         assert!(writes_comicinfo(Some("false"), Some(true)), "an edit's own toggle wins (the Smart Matcher's Write to file)");
         assert!(!writes_comicinfo(Some("true"), Some(false)), "...including its keep-in-Omnibus choice");
+    }
+    // beta.050: a manga series' MangaUpdates link fills the Writer, Penciller, Genre and Web its issues and
+    // the series left blank - never over their own values, never for a comic - and series.json keeps the link.
+    async fn embed_with_manga_link(tag: &str, is_manga: i64, series_cols: &str, series_vals: &str, issue_cols: &str, issue_vals: &str) -> (String, serde_json::Value) {
+        let base = std::env::temp_dir().join(format!("omnibus_mu_{}_{}", tag, uuid::Uuid::new_v4()));
+        let folder = base.join("Berserk");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cbz = folder.join("Berserk v01.cbz");
+        {
+            let mut zw = ZipWriter::new(File::create(&cbz).unwrap());
+            zw.start_file("01.jpg", SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+        }
+        let db_file = base.join("mu.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        for ddl in [
+            r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
+            r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER,
+                "folderPath" TEXT, universe TEXT, "seriesGroup" TEXT, "isManga" INTEGER DEFAULT 0, "mangaType" TEXT,
+                "metadataId" TEXT, "metadataSource" TEXT, genres TEXT, description TEXT, status TEXT,
+                "bookType" TEXT, "cvId" INTEGER, "remoteCoverUrl" TEXT, "coverUrl" TEXT, imprint TEXT,
+                "ageRating" TEXT, "seriesJsonWritten" INTEGER DEFAULT 0,
+                writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT,
+                characters TEXT, teams TEXT, locations TEXT, "storyArcs" TEXT,
+                inker TEXT, editor TEXT, translator TEXT, tags TEXT, format TEXT,
+                "languageISO" TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                gtin TEXT, notes TEXT, "scanInformation" TEXT, review TEXT, "mainCharacterOrTeam" TEXT,
+                "alternateSeries" TEXT, "alternateNumber" TEXT, "alternateCount" INTEGER, "storyArcNumber" TEXT,
+                "mangaLinkSource" TEXT, "mangaLinkId" TEXT, "mangaLinkBy" TEXT, "mangaInfo" TEXT)"#,
+            r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "filePath" TEXT, number TEXT,
+                "isAnnual" INTEGER DEFAULT 0, "hasCustomMetadata" INTEGER DEFAULT 0, "attachedVolumeId" TEXT, "coversIssues" TEXT, name TEXT, description TEXT,
+                "releaseDate" TEXT, universe TEXT, genres TEXT, "storyArcs" TEXT,
+                writers TEXT, artists TEXT, characters TEXT, "coverArtists" TEXT, colorists TEXT,
+                letterers TEXT, teams TEXT, locations TEXT, inker TEXT, editor TEXT, translator TEXT,
+                tags TEXT, "mainCharacterOrTeam" TEXT, "alternateSeries" TEXT, "alternateNumber" TEXT,
+                "alternateCount" INTEGER, "storyArcNumber" TEXT, gtin TEXT, notes TEXT,
+                "scanInformation" TEXT, review TEXT, "communityRating" REAL, "blackAndWhite" INTEGER,
+                "metadataId" TEXT, "metadataSource" TEXT)"#,
+            r#"CREATE TABLE "AttachedVolume" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataSource" TEXT,
+                "volumeId" TEXT, kind TEXT, name TEXT, "startYear" INTEGER, "issueCount" INTEGER DEFAULT 0,
+                "retained" BOOLEAN NOT NULL DEFAULT false, "lastSyncedAt" TEXT, "createdAt" TEXT, "updatedAt" TEXT)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.expect("create schema");
+        }
+        let info = r#"{"v":1,"title":"Berserk","url":"https://www.mangaupdates.com/series/x/berserk","authors":["MIURA Kentarou"],"artists":["Studio Gaga"],"genres":["Action","Seinen"],"publishers":{"original":[],"english":[]}}"#;
+        let folder_str = folder.to_string_lossy().replace('\\', "/");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO "Series" (id, name, year, "folderPath", "isManga", "mangaLinkSource", "mangaLinkId", "mangaLinkBy", "mangaInfo"{series_cols})
+               VALUES ('s1', 'Berserk', 1989, $1, $2, 'MANGAUPDATES', '55099564912', 'AUTO', $3{series_vals})"#
+        ))).bind(&folder_str).bind(is_manga).bind(info).execute(&db.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO "Issue" (id, "seriesId", "filePath", number{issue_cols}) VALUES ('i1', 's1', $1, '1'{issue_vals})"#
+        ))).bind(cbz.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+
+        process_embed_job(db.clone(), EmbedRequest { series_id: Some("s1".to_string()), issue_ids: None }).await.expect("embed job");
+        let xml = read_comicinfo_from_zip(&cbz).unwrap().expect("ComicInfo.xml");
+        let sj = std::fs::read_to_string(folder.join("series.json")).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(serde_json::Value::Null);
+        let _ = std::fs::remove_dir_all(&base);
+        (xml, sj)
+    }
+
+    #[tokio::test]
+    async fn a_manga_s_mangaupdates_link_fills_only_what_is_blank() {
+        let (xml, sj) = embed_with_manga_link("blank", 1, "", "", "", "").await;
+        assert!(xml.contains("<Writer>MIURA Kentarou</Writer>"), "{xml}");
+        assert!(xml.contains("<Penciller>Studio Gaga</Penciller>"), "{xml}");
+        assert!(xml.contains("<Genre>Action, Seinen, Manga</Genre>"), "{xml}");
+        assert!(xml.contains("<Web>https://www.mangaupdates.com/series/x/berserk</Web>"), "{xml}");
+        assert_eq!(sj["omnibus"]["manga_link"], serde_json::json!({ "source": "MANGAUPDATES", "id": "55099564912", "by": "AUTO" }));
+
+        // The issue's own and the series' own values win; a ComicVine id keeps ComicVine's Web.
+        let (own, _) = embed_with_manga_link("own", 1, r#", "metadataId", "metadataSource", artists, genres"#, r#", '4050', 'COMICVINE', '["Series Artist"]', '["Horror"]'"#,
+            r#", writers"#, r#", '["Issue Writer"]'"#).await;
+        assert!(own.contains("<Writer>Issue Writer</Writer>") && !own.contains("MIURA"), "{own}");
+        assert!(own.contains("<Penciller>Series Artist</Penciller>") && !own.contains("Studio Gaga"), "{own}");
+        assert!(own.contains("<Genre>Horror, Manga</Genre>"), "{own}");
+        assert!(own.contains("<Web>https://comicvine.gamespot.com/volume/4050-4050/</Web>"), "{own}");
+    }
+
+    #[tokio::test]
+    async fn a_comic_never_takes_a_stray_mangaupdates_link() {
+        let (xml, sj) = embed_with_manga_link("comic", 0, "", "", "", "").await;
+        for absent in ["MIURA", "Studio Gaga", "Seinen", "mangaupdates"] {
+            assert!(!xml.contains(absent), "a comic's ComicInfo must not carry {absent}:\n{xml}");
+        }
+        assert!(sj.get("omnibus").and_then(|o| o.get("manga_link")).is_none(), "no manga_link for a comic: {sj}");
     }
 }

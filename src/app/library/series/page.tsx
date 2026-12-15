@@ -50,6 +50,7 @@ import type { SearchReply, SearchResult } from '@/types/api/search';
 import type { ReviewsReply, SeriesReview } from '@/types/api/reviews';
 import type { LibrarySearchReply, RenamePreviewReply, RenamePreviewRow } from '@/types/api/library';
 import { MangaInfoCard } from '@/components/manga-info-card';
+import { MangaLinkPicker } from '@/components/manga-link-picker';
 import type { MangaInfoView } from '@/lib/manga-info';
 
 // The issue the detail panel shows: a shelf row (any shelf, or a covered issue), topped up from
@@ -143,7 +144,7 @@ function SeriesContent() {
   // not on disk; each carries `coveredBy` naming the book.
   const [coveredIssues, setCoveredIssues] = useState<CoveredIssue[]>([]);
 
-  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, mangaType?: string | null, mangaTypeSource?: string | null, mangaInfo?: MangaInfoView | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
+  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, mangaType?: string | null, mangaTypeSource?: string | null, mangaInfo?: MangaInfoView | null, mangaLinkBy?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
     name: "", cover: null, cvId: null, metadataId: null, metadataSource: 'COMICVINE', path: null, id: null, isFavorite: false, isFollowing: false, publisher: null, year: null, description: null, status: null, bookType: null, monitored: false, isManga: false, matchState: 'MATCHED', hasCustomCover: false, genres: []
   });
 
@@ -391,6 +392,7 @@ function SeriesContent() {
                 mangaType: data.mangaType || null,
                 mangaTypeSource: data.mangaTypeSource || null,
                 mangaInfo: data.mangaInfo || null,
+                mangaLinkBy: data.mangaLinkBy || null,
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 universe: data.universe || null,
@@ -2606,6 +2608,14 @@ function SeriesContent() {
                           </Select>
                           <p className="text-[11px] text-muted-foreground leading-snug">The reading direction in the reader and Komga apps, and the files&apos; ComicInfo. A reader setting you saved for this series still wins.</p>
                       </div>
+                  )}
+                  {editForm.isManga && seriesInfo.isManga && seriesInfo.id && (
+                      <MangaLinkPicker
+                          seriesId={seriesInfo.id}
+                          seriesName={seriesInfo.name}
+                          linkedTitle={seriesInfo.mangaInfo?.title ?? null}
+                          linkBy={seriesInfo.mangaLinkBy ?? null}
+                      />
                   )}
 
                   <Button variant="secondary" className="w-full border border-border hover:bg-muted font-semibold mt-1 h-auto py-2.5 whitespace-normal leading-snug text-center" onClick={() => { setEditModalOpen(false); setMetaMode('series'); setMetaModalOpen(true); }}>

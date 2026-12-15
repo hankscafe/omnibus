@@ -112,6 +112,8 @@ export interface SeriesPayload {
     mangaTypeSource: string | null;
     /** beta.048: what the series' MangaUpdates link says (manga only; src/lib/manga-info.ts), its synopsis sanitised. */
     mangaInfo: MangaInfoView | null;
+    /** beta.049: who set the MangaUpdates link - AUTO / ADMIN / NONE / NOT_FOUND, or null (manga only). */
+    mangaLinkBy: string | null;
     description: string | null;
     universe: string | null;
     genres: string[];

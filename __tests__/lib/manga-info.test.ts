@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mangaInfoView, plainText } from '@/lib/manga-info';
+import { alsoKnownAs, mangaInfoView, plainText } from '@/lib/manga-info';
 
 // v1.4.12-beta.048: a series' MangaUpdates info is shown only for a manga series with a live link.
 const INFO = JSON.stringify({
@@ -39,3 +39,21 @@ describe('the MangaUpdates info shown for a series', () => {
         expect(plainText(null)).toBe('');
     });
 });
+
+// beta.049: the Smart Matcher offers a manga's other names to search ComicVine / Metron by.
+describe('the names a manga is also known as', () => {
+    const info = (title: string, associated: string[]) => JSON.stringify({ v: 1, title, associated, publishers: { original: [], english: [] } });
+
+    it('lists its MangaUpdates title and alternate titles in Latin script, without its own name, at most 6', () => {
+        const row = { name: 'Shingeki no Kyojin', isManga: true, mangaLinkBy: 'AUTO', mangaInfo: info('Shingeki no Kyojin', ['Attack on Titan', '進撃の巨人', 'L\'Attaque des Titans', 'attack on titan', 'АТАКА ТИТАНОВ']) };
+        expect(alsoKnownAs(row)).toEqual(['Attack on Titan', "L'Attaque des Titans"]);
+        const many = { name: 'X', isManga: true, mangaLinkBy: 'AUTO', mangaInfo: info('A', ['B', 'C', 'D', 'E', 'F', 'G', 'H']) };
+        expect(alsoKnownAs(many)).toEqual(['A', 'B', 'C', 'D', 'E', 'F']);
+    });
+
+    it('lists nothing for a comic or a series with no live link', () => {
+        expect(alsoKnownAs({ name: 'X', isManga: false, mangaLinkBy: 'AUTO', mangaInfo: info('A', ['B']) })).toEqual([]);
+        expect(alsoKnownAs({ name: 'X', isManga: true, mangaLinkBy: 'NONE', mangaInfo: info('A', ['B']) })).toEqual([]);
+    });
+});
+

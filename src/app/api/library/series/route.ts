@@ -561,6 +561,8 @@ export async function GET(request: Request) {
       isManga: seriesRecord?.isManga || false,
       mangaType: seriesRecord?.mangaType || null,
       mangaTypeSource: seriesRecord?.mangaTypeSource || null,
+      // beta.049: who set the MangaUpdates link (Edit Info's picker), for a manga series only.
+      mangaLinkBy: seriesRecord?.isManga ? seriesRecord?.mangaLinkBy ?? null : null,
       // beta.048: the MangaUpdates link's record, for a manga series only; its synopsis sanitised like ours.
       mangaInfo: (() => {
           const info = mangaInfoView(seriesRecord);

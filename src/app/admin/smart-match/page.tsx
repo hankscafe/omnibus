@@ -33,6 +33,7 @@ import type { IssueCoversReply, IssueDetailsReply, VolumeIssueStub } from '@/typ
 import type { ArchivePreviewInfo, BulkMatchReply, BulkMatchResult, MatchSeriesFailure, MatchSeriesOk, PrefillReply, SweepInfo, UnmatchedItem } from '@/types/api/smart-match';
 import type { MatchPrefill } from '@/lib/utils/match-prefill';
 import type { PickableRequestRow, PickableRequestsReply } from '@/types/api/admin';
+import { alsoKnownAs } from '@/lib/manga-info';
 
 /** What the metadata editor opens with: the item's suggestion, plus what its "Refresh from number"
  *  and "fill from provider" need. */
@@ -143,6 +144,7 @@ export default function SmartMatchPage() {
     // same /api/search the request flow uses, pick a result, done. The exact-ID lookup below stays
     // as the advanced fallback for admins who already have the provider id.
     const [manualSearchQuery, setManualSearchQuery] = useState("");
+    const manualSearchQueryState = manualSearchQuery;
     const [manualSearchResults, setManualSearchResults] = useState<SearchResult[]>([]);
     const [manualSearchPage, setManualSearchPage] = useState(1);
     const [hasMoreManualSearch, setHasMoreManualSearch] = useState(false);
@@ -902,7 +904,9 @@ export default function SmartMatchPage() {
 
     // PRIMARY: search the provider by series name — the same endpoint Fix Match and the request
     // flow already use — and let the admin pick from a list instead of hunting provider IDs.
-    const handleManualSearch = async (loadMore = false) => {
+    // beta.049: `query` searches for one of a manga's other names without waiting on the box's state.
+    const handleManualSearch = async (loadMore = false, query?: string) => {
+        const manualSearchQuery = query ?? manualSearchQueryState;
         if (manualSearchQuery.trim().length < 2) return;
         const nextPage = loadMore ? manualSearchPage + 1 : 1;
         if (!loadMore) { setIsManualSearching(true); setManualMatchResult(null); }
@@ -1697,6 +1701,18 @@ export default function SmartMatchPage() {
                                     <span className="hidden md:inline">Search</span>
                                 </Button>
                             </div>
+                            {/* beta.049: a manga's other names (its MangaUpdates link) - ComicVine may list it under one. */}
+                            {manualMatchTarget && !manualMatchTarget.isRawFile && alsoKnownAs(manualMatchTarget).length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground" data-testid="also-known-as">
+                                    <span>Also known as:</span>
+                                    {alsoKnownAs(manualMatchTarget).map(name => (
+                                        <Button key={name} type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={isManualSearching}
+                                            onClick={() => { setManualSearchQuery(name); handleManualSearch(false, name); }}>
+                                            {name}
+                                        </Button>
+                                    ))}
+                                </div>
+                            )}
 
                             {manualSearchResults.length > 0 && (
                                 <div className="mt-2 space-y-1.5 max-h-56 overflow-y-auto pr-1 border border-border rounded-lg p-2 bg-muted/20">

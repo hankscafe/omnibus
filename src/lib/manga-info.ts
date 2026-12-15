@@ -53,6 +53,25 @@ export function mangaInfoView(row: { isManga?: boolean | null; mangaLinkBy?: str
     };
 }
 
+/** beta.049: other names a manga series is known by (its MangaUpdates title and alternate titles), in Latin
+ *  script - what ComicVine and Metron search by - without its own name, at most 6. The Smart Matcher offers
+ *  them to search by. */
+export function alsoKnownAs(row: Parameters<typeof mangaInfoView>[0] & { name?: string | null }): string[] {
+    const info = mangaInfoView(row);
+    if (!info) return [];
+    const seen = new Set([(row?.name || '').trim().toLowerCase()]);
+    const out: string[] = [];
+    for (const name of [info.title, ...info.associated]) {
+        const n = name.trim();
+        if (!n || !/^[\p{Script=Latin}\p{N}\p{P}\p{S}\s]+$/u.test(n) || !/\p{Script=Latin}/u.test(n)) continue;
+        if (seen.has(n.toLowerCase())) continue;
+        seen.add(n.toLowerCase());
+        out.push(n);
+        if (out.length === 6) break;
+    }
+    return out;
+}
+
 /** Plain text of MangaUpdates' synopsis (for Komga's summary). */
 export function plainText(html: string | null | undefined): string {
     return (html || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();

@@ -24,6 +24,7 @@ import { getMangaUpdatesSeries, searchMangaUpdates } from './mangaupdates';
 import { confirmLink, pickMangaUpdatesHit } from './manga-link';
 import { mangaTypeFromCountry } from './manga-type';
 import { recordMangaVerdict, type MangaVerdictInput } from './manga-verdict';
+import { DEFAULT_MIXED_PUBLISHERS } from './utils/default-publishers';
 
 export const VERDICT_FILL_PER_CHUNK = 10;
 export const DAILY_CAP = 40;
@@ -33,6 +34,8 @@ export interface VerdictFacts {
     name: string;
     year: number | null;
     publisher: string | null;
+    /** beta.051: its publisher puts out both comics and manga (a later English edition may match AniList). */
+    laterEditionOk?: boolean;
 }
 
 export interface VerdictFillDeps {
@@ -78,7 +81,7 @@ async function factsByKey(keys: { metadataSource: string; volumeId: string }[]):
 
 /** What AniList, then MangaUpdates, say about one volume - or null when either didn't answer (try later). */
 export async function decideUnknown(facts: VerdictFacts, deps: VerdictFillDeps = {}): Promise<MangaVerdictInput | null> {
-    const aniList = await (deps.aniList ?? askAniList)(facts.name, facts.year ?? 0);
+    const aniList = await (deps.aniList ?? askAniList)(facts.name, facts.year ?? 0, fetch, { laterEditionOk: !!facts.laterEditionOk });
     if (!aniList.ok) return null;
     if (aniList.match) {
         return { verdict: 'MANGA', source: 'ANILIST', mangaType: mangaTypeFromCountry(aniList.match.country), evidence: `AniList${aniList.match.id ? ` ${aniList.match.id}` : ''} (${aniList.match.country})` };
@@ -126,6 +129,14 @@ export async function runMangaVerdictFillChunk(deps: VerdictFillDeps = {}): Prom
     });
     if (rows.length === 0) return false;
     const facts = await factsByKey(rows);
+    // beta.051: publishers of both comics and manga.
+    const mixedRaw = (await prisma.systemSetting.findUnique({ where: { key: 'mixed_publishers' } }).catch(() => null))?.value || '';
+    const mixedList = mixedRaw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const mixed = mixedList.length ? mixedList : DEFAULT_MIXED_PUBLISHERS;
+    for (const f of facts.values()) {
+        const p = (f.publisher || '').toLowerCase();
+        f.laterEditionOk = !!p && mixed.some(m => p.includes(m));
+    }
 
     let decided = 0, asked = 0;
     for (const row of rows) {

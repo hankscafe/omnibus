@@ -214,3 +214,26 @@ describe('Manga Detector: the verdict it keeps', () => {
     });
 });
 
+// v1.4.12-beta.051: for a publisher of both comics and manga, AniList may match a later English edition.
+describe('Manga Detector: a publisher of both comics and manga', () => {
+    const berserk = { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: { Page: { media: [{ id: 30002, title: { english: 'Berserk', romaji: 'Berserk' }, format: 'MANGA', countryOfOrigin: 'JP', startDate: { year: 1989 } }] } } }) };
+
+    beforeEach(() => {
+        fetchMock.mockReset();
+        mocks.findManySettings.mockResolvedValue([]);
+        mocks.recordMangaVerdict.mockReset().mockResolvedValue(undefined);
+        aniListPace.gapMs = 0;
+        resetAniListTurns();
+    });
+
+    it("takes Dark Horse's 2003 Berserk as the 1989 manga", async () => {
+        fetchMock.mockResolvedValueOnce(berserk);
+        expect(await detectManga({ name: 'Berserk', publisher: { name: 'Dark Horse Comics' }, year: 2003 })).toBe(true);
+    });
+
+    it('but not for a publisher on no list', async () => {
+        fetchMock.mockResolvedValueOnce(berserk);
+        expect(await detectManga({ name: 'Berserk', publisher: { name: 'Small Press' }, year: 2003 })).toBe(false);
+    });
+});
+

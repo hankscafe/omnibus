@@ -89,7 +89,7 @@ describe('the verdict fill job', () => {
         ]);
         const d = deps();
         await runMangaVerdictFillChunk(d);
-        expect((d.aniList as unknown as ReturnType<typeof vi.fn>).mock.calls).toEqual([['Library Name', 2001], ['Discover Vol', 2024], ['For You Vol', 2019]]);
+        expect((d.aniList as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => c.slice(0, 2))).toEqual([['Library Name', 2001], ['Discover Vol', 2024], ['For You Vol', 2019]]);
         expect(mocks.record).toHaveBeenCalledWith({ metadataSource: 'COMICVINE', volumeId: '2' }, expect.objectContaining({ verdict: 'COMIC' }));
     });
 
@@ -130,5 +130,19 @@ describe('the verdict fill job', () => {
         mocks.seriesFindMany.mockResolvedValue([{ metadataId: '1', name: 'A', year: 2000, publisher: null }, { metadataId: '2', name: 'B', year: 2000, publisher: null }]);
         expect(await runMangaVerdictFillChunk(deps({ aniList: { ok: false, status: 503 } }))).toBe(false);
         expect(mocks.record).not.toHaveBeenCalled();
+    });
+
+    // beta.051: a publisher of both comics and manga lets AniList match a later English edition.
+    it('lets AniList match a later English edition for a publisher of both comics and manga', async () => {
+        mocks.verdictFindMany.mockResolvedValue([row('1'), row('2')]);
+        mocks.seriesFindMany.mockResolvedValue([
+            { metadataId: '1', name: 'Berserk', year: 2003, publisher: 'Dark Horse Comics' },
+            { metadataId: '2', name: 'Saga', year: 2012, publisher: 'Image Comics' },
+        ]);
+        const d = deps();
+        await runMangaVerdictFillChunk(d);
+        const calls = (d.aniList as unknown as ReturnType<typeof vi.fn>).mock.calls;
+        expect(calls[0][3]).toEqual({ laterEditionOk: true });
+        expect(calls[1][3]).toEqual({ laterEditionOk: false });
     });
 });

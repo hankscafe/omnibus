@@ -125,7 +125,7 @@ export default function SettingsPage() {
     filter_foreign_publishers: "",
     filter_junk_words: "", filter_match_ratio: "60", filter_exclude_groups: "",
     show_popular_issues: "true", show_new_releases: "true", 
-    manga_publishers: "", western_publishers: "",
+    manga_publishers: "", western_publishers: "", mixed_publishers: "",
     discover_manga_filter_mode: "SHOW_ALL", discover_manga_allowed_publishers: "",
     manga_requests_enabled: "true",
     manga_metadata_enabled: "true",

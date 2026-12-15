@@ -7,7 +7,7 @@ import { Logger } from './logger';
 import { getErrorMessage } from './utils/error';
 import { prisma } from './db';
 // Default publisher fallbacks — shared with the settings "Load Default Lists" button so they can't drift.
-import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from './utils/default-publishers';
+import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_MIXED_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from './utils/default-publishers';
 import { aniListSilence, askAniList } from './anilist-manga';
 import { recordMangaVerdict, type MangaVerdictInput } from './manga-verdict';
 import { mangaTypeFromCountry } from './manga-type';
@@ -18,7 +18,7 @@ const MANGA_CONCEPTS = [
 ];
 
 // --- NEW: In-Memory Cache to prevent N+1 DB queries during mass library scans ---
-let cachedSettings: { manga: string[], western: string[] } | null = null;
+let cachedSettings: { manga: string[], western: string[], mixed: string[] } | null = null;
 let cacheTimestamp = 0;
 
 async function getDetectorSettings() {
@@ -28,7 +28,7 @@ async function getDetectorSettings() {
     }
 
     const settings = await prisma.systemSetting.findMany({
-        where: { key: { in: ['manga_publishers', 'western_publishers'] } }
+        where: { key: { in: ['manga_publishers', 'western_publishers', 'mixed_publishers'] } }
     });
     const config = Object.fromEntries(settings.map(s => [s.key, s.value]));
     
@@ -38,7 +38,11 @@ async function getDetectorSettings() {
             : DEFAULT_MANGA_PUBLISHERS,
         western: config.western_publishers
             ? config.western_publishers.split(',').map((s: string) => s.trim().toLowerCase()).filter(Boolean)
-            : DEFAULT_WESTERN_PUBLISHERS
+            : DEFAULT_WESTERN_PUBLISHERS,
+        // beta.051: publishers of both comics and manga (default-publishers.ts).
+        mixed: config.mixed_publishers
+            ? config.mixed_publishers.split(',').map((s: string) => s.trim().toLowerCase()).filter(Boolean)
+            : DEFAULT_MIXED_PUBLISHERS,
     };
     cacheTimestamp = Date.now();
 
@@ -62,7 +66,7 @@ export async function detectManga(
 async function decideManga(comicVineData: Parameters<typeof detectManga>[0], filePath: string | null): Promise<MangaVerdictInput> {
     
     // Fetch settings (will hit RAM instantly 99% of the time)
-    const { manga: mangaPublishers, western: westernPublishers } = await getDetectorSettings();
+    const { manga: mangaPublishers, western: westernPublishers, mixed: mixedPublishers } = await getDetectorSettings();
 
     // --------------------------------------------------------
     // WATERFALL STEP 1: Check Publisher
@@ -140,7 +144,10 @@ async function decideManga(comicVineData: Parameters<typeof detectManga>[0], fil
     if (comicVineData?.name) {
         try {
             const releaseYear = parseInt(comicVineData.year) || parseInt(comicVineData.start_year) || 0;
-            const answer = await askAniList(comicVineData.name, releaseYear);
+            // beta.051: a publisher of both comics and manga may put out a later English edition of an older manga.
+            const publisherName = String(comicVineData?.publisher?.name || '').toLowerCase();
+            const laterEditionOk = !!publisherName && mixedPublishers.some((mp: string) => publisherName.includes(mp));
+            const answer = await askAniList(comicVineData.name, releaseYear, fetch, { laterEditionOk });
             if (answer.ok && answer.match) {
                 Logger.log(`[Manga Engine] Identified via AniList API Match (${answer.match.country})`, 'info');
                 return {

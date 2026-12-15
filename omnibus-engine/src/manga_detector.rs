@@ -17,8 +17,24 @@ pub(crate) const DEFAULT_MANGA_PUBLISHERS: &[&str] = &[
 ];
 pub(crate) const DEFAULT_WESTERN_PUBLISHERS: &[&str] = &[
     "marvel", "dc comics", "image comics", "idw publishing", "dynamite", "boom! studios", "valiant",
-    "archie", "oni press", "titan comics", "vault comics", "awa studios", "humanoids", "2000 ad", "zenescope",
+    "archie", "oni press", "vault comics", "awa studios", "humanoids", "2000 ad", "zenescope",
 ];
+/// beta.051: publishers of both comics and manga (default-publishers.ts' DEFAULT_MIXED_PUBLISHERS): AniList may
+/// match a later English edition of an older manga for them.
+pub(crate) const DEFAULT_MIXED_PUBLISHERS: &[&str] = &["dark horse", "titan", "udon", "ablaze", "fantagraphics", "drawn & quarterly"];
+
+/// Whether a (lower-case) publisher is on the "publishes both" list.
+pub(crate) fn publishes_both(publisher_lower: &str, mixed: &[String]) -> bool {
+    !publisher_lower.is_empty() && mixed.iter().any(|mp| !mp.is_empty() && publisher_lower.contains(mp.as_str()))
+}
+
+/// The admin's "publishes both" list (Settings → Discovery), or the defaults. Never fails.
+pub(crate) async fn mixed_publishers(db: &sqlx::AnyPool) -> Vec<String> {
+    let raw: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'mixed_publishers'"#)
+        .fetch_optional(db).await.ok().flatten();
+    let list: Vec<String> = raw.unwrap_or_default().split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    if list.is_empty() { DEFAULT_MIXED_PUBLISHERS.iter().map(|s| s.to_string()).collect() } else { list }
+}
 
 /// Fetches the manga / western publisher lists from settings (or the built-in defaults).
 /// Fetch once per scan and pass the lists into `detect_manga` to avoid N+1 queries.
@@ -69,8 +85,10 @@ pub async fn detect_manga(client: &Client, db: &sqlx::AnyPool, name: &str, publi
         return false;
     }
 
-    // Step 3: AniList GraphQL cross-reference.
-    match ask_anilist(client, db, anilist_pacer(), ANILIST_URL, name, year).await {
+    // Step 3: AniList GraphQL cross-reference - for a publisher of both comics and manga, a later English
+    // edition of an older manga counts too (beta.051).
+    let later_edition_ok = publishes_both(&pub_lower, &mixed_publishers(db).await);
+    match ask_anilist_with(client, db, anilist_pacer(), ANILIST_URL, name, year, later_edition_ok).await {
         AniListAnswer::Match { country } => {
             log::info!("[Manga Engine] Identified via AniList API Match for \"{}\" ({})", name, country);
             true
@@ -153,7 +171,14 @@ pub(crate) fn normalize_manga_title(title: &str) -> String {
 }
 
 /// The country of the first entry that passes every rule, or None.
+#[cfg(test)]
 pub(crate) fn match_anilist_media(media: &[serde_json::Value], title: &str, year: i32) -> Option<String> {
+    match_anilist_media_with(media, title, year, false)
+}
+
+/// beta.051: `later_edition_ok` - the asked title's publisher puts out both comics and manga, so an entry that
+/// started any time before the asked year (a later English edition) counts; one that started after never.
+pub(crate) fn match_anilist_media_with(media: &[serde_json::Value], title: &str, year: i32, later_edition_ok: bool) -> Option<String> {
     let want = normalize_manga_title(title);
     if want.is_empty() {
         return None;
@@ -175,7 +200,7 @@ pub(crate) fn match_anilist_media(media: &[serde_json::Value], title: &str, year
         }
         if year > 0 {
             if let Some(started) = m["startDate"]["year"].as_i64().filter(|y| *y != 0) {
-                if (year as i64 - started).abs() > 4 {
+                if (year as i64 - started).abs() > 4 && !(later_edition_ok && year as i64 > started) {
                     log::info!("[Manga Engine] AniList match rejected due to year mismatch ({} vs {})", year, started);
                     continue;
                 }
@@ -268,7 +293,14 @@ async fn arm_anilist_pause(db: &sqlx::AnyPool, retry_after_ms: Option<i64>) {
 }
 
 /// Asks AniList (at `url`) about `title`, started around `year` (0 = unknown), in `pacer`'s turn. Never fails.
+#[cfg(test)]
 pub(crate) async fn ask_anilist(client: &Client, db: &sqlx::AnyPool, pacer: &AniListPacer, url: &str, title: &str, year: i32) -> AniListAnswer {
+    ask_anilist_with(client, db, pacer, url, title, year, false).await
+}
+
+/// ask_anilist for a publisher of both comics and manga (beta.051; match_anilist_media_with).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_anilist_with(client: &Client, db: &sqlx::AnyPool, pacer: &AniListPacer, url: &str, title: &str, year: i32, later_edition_ok: bool) -> AniListAnswer {
     let search = anilist_search_title(title);
     if normalize_manga_title(&search).is_empty() {
         return AniListAnswer::NoMatch;
@@ -305,7 +337,7 @@ pub(crate) async fn ask_anilist(client: &Client, db: &sqlx::AnyPool, pacer: &Ani
         return AniListAnswer::Unknown(format!("HTTP {}", status.as_u16()));
     };
     let media = data["data"]["Page"]["media"].as_array().cloned().unwrap_or_default();
-    match match_anilist_media(&media, title, year) {
+    match match_anilist_media_with(&media, title, year, later_edition_ok) {
         Some(country) => AniListAnswer::Match { country },
         None => AniListAnswer::NoMatch,
     }
@@ -339,6 +371,8 @@ mod tests {
         year: i32,
         media: Vec<serde_json::Value>,
         country: Option<String>,
+        #[serde(default, rename = "laterEditionOk")]
+        later_edition_ok: bool,
     }
 
     #[derive(serde::Deserialize)]
@@ -364,7 +398,7 @@ mod tests {
         }
         assert!(t.cases.len() >= 15);
         for c in &t.cases {
-            assert_eq!(match_anilist_media(&c.media, &c.title, c.year), c.country, "{}", c.why);
+            assert_eq!(match_anilist_media_with(&c.media, &c.title, c.year, c.later_edition_ok), c.country, "{}", c.why);
         }
     }
 
@@ -506,5 +540,36 @@ mod tests {
         assert!(detect_manga(&client, &owned.pool, "Any Title", "VIZ Media LLC", 2020, &manga, &western).await);
         // Known western publisher → false (AniList bypassed).
         assert!(!detect_manga(&client, &owned.pool, "Any Title", "Marvel Comics", 2020, &manga, &western).await);
+    }
+
+    // beta.051: a publisher of both comics and manga lets AniList match a later English edition.
+    #[test]
+    fn a_publisher_of_both_is_told_apart() {
+        let mixed: Vec<String> = DEFAULT_MIXED_PUBLISHERS.iter().map(|s| s.to_string()).collect();
+        assert!(publishes_both("dark horse comics", &mixed));
+        assert!(publishes_both("titan comics", &mixed));
+        assert!(!publishes_both("image comics", &mixed));
+        assert!(!publishes_both("", &mixed));
+        assert!(!DEFAULT_WESTERN_PUBLISHERS.contains(&"titan comics"), "Titan left the Western list");
+    }
+
+    #[tokio::test]
+    async fn the_publishes_both_list_is_the_admin_s_or_the_defaults() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        assert_eq!(mixed_publishers(&owned.pool).await, DEFAULT_MIXED_PUBLISHERS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('mixed_publishers', ' Ablaze , Udon ,')"#).execute(&owned.pool).await.unwrap();
+        assert_eq!(mixed_publishers(&owned.pool).await, vec!["ablaze".to_string(), "udon".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_later_english_edition_matches_only_for_a_publisher_of_both() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        let db = &owned.pool;
+        let client = reqwest::Client::new();
+        let pacer = AniListPacer::new();
+        let body = r#"{"data":{"Page":{"media":[{"title":{"english":"Berserk","romaji":"Berserk"},"synonyms":[],"format":"MANGA","countryOfOrigin":"JP","startDate":{"year":1989}}]}}}"#;
+        let (url, _) = fake_anilist(200, &[], body).await;
+        assert_eq!(ask_anilist_with(&client, db, &pacer, &url, "Berserk", 2003, true).await, AniListAnswer::Match { country: "JP".into() });
+        assert_eq!(ask_anilist_with(&client, db, &pacer, &url, "Berserk", 2003, false).await, AniListAnswer::NoMatch);
     }
 }

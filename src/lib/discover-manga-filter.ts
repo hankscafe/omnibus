@@ -18,7 +18,7 @@ export interface FeedItem {
     title?: string | null;
 }
 
-const MODE_KEYS = ['discover_manga_filter_mode', 'discover_manga_allowed_publishers', 'manga_publishers', 'western_publishers'];
+const MODE_KEYS = ['discover_manga_filter_mode', 'discover_manga_allowed_publishers', 'manga_publishers', 'western_publishers', 'mixed_publishers'];
 
 const list = (raw: string | undefined, fallback: string[]) => {
     if (!raw) return fallback;

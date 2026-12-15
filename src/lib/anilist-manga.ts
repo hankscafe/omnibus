@@ -10,8 +10,10 @@
 //     quotes, punctuation, spacing, fullwidth letters, a trailing edition word such as "Deluxe Edition" or
 //     "(3-in-1 Edition)", a trailing "(1999)"); its synonyms count only when the year is known, so a bare
 //     "Monster" folder can't match some other work's alias;
-//   - it started within 4 years of the asked year, when both are known (the rule before beta.039; the
-//     English editions of older manga still fail it).
+//   - it started within 4 years of the asked year, when both are known (the rule before beta.039) - or,
+//     for a publisher of both comics and manga (laterEditionOk, beta.051: Dark Horse, Titan...), any time
+//     before it: a later English edition of an older manga (Dark Horse's Berserk, 2003, of 1989's).
+//     An edition dated before the original never matches.
 //
 // AniList not answering (a timeout, a 5xx, a 429, no connection) is "unknown", never "not manga": the
 // caller logs it and leaves the series as it was. A 429 pauses every AniList question, the engine's too,
@@ -79,7 +81,12 @@ export function normalizeMangaTitle(title: string): string {
 }
 
 /** The first entry that passes every rule above, or null. */
-export function matchAniListMedia(media: AniListMedia[] | null | undefined, title: string, year: number): AniListMatch | null {
+export interface AniListMatchOptions {
+    /** beta.051: the asked title's publisher puts out both comics and manga, so its edition may be years later. */
+    laterEditionOk?: boolean;
+}
+
+export function matchAniListMedia(media: AniListMedia[] | null | undefined, title: string, year: number, opts: AniListMatchOptions = {}): AniListMatch | null {
     const want = normalizeMangaTitle(title);
     if (!want) return null;
     for (const m of media ?? []) {
@@ -89,7 +96,7 @@ export function matchAniListMedia(media: AniListMedia[] | null | undefined, titl
         const names = [m.title?.english, m.title?.romaji, ...(year > 0 ? (m.synonyms ?? []) : [])];
         if (!names.some(n => typeof n === 'string' && normalizeMangaTitle(n) === want)) continue;
         const started = m.startDate?.year;
-        if (year > 0 && started && Math.abs(year - started) > 4) continue;
+        if (year > 0 && started && Math.abs(year - started) > 4 && !(opts.laterEditionOk && year > started)) continue;
         return { id: typeof m.id === 'number' ? m.id : null, country };
     }
     return null;
@@ -196,7 +203,7 @@ function retryAfterMs(res: Response): number | null {
 // --- The question ---------------------------------------------------------------------------------------
 
 /** Asks AniList about `title` (started around `year`; 0 = unknown). Never throws. */
-export async function askAniList(title: string, year: number, fetchImpl: typeof fetch = fetch): Promise<AniListLookup> {
+export async function askAniList(title: string, year: number, fetchImpl: typeof fetch = fetch, opts: AniListMatchOptions = {}): Promise<AniListLookup> {
     const search = aniListSearchTitle(title);
     if (!normalizeMangaTitle(search)) return { ok: true, match: null };
     const pause = await readAniListPause(Date.now());
@@ -220,7 +227,7 @@ export async function askAniList(title: string, year: number, fetchImpl: typeof 
     if (!res.ok) return { ok: false, status: res.status };
     const data = await res.json().catch(() => null) as { data?: { Page?: { media?: AniListMedia[] } } } | null;
     if (!data) return { ok: false, status: res.status };
-    return { ok: true, match: matchAniListMedia(data.data?.Page?.media, title, year) };
+    return { ok: true, match: matchAniListMedia(data.data?.Page?.media, title, year, opts) };
 }
 
 /** "paused after a rate limit" / "HTTP 503" / "no connection": why AniList gave no answer. */

@@ -9,6 +9,19 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { MetronProvider } from '@/lib/metadata/providers/metron';
 import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import type { SearchPayload, SearchResultRow } from '@/types/api/search';
+import { getServerSession } from 'next-auth/next';
+import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
+import { showByMangaMode } from '@/lib/discover-manga-filter';
+
+/** beta.051: under "Hide All Manga" (or Allowed Only), a reader's search shows the manga the mode shows, as
+ *  Discover does. An admin sees everything: the Smart Matcher and Interactive Search search through here. */
+async function forThisUser(results: SearchResultRow[], provider: string): Promise<SearchResultRow[]> {
+    const session = await getServerSession(await getAuthOptions()).catch(() => null);
+    if (session?.user?.role === 'ADMIN') return results;
+    const shown = await showByMangaMode(results.map(r => ({ ...r, volumeId: r.id, metadataSource: r.metadataSource || provider })));
+    const keep = new Set(shown.map(r => String(r.volumeId)));
+    return results.filter(r => keep.has(String(r.id)));
+}
 
 const BASE_URL = 'https://comicvine.gamespot.com/api';
 
@@ -87,7 +100,7 @@ export async function GET(request: Request) {
             const parsed = JSON.parse(cachedData.value);
             // Cache manual searches for 12 hours
             if (Date.now() - parsed.timestamp < 12 * 60 * 60 * 1000) { 
-                return NextResponse.json({ results: parsed.results, hasMore: parsed.hasMore });
+                return NextResponse.json({ results: await forThisUser(parsed.results, provider), hasMore: parsed.hasMore });
             }
         } catch (e) {}
     }
@@ -203,7 +216,7 @@ export async function GET(request: Request) {
         });
     }
 
-    return NextResponse.json({ results: finalResults, hasMore } satisfies SearchPayload);
+    return NextResponse.json({ results: await forThisUser(finalResults, provider), hasMore } satisfies SearchPayload);
 
   } catch (error) {
     Logger.log(`API Error: ${getErrorMessage(error)}`, 'error');

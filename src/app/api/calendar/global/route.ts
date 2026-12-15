@@ -8,6 +8,18 @@ import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 import { findLocalSeriesMatch } from '@/lib/utils/series-match';
 import { getMetronAuth, metronGet, MetronHttpError, MetronRateLimitError } from '@/lib/metron/client';
+import { showByMangaMode, type FeedItem } from '@/lib/discover-manga-filter';
+
+/** beta.051: under "Hide All Manga" (or Allowed Only) the Calendar shows the manga the mode shows, as Discover
+ *  does - except releases of series in the library, which their owners follow whatever the mode. */
+async function byMangaMode<T extends { inLibrary?: boolean; volumeId?: unknown; metadataSource?: string | null; publisher?: string | null; seriesName?: string | null }>(releases: T[]): Promise<T[]> {
+    const outside = releases.filter(r => !r.inLibrary);
+    if (outside.length === 0) return releases;
+    // The filter keeps the very objects it is given, so a release is kept by identity (several share a volume,
+    // and a Metron release may have no volume id at all).
+    const shown = new Set<unknown>(await showByMangaMode(outside as unknown as FeedItem[]));
+    return releases.filter(r => r.inLibrary || shown.has(r));
+}
 
 export async function GET(request: Request) {
     try {
@@ -41,7 +53,7 @@ export async function GET(request: Request) {
             return NextResponse.json({ 
                 startDate: startDateStr, 
                 endDate: endDateStr, 
-                releases: JSON.parse(cache.value) 
+                releases: await byMangaMode(JSON.parse(cache.value)) 
             });
         }
 
@@ -173,7 +185,7 @@ export async function GET(request: Request) {
             where: { key: { startsWith: `calendar_global_v16_${oldDateStr}` } }
         }).catch(()=>{});
 
-        return NextResponse.json({ startDate: startDateStr, endDate: endDateStr, releases: formattedReleases });
+        return NextResponse.json({ startDate: startDateStr, endDate: endDateStr, releases: await byMangaMode(formattedReleases) });
 
     } catch (error) {
         Logger.log(`Global Calendar API Error: ${getErrorMessage(error)}`, 'error');

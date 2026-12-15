@@ -14,7 +14,7 @@ import { isRuntimeSettingKey } from '@/lib/runtime-setting-keys';
 
 // v1.4.12-beta.039: one AniList question for "is this a manga?", shared by the detector and the type
 // fill, with the engine's twin held to the same table.
-type Case = { why: string; title: string; year: number; media: AniListMedia[]; country: string | null };
+type Case = { why: string; title: string; year: number; media: AniListMedia[]; country: string | null; laterEditionOk?: boolean };
 const table: { normalize: [string, string][]; search: [string, string][]; cases: Case[] } = JSON.parse(
     fs.readFileSync(path.join(process.cwd(), 'omnibus-engine', 'tests', 'fixtures', 'manga_anilist_match.json'), 'utf8'),
 );
@@ -34,7 +34,7 @@ describe('the shared AniList table (the engine reads it too)', () => {
     });
 
     it.each(table.cases.map(c => [c.why, c] as const))('%s', (_why, c) => {
-        expect(matchAniListMedia(c.media, c.title, c.year)?.country ?? null).toBe(c.country);
+        expect(matchAniListMedia(c.media, c.title, c.year, { laterEditionOk: c.laterEditionOk })?.country ?? null).toBe(c.country);
     });
 });
 

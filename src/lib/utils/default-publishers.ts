@@ -16,5 +16,13 @@ export const DEFAULT_MANGA_PUBLISHERS = [
 export const DEFAULT_WESTERN_PUBLISHERS = [
     "marvel", "dc comics", "image comics", "idw publishing",
     "dynamite", "boom! studios", "valiant", "archie",
-    "oni press", "titan comics", "vault comics", "awa studios", "humanoids", "2000 ad", "zenescope"
+    "oni press", "vault comics", "awa studios", "humanoids", "2000 ad", "zenescope"
+];
+
+// v1.4.12-beta.051: publishers of both comics and manga (Titan left the Western list for it: its manga line
+// was never detected). On neither list above, so their titles are judged by genres, AniList and
+// MangaUpdates; AniList may match a later English edition of an older manga for them (Dark Horse's Berserk).
+// Keep in lock-step with DEFAULT_MIXED_PUBLISHERS in omnibus-engine/src/manga_detector.rs.
+export const DEFAULT_MIXED_PUBLISHERS = [
+    "dark horse", "titan", "udon", "ablaze", "fantagraphics", "drawn & quarterly"
 ];

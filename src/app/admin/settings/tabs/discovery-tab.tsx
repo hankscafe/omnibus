@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { Filter, Database } from "lucide-react"
-import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from "@/lib/utils/default-publishers"
+import { DEFAULT_MANGA_PUBLISHERS, DEFAULT_MIXED_PUBLISHERS, DEFAULT_WESTERN_PUBLISHERS } from "@/lib/utils/default-publishers"
 import { MangaCheckCard } from "@/components/manga-check-card"
 
 import type { SettingsBag } from "./shared"
@@ -136,7 +136,8 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                                 onClick={() => setConfig({
                                     ...config,
                                     manga_publishers: DEFAULT_MANGA_PUBLISHERS.join(", "),
-                                    western_publishers: DEFAULT_WESTERN_PUBLISHERS.join(", ")
+                                    western_publishers: DEFAULT_WESTERN_PUBLISHERS.join(", "),
+                                    mixed_publishers: DEFAULT_MIXED_PUBLISHERS.join(", ")
                                 })}
                             >
                                 Load Default Lists
@@ -165,6 +166,17 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                                     className="flex-1 min-h-[80px] w-full rounded-md border border-input bg-muted/20 px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-50 text-foreground border-border resize-y"
                                 />
                                 <p className="text-[10px] opacity-0 pointer-events-none select-none hidden md:block">Spacer</p>
+                            </div>
+                            <div className="flex flex-col gap-2 md:col-span-2">
+                                <Label className="text-foreground font-semibold">Publishers of Both (Comma Separated)</Label>
+                                <textarea
+                                    rows={2}
+                                    value={config.mixed_publishers || ""}
+                                    onChange={(e) => setConfig({...config, mixed_publishers: e.target.value})}
+                                    placeholder={DEFAULT_MIXED_PUBLISHERS.join(", ")}
+                                    className="min-h-[60px] w-full rounded-md border border-input bg-muted/20 px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary text-foreground border-border resize-y"
+                                />
+                                <p className="text-[10px] text-muted-foreground">Publishers with both comics and manga lines. Their titles are judged by genre, AniList and MangaUpdates, never by publisher alone, and AniList may match their later English edition of an older manga. Empty uses the list shown.</p>
                             </div>
                         </div>
                     </div>

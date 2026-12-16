@@ -139,9 +139,13 @@ export function describeIssueFromFilename(filename: string, seriesName?: string,
 // beta.037 manga mode, first: fullwidth digits read as ASCII, and the CJK volume and chapter markers as
 // Omnibus' own - 第3巻 / 3卷 / 3권 a volume ("v3"), 第25話 / 25话 / 25回 / 25화 a chapter ("c25").
 // Parity: scanner.rs manga_normalize.
+// Fullwidth digits (U+FF10-U+FF19) as ASCII. Parity: scanner.rs fullwidth_digits_ascii.
+function fullwidthDigitsAscii(name: string): string {
+    return name.replace(/[\uFF10-\uFF19]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFF10 + 0x30));
+}
+
 function mangaNormalize(name: string): string {
-    return name
-        .replace(/[\uFF10-\uFF19]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFF10 + 0x30))
+    return fullwidthDigitsAscii(name)
         .replace(/(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[巻卷권]/g, ' v$1 ')
         .replace(/(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[話话回화]/g, ' c$1 ');
 }
@@ -188,7 +192,8 @@ function describeIssue(filename: string, seriesName?: string, manga = false): { 
     // (which collided a renamed half-issue with the real #1). Normalized once here — the recursive
     // series-hint call below re-normalizes harmlessly (idempotent).
     filename = normalizeFractionNumbers(filename);
-    if (manga) filename = mangaNormalize(filename);
+    // beta.054: fullwidth digits read as ASCII in comic mode too, as manga mode does (Parity: scanner.rs).
+    filename = manga ? mangaNormalize(filename) : fullwidthDigitsAscii(filename);
     // 2026-07-25 worklist item 9 (Kaiju No. 8): digits that belong to the TITLE must not be read as
     // issue numbers. When the caller knows the series, its name is stripped as a prefix first; a
     // filename that IS just the series name parses as a one-shot ("1") instead of the title digit.

@@ -1,5 +1,5 @@
 {
-  "_about": "beta.037: the number a file name gives, in comic mode (today's rules) and manga mode (a manga series' files), read by BOTH parsers: omnibus-engine scanner.rs (descriptor_from_filename with manga false / true) and src/lib/utils/issue-parser.ts (describeIssueFromFilename with and without { manga: true }). comic = the number with its '1' default; null = a known comic-mode drift between the two (see note), not checked. chapterOnly is the Node importer's (the engine files by the number alone).",
+  "_about": "beta.037: the number a file name gives, in comic mode (today's rules) and manga mode (a manga series' files), read by BOTH parsers: omnibus-engine scanner.rs (descriptor_from_filename with manga false / true) and src/lib/utils/issue-parser.ts (describeIssueFromFilename with and without { manga: true }). comic = the number with its '1' default; null = not checked in comic mode (none since beta.054, which settled the two drifts recorded here). chapterOnly is the Node importer's (the engine files by the number alone).",
   "cases": [
     { "file": "Berserk v03.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false },
     { "file": "Swamp Thing v2 021.cbz", "hint": "Swamp Thing", "comic": "21", "manga": "2", "chapterOnly": false, "note": "beta.038: a Western run's volume mark - why a comic must never be read in manga mode" },
@@ -29,7 +29,9 @@
     { "file": "Solo Leveling 3권.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false },
     { "file": "Solo Leveling 25화.cbz", "hint": null, "comic": "25", "manga": "25", "chapterOnly": true },
     { "file": "ベルセルク 第25話.cbz", "hint": null, "comic": "25", "manga": "25", "chapterOnly": true },
-    { "file": "ベルセルク 第３巻.cbz", "hint": null, "comic": null, "manga": "3", "chapterOnly": false, "note": "comic mode: the engine reads the fullwidth digit as \"３\" (Rust's \\d is Unicode), Node as no number (\"1\"); manga mode reads it as 3 in both" },
-    { "file": "Berserk_v03c025.cbz", "hint": null, "comic": null, "manga": "25", "chapterOnly": true, "note": "comic mode: the engine rejects the glued volume (\"1\"), Node reads it (\"3\")" }
+    { "file": "ベルセルク 第３巻.cbz", "hint": null, "comic": "3", "manga": "3", "chapterOnly": false, "note": "beta.054: fullwidth digits read as ASCII in comic mode too (the engine used to read \"３\", Node no number)" },
+    { "file": "Berserk_v03c025.cbz", "hint": null, "comic": "3", "manga": "25", "chapterOnly": true, "note": "beta.054: comic mode reads the glued volume in both (the engine used to reject \"v03c\" where Node gives the \"c\" back)" },
+    { "file": "Saga 12 covers    v2.cbz", "hint": null, "comic": "2", "manga": "2", "chapterOnly": false, "note": "beta.054: the engine checked a volume token against the text from before the cover-count strip, so this one read as glued to a letter (\"1\")" },
+    { "file": "Saga v2b.cbz", "hint": null, "comic": "2b", "manga": "2", "chapterOnly": false, "note": "beta.054: a letter after a volume number stays its own when no digit follows it (the engine's new back-off only gives it back before a digit)" }
   ]
 }

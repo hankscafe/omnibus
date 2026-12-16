@@ -1542,7 +1542,9 @@ fn descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: b
     // Issue #200: "#½" must parse as "#0.5" instead of falling through every digit rule to the
     // "1" default. Normalized once here (idempotent through the recursive hint call below).
     let normalized = crate::metadata::normalize_fraction_numbers(file_name);
-    let normalized = if manga { manga_normalize(&normalized) } else { normalized };
+    // beta.054: fullwidth digits read as ASCII in comic mode too (as manga mode does), so "第３巻" is 3 in
+    // both readers - Rust's Unicode \d read it as "３", Node's ASCII \d as no number.
+    let normalized = if manga { manga_normalize(&normalized) } else { fullwidth_digits_ascii(&normalized) };
     let file_name = normalized.as_str();
     // 2026-07-25 worklist item 9 (Kaiju No. 8): digits that belong to the TITLE must not be read as
     // issue numbers. When the caller knows the series, its name is stripped as a prefix first; a
@@ -1563,19 +1565,23 @@ fn descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: b
     issue_descriptor_from_filename_unhinted(file_name, manga)
 }
 
+/// Fullwidth digits (U+FF10-U+FF19) as ASCII. Parity: issue-parser.ts fullwidthDigitsAscii.
+fn fullwidth_digits_ascii(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+            _ => c,
+        })
+        .collect()
+}
+
 /// beta.037 manga mode, first: fullwidth digits read as ASCII, and the CJK volume and chapter markers as
 /// Omnibus' own - 第3巻 / 3卷 / 3권 a volume ("v3"), 第25話 / 25话 / 25回 / 25화 a chapter ("c25").
 /// Parity: issue-parser.ts mangaNormalize.
 fn manga_normalize(name: &str) -> String {
     static RE_CJK_VOLUME: OnceLock<Regex> = OnceLock::new();
     static RE_CJK_CHAPTER: OnceLock<Regex> = OnceLock::new();
-    let ascii: String = name
-        .chars()
-        .map(|c| match c {
-            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
-            _ => c,
-        })
-        .collect();
+    let ascii = fullwidth_digits_ascii(name);
     let re_volume = RE_CJK_VOLUME.get_or_init(|| Regex::new(r"(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[巻卷권]").unwrap());
     let re_chapter = RE_CJK_CHAPTER.get_or_init(|| Regex::new(r"(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*[話话回화]").unwrap());
     let ascii = re_volume.replace_all(&ascii, " v${1} ");
@@ -1776,6 +1782,9 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
 
     // 6. Temporarily hide Volume tokens (recording the first volume number as a tertiary fallback).
     // Emulates Node's `(?<=^|[^a-zA-Z])(?:vol...|v...)\s*0*(\d{1,3}...)(?!\d)`.
+    // beta.054: read the text as it is NOW - the cover-count strip above can shorten it, and the old
+    // bytes put the glued-letter and next-digit checks at the wrong place.
+    let bytes = clean.as_bytes();
     let mut volume_num: Option<String> = None;
     let mut no_vol = String::new();
     let mut last_end = 0;
@@ -1783,8 +1792,16 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
         let m0 = caps.get(0).unwrap();
         let g1 = caps.get(1).unwrap();
         let prev_alpha = m0.start() > 0 && bytes[m0.start() - 1].is_ascii_alphabetic();
-        let next_digit = m0.end() < bytes.len() && bytes[m0.end()].is_ascii_digit();
-        let int_len = g1.as_str().chars().take_while(|c| c.is_ascii_digit()).count();
+        // beta.054: Node's `[a-zA-Z]?(?!\d)` gives the optional letter back when a digit follows it, so
+        // "v03c025" is volume 3 ("v03"), not a rejected "v03c" - back off the letter the same way.
+        let (end, number) = match g1.as_str().as_bytes().last() {
+            Some(last) if last.is_ascii_alphabetic() && bytes.get(m0.end()).is_some_and(u8::is_ascii_digit) => {
+                (m0.end() - 1, &g1.as_str()[..g1.as_str().len() - 1])
+            }
+            _ => (m0.end(), g1.as_str()),
+        };
+        let next_digit = end < bytes.len() && bytes[end].is_ascii_digit();
+        let int_len = number.chars().take_while(|c| c.is_ascii_digit()).count();
         if prev_alpha || next_digit || int_len == 0 || int_len > 3 {
             // Not a valid volume token — keep the text as-is.
             no_vol.push_str(&clean[last_end..m0.end()]);
@@ -1792,10 +1809,10 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
             continue;
         }
         if volume_num.is_none() {
-            volume_num = Some(strip_leading_zeros(g1.as_str()));
+            volume_num = Some(strip_leading_zeros(number));
         }
         no_vol.push_str(&clean[last_end..m0.start()]);
-        last_end = m0.end();
+        last_end = end;
     }
     no_vol.push_str(&clean[last_end..]);
 

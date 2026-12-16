@@ -1657,3 +1657,59 @@ describe('Manga type fill jobs (beta.036)', () => {
         expect(mangaFillMocks.queueFill).toHaveBeenCalledTimes(1);
     });
 });
+
+// beta.056: the MangaUpdates link fill (MANGA_META_FILL, beta.045) and the manga verdict fill (MANGA_VERDICT_FILL,
+// beta.046) run a chunk at a time - the next chunk queued behind whatever waits, none once the work is done; a
+// library scan queues both, a Discover or For You sync the verdict fill five minutes later.
+const mangaJobMocks = vi.hoisted(() => ({ linkChunk: vi.fn(), queueLink: vi.fn(), verdictChunk: vi.fn(), queueVerdict: vi.fn() }));
+vi.mock('@/lib/manga-link', async (orig) => ({ ...(await orig<typeof import('@/lib/manga-link')>()), runMangaLinkChunk: mangaJobMocks.linkChunk, queueMangaLinkFill: mangaJobMocks.queueLink }));
+vi.mock('@/lib/manga-verdict-fill', async (orig) => ({ ...(await orig<typeof import('@/lib/manga-verdict-fill')>()), runMangaVerdictFillChunk: mangaJobMocks.verdictChunk, queueMangaVerdictFill: mangaJobMocks.queueVerdict }));
+
+describe('MangaUpdates link and manga verdict fill jobs (beta.056)', () => {
+    beforeEach(() => {
+        (globalThis as any).omnibusWorker = null;
+        mocks.queueAdd.mockClear();
+        mangaJobMocks.queueLink.mockReset().mockResolvedValue(undefined);
+        mangaJobMocks.queueVerdict.mockReset().mockResolvedValue(undefined);
+        mangaFillMocks.queueFill.mockReset().mockResolvedValue(undefined);
+        mangaFillMocks.scan.mockReset().mockResolvedValue(undefined);
+    });
+
+    it.each([
+        ['MANGA_META_FILL', mangaJobMocks.linkChunk],
+        ['MANGA_VERDICT_FILL', mangaJobMocks.verdictChunk],
+    ])('%s queues its next chunk only while there is more to do', async (type, chunk) => {
+        initWorker();
+        chunk.mockReset().mockResolvedValueOnce(true);
+        await mocks.workerCb.current({ id: 'm1', data: { type }, updateProgress: vi.fn() });
+        expect(chunk).toHaveBeenCalledTimes(1);
+        expect(mocks.queueAdd).toHaveBeenCalledWith(type, { type }, expect.objectContaining({ priority: JOB_PRIORITY.BACKGROUND, removeOnComplete: true }));
+
+        mocks.queueAdd.mockClear();
+        chunk.mockResolvedValueOnce(false);
+        await mocks.workerCb.current({ id: 'm2', data: { type }, updateProgress: vi.fn() });
+        expect(mocks.queueAdd).not.toHaveBeenCalled();
+    });
+
+    it('a library scan queues the link fill and the verdict fill', async () => {
+        initWorker();
+        mocks.systemSettingFindUnique.mockResolvedValue({ key: 'storage_deep_dive_last_run', value: Date.now().toString() });
+        await mocks.workerCb.current({ id: 'scan_2', data: { type: 'LIBRARY_SCAN' }, updateProgress: vi.fn() });
+        expect(mangaJobMocks.queueLink).toHaveBeenCalledTimes(1);
+        expect(mangaJobMocks.queueVerdict).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['DISCOVER_SYNC', 'FOR_YOU_SYNC'])('%s queues the verdict fill five minutes after the engine took it', async (type) => {
+        initWorker();
+        global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) }) as any;
+        await mocks.workerCb.current({ id: 's1', data: { type }, updateProgress: vi.fn() });
+        expect(mangaJobMocks.queueVerdict).toHaveBeenCalledWith(5 * 60_000);
+    });
+
+    it('a sync the engine refused queues no verdict fill', async () => {
+        initWorker();
+        global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503, json: async () => ({}) }) as any;
+        await mocks.workerCb.current({ id: 's2', data: { type: 'DISCOVER_SYNC' }, updateProgress: vi.fn() }).catch(() => undefined);
+        expect(mangaJobMocks.queueVerdict).not.toHaveBeenCalled();
+    });
+});

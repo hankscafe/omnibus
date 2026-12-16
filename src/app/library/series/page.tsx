@@ -1654,7 +1654,7 @@ function SeriesContent() {
 </div>
               </div>
 
-              {!activeIssue && seriesInfo.isManga && seriesInfo.mangaInfo && <MangaInfoCard info={seriesInfo.mangaInfo} />}
+              {!activeIssue && <MangaInfoCard isManga={seriesInfo.isManga} info={seriesInfo.mangaInfo} />}
 
               <div className="space-y-3">
                   <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground px-1">

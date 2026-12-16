@@ -5,7 +5,10 @@ import { ExternalLink } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import type { MangaInfoView } from "@/lib/manga-info"
 
-export function MangaInfoCard({ info }: { info: MangaInfoView }) {
+// beta.056: the card itself decides whether it shows - only for a manga series with MangaUpdates info - so a
+// comic never shows it, whatever link a past manga flag left behind (tested; the page only adds "no issue open").
+export function MangaInfoCard({ info, isManga }: { info: MangaInfoView | null | undefined; isManga: boolean | null | undefined }) {
+    if (!isManga || !info) return null
     const row = (label: string, value: string | null | undefined) => value ? (
         <div className="grid grid-cols-[7rem_1fr] gap-2"><dt className="text-muted-foreground">{label}</dt><dd className="text-foreground break-words">{value}</dd></div>
     ) : null

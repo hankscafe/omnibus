@@ -15,7 +15,7 @@ const info: MangaInfoView = {
 
 describe('MangaInfoCard', () => {
     it("shows what MangaUpdates says, and credits it with a link", () => {
-        render(<MangaInfoCard info={info} />);
+        render(<MangaInfoCard isManga info={info} />);
         expect(screen.getByText('Manga, 1989')).toBeInTheDocument();
         expect(screen.getByText('42 Volumes (Ongoing) · licensed in English')).toBeInTheDocument();
         expect(screen.getByText('MIURA Kentarou')).toBeInTheDocument();
@@ -30,10 +30,21 @@ describe('MangaInfoCard', () => {
     });
 
     it('still credits MangaUpdates with no link, and leaves out what it lacks', () => {
-        render(<MangaInfoCard info={{ ...info, url: null, artists: [], associated: [], englishPublishers: [] }} />);
+        render(<MangaInfoCard isManga info={{ ...info, url: null, artists: [], associated: [], englishPublishers: [] }} />);
         expect(screen.getByText(/Data from/)).toHaveTextContent('Data from MangaUpdates');
         expect(screen.queryByRole('link')).toBeNull();
         expect(screen.queryByText('Art')).toBeNull();
         expect(screen.queryByText('Also known as')).toBeNull();
+    });
+
+    // beta.056: the card decides for itself whether it shows.
+    it('shows nothing for a comic, even with MangaUpdates info left from a past manga flag', () => {
+        const { container } = render(<MangaInfoCard isManga={false} info={info} />);
+        expect(container).toBeEmptyDOMElement();
+    });
+
+    it('shows nothing for a manga series with no MangaUpdates info', () => {
+        const { container } = render(<MangaInfoCard isManga info={null} />);
+        expect(container).toBeEmptyDOMElement();
     });
 });

@@ -89,6 +89,18 @@ pub async fn arm_getcomics_rate_limit(db: &sqlx::AnyPool, retry_after_ms: Option
     }
 }
 
+/// When GetComics' running RATE-LIMIT pause ends (epoch ms), or None (beta.057: automated searches wait it
+/// out). A Cloudflare pause is about its download links (/dls/), not its search pages, so it stops no search.
+pub async fn getcomics_rate_limited_until(db: &sqlx::AnyPool) -> Option<i64> {
+    let now = now_ms();
+    rate_limited_until(parse_pause(read_raw(db, &pause_key(GETCOMICS)).await.as_deref(), now).as_ref(), now)
+}
+
+/// A pause's end when it is a rate limit still running at `now`.
+pub fn rate_limited_until(pause: Option<&ServicePause>, now: i64) -> Option<i64> {
+    pause.filter(|p| p.reason == "rate_limited" && p.blocked_until > now).map(|p| p.blocked_until)
+}
+
 /// Ends GetComics' pause after a download that started at `started_ms` went through - unless it was armed
 /// after that. A compare-and-swap: an arm landing meanwhile stays. True when a pause was cleared.
 pub async fn clear_getcomics_if_armed_before(db: &sqlx::AnyPool, started_ms: i64) -> bool {
@@ -189,5 +201,25 @@ pub(crate) mod tests {
         assert!(clear_getcomics_if_armed_before(db, now_ms() + 1).await);
         assert!(read_raw(db, &pause_key(GETCOMICS)).await.is_none());
         assert!(!clear_getcomics_if_armed_before(db, now_ms()).await, "nothing left to clear");
+    }
+
+    // beta.057: only a running rate limit stops an automated search.
+    #[test]
+    fn only_a_running_rate_limit_stops_a_search() {
+        let now = 1_000_000_000_000;
+        let p = |reason: &str, until: i64| ServicePause { blocked_until: until, reason: reason.into(), since: now, strikes: 1, updated_at: now };
+        assert_eq!(rate_limited_until(Some(&p("rate_limited", now + 60_000)), now), Some(now + 60_000));
+        assert_eq!(rate_limited_until(Some(&p("rate_limited", now - 1)), now), None, "over");
+        assert_eq!(rate_limited_until(Some(&p("cloudflare", now + 60_000)), now), None, "a Cloudflare pause is about downloads");
+        assert_eq!(rate_limited_until(None, now), None);
+    }
+
+    #[tokio::test]
+    async fn the_stored_rate_limit_is_read_back() {
+        let owned = scratch_with_settings().await;
+        assert_eq!(getcomics_rate_limited_until(&owned.pool).await, None);
+        arm_getcomics_rate_limit(&owned.pool, Some(120_000)).await;
+        let until = getcomics_rate_limited_until(&owned.pool).await.expect("rate limited");
+        assert!(until > now_ms() + 100_000 && until <= now_ms() + 120_000);
     }
 }

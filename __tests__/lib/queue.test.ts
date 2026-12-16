@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { initWorker } from '@/lib/queue';
+import { initWorker, MAX_SEARCH_DEFERRALS } from '@/lib/queue';
 import { ENGINE_URL } from '@/lib/engine';
 import { JOB_PRIORITY } from '@/lib/job-priority';
 import { discordSendAlert, notifierSendAlert } from '../helpers/setup-global';
@@ -1711,5 +1711,86 @@ describe('MangaUpdates link and manga verdict fill jobs (beta.056)', () => {
         global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503, json: async () => ({}) }) as any;
         await mocks.workerCb.current({ id: 's2', data: { type: 'DISCOVER_SYNC' }, updateProgress: vi.fn() }).catch(() => undefined);
         expect(mangaJobMocks.queueVerdict).not.toHaveBeenCalled();
+    });
+});
+
+// beta.057: a search that found nothing while GetComics was rate limiting us (the engine's retry_at) waits and
+// is searched again when the pause ends, instead of being parked NOT_FOUND for the monitor's 7 days.
+describe('A search that waited out GetComics (beta.057)', () => {
+    const run = async (engineAnswer: Record<string, unknown>, searchDeferrals?: number) => {
+        (globalThis as any).omnibusWorker = null;
+        initWorker();
+        vi.stubGlobal('fetch', mocks.engineFetch);
+        mocks.queueAdd.mockClear();
+        mocks.requestUpdateMany.mockClear().mockResolvedValue({ count: 1 });
+        mocks.requestFindUnique.mockResolvedValue({ id: 'req_p', status: 'PENDING', volumeId: '101', metadataSource: 'COMICVINE', activeDownloadName: 'Spawn #360', failedLinks: '[]' });
+        mocks.seriesFindFirst.mockResolvedValue({ id: 's1', metadataId: '101', metadataSource: 'COMICVINE' });
+        mocks.issueCount.mockResolvedValue(0);
+        mocks.issueFindMany.mockResolvedValue([{ number: '360', releaseDate: '2020-01-01' }]);
+        mocks.engineFetch.mockReset().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) });
+        mocks.engineFetch.mockImplementation(async (url: string) => String(url).includes('/api/automation/search')
+            ? { ok: true, status: 200, json: async () => engineAnswer }
+            : { ok: true, status: 200, json: async () => ({}) });
+        await mocks.workerCb.current({
+            id: 'job_wait',
+            data: { type: 'SEARCH_AND_DOWNLOAD', requestId: 'req_p', name: 'Spawn #360', year: '2026', isManga: false, publisher: 'Image', skipIndexers: false, ...(searchDeferrals === undefined ? {} : { searchDeferrals }) },
+            opts: { priority: 7 },
+            updateProgress: vi.fn(),
+        });
+    };
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('keeps the request waiting and searches it again when the pause ends', async () => {
+        const retryAt = Date.now() + 20 * 60_000;
+        await run({ success: false, search_note: 'GetComics: rate limited, not searched · Prowlarr: nothing found', retry_at: retryAt });
+        expect(mocks.requestUpdateMany).toHaveBeenCalledWith({
+            where: openRequest('req_p'),
+            data: { status: 'PENDING', statusNote: expect.stringMatching(/^GetComics is rate limiting searches and no other source had it, so it is searched again in about 2\d minutes\.$/) },
+        });
+        expect(mocks.requestUpdateMany).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'NOT_FOUND' }) }));
+        const [name, data, opts] = mocks.queueAdd.mock.calls.find((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')!;
+        expect(name).toBe('SEARCH_AND_DOWNLOAD');
+        expect(data).toMatchObject({ requestId: 'req_p', name: 'Spawn #360', searchDeferrals: 1 });
+        expect(opts.jobId).toMatch(/^SEARCH_req_p_after_\d+$/);
+        expect(opts.priority).toBe(7);
+        expect(opts.delay).toBeGreaterThanOrEqual(retryAt - Date.now() - 1000);
+        expect(opts.delay).toBeLessThanOrEqual(retryAt - Date.now() + 60_000);
+    });
+
+    it('waits at least a minute', async () => {
+        await run({ success: false, retry_at: Date.now() + 5_000 });
+        const opts = mocks.queueAdd.mock.calls.find((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')![2];
+        expect(opts.delay).toBeGreaterThanOrEqual(60_000);
+    });
+
+    it('counts the waits, and parks the request NOT_FOUND after the last one', async () => {
+        await run({ success: false, retry_at: Date.now() + 60 * 60_000 }, 4);
+        expect(mocks.queueAdd.mock.calls.find((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')![1].searchDeferrals).toBe(5);
+
+        await run({ success: false, search_note: 'GetComics: rate limited, not searched', retry_at: Date.now() + 60 * 60_000 }, MAX_SEARCH_DEFERRALS);
+        expect(mocks.queueAdd.mock.calls.some((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')).toBe(false);
+        expect(mocks.requestUpdateMany).toHaveBeenCalledWith({ where: openRequest('req_p'), data: { status: 'NOT_FOUND', statusNote: 'GetComics: rate limited, not searched' } });
+    });
+
+    it('parks it NOT_FOUND as before when the pause is already over, or there was none', async () => {
+        await run({ success: false, retry_at: Date.now() - 1000 });
+        expect(mocks.queueAdd.mock.calls.some((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')).toBe(false);
+        expect(mocks.requestUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'NOT_FOUND' }) }));
+
+        await run({ success: false, search_note: 'GetComics: nothing found' });
+        expect(mocks.queueAdd.mock.calls.some((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')).toBe(false);
+    });
+
+    it('queues nothing for a request closed meanwhile', async () => {
+        mocks.requestUpdateMany.mockResolvedValue({ count: 0 });
+        (globalThis as any).omnibusWorker = null;
+        initWorker();
+        vi.stubGlobal('fetch', mocks.engineFetch);
+        mocks.queueAdd.mockClear();
+        mocks.engineFetch.mockImplementation(async (url: string) => String(url).includes('/api/automation/search')
+            ? { ok: true, status: 200, json: async () => ({ success: false, retry_at: Date.now() + 600_000 }) }
+            : { ok: true, status: 200, json: async () => ({}) });
+        await mocks.workerCb.current({ id: 'job_closed', data: { type: 'SEARCH_AND_DOWNLOAD', requestId: 'req_p', name: 'Spawn #360', year: '2026', isManga: false, publisher: 'Image', skipIndexers: false }, updateProgress: vi.fn() });
+        expect(mocks.queueAdd.mock.calls.some((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD')).toBe(false);
     });
 });

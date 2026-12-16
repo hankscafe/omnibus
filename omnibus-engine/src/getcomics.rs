@@ -328,6 +328,34 @@ where
     Ok(res)
 }
 
+/// An automated GetComics search that didn't run because GetComics is rate limiting us (beta.057): it is
+/// skipped while the pause runs, and a search whose every page fetch failed while a pause runs ends the same
+/// way. The search handler reads it (`paused_until_of`): the request is searched again when it ends.
+#[derive(Debug)]
+pub struct SearchPaused {
+    /// When the pause ends (epoch ms).
+    pub until: i64,
+}
+
+impl std::fmt::Display for SearchPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GetComics is rate limiting searches (paused until {})", self.until)
+    }
+}
+
+impl std::error::Error for SearchPaused {}
+
+/// The pause end a source's search failed with, when it failed because GetComics is rate limiting us.
+pub fn paused_until_of<T>(answer: &anyhow::Result<T>) -> Option<i64> {
+    answer.as_ref().err().and_then(|e| e.downcast_ref::<SearchPaused>()).map(|p| p.until)
+}
+
+/// beta.057: a search that fetched no page at all, and failed at least one, couldn't search - it is an error
+/// ("search failed" in the note), not "nothing found".
+pub(crate) fn could_not_search(fetched_any: bool, fetch_failed: bool) -> bool {
+    !fetched_any && fetch_failed
+}
+
 /// A GetComics search results page: page 1 is `/?s=<query>`, later pages `/page/<n>/?s=<query>`.
 /// Kapowarr moved to `?s=…&paged=<n>` (its #391), but its old form had no slash before the `?`, which
 /// this one has, so the form stays until a live check shows page 2 broken (fetch_html logs a redirect,
@@ -884,6 +912,15 @@ pub async fn search(
     let ddl_enabled: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'ddl_enabled'"#).fetch_optional(db).await?;
     if ddl_enabled.as_deref() == Some("false") { return Ok(vec![]); }
 
+    // beta.057: an automated search waits out GetComics' rate limit instead of running into it (and reading
+    // "nothing found"); Interactive Search still runs - a person asked, and the dialog says it's paused.
+    if !is_interactive {
+        if let Some(until) = crate::service_pause::getcomics_rate_limited_until(db).await {
+            log::info!("[GetComics] Rate limited; not searching it until the pause ends ({}s).", (until - crate::service_pause::now_ms()).max(0) / 1000);
+            return Err(SearchPaused { until }.into());
+        }
+    }
+
     let mut allow_bulk_packs = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = 'allow_bulk_packs'"#)
         .fetch_optional(db).await?.unwrap_or_default() == "true";
     // Automated isolated-issue requests override the global setting (beta.035).
@@ -926,6 +963,9 @@ pub async fn search(
 
     let mut results: Vec<ProwlarrResult> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
+    // beta.057: whether any results page came back, and whether a fetch failed.
+    let mut fetched_any = false;
+    let mut fetch_failed = false;
 
     'queries: for q in &query_list {
         let q_stripped = re_pad.replace_all(q, "$1").into_owned();
@@ -957,8 +997,8 @@ pub async fn search(
             log::debug!("[GetComics Debug] Searching page {}/{}: {}", page, max_pages, search_url);
 
             let html = match fetch_html(&client, db, &search_url, flare_url.as_deref()).await {
-                Ok(h) => h,
-                Err(e) => { log::warn!("[GetComics] Fetch failed for \"{}\": {}", q, e); break; }
+                Ok(h) => { fetched_any = true; h }
+                Err(e) => { log::warn!("[GetComics] Fetch failed for \"{}\": {}", q, e); fetch_failed = true; break; }
             };
 
             // Extract (title, link, size) first so the non-Send scraper types are dropped before any
@@ -1052,6 +1092,17 @@ pub async fn search(
             }
             a.title.len().cmp(&b.title.len())
         });
+    }
+
+    // beta.057: no page came back at all - GetComics couldn't be searched. While it is rate limiting us that
+    // is the pause (searched again when it ends); otherwise an error, "search failed", not "nothing found".
+    if could_not_search(fetched_any, fetch_failed) {
+        if !is_interactive {
+            if let Some(until) = crate::service_pause::getcomics_rate_limited_until(db).await {
+                return Err(SearchPaused { until }.into());
+            }
+        }
+        anyhow::bail!("GetComics couldn't be searched: no results page came back");
     }
 
     Ok(results)
@@ -2277,5 +2328,28 @@ mod post_filter_tests {
         let kept = crate::clearance::cache().get(&crate::clearance::host_key(&url).unwrap()).await.expect("kept for the site");
         assert_eq!(kept.cookie, "cf_clearance=from-redirect");
         assert_eq!(kept.source, crate::clearance::Source::Link);
+    }
+
+    // beta.057: an automated search waits out GetComics' rate limit; a search with no page back couldn't search.
+    #[tokio::test]
+    async fn an_automated_search_waits_out_the_rate_limit_without_asking() {
+        let owned = crate::service_pause::tests::scratch_with_settings().await;
+        crate::service_pause::arm_getcomics_rate_limit(&owned.pool, Some(600_000)).await;
+        let limiter = crate::rate_limiter::RateLimiter::new();
+        let answer = search(&owned.pool, &limiter, &["Saga 1".to_string()], false, "Saga #1", None, None, false, None, &HashMap::new()).await;
+        let until = paused_until_of(&answer).expect("paused, not searched");
+        assert!(until > crate::service_pause::now_ms());
+    }
+
+    #[test]
+    fn a_search_with_no_page_back_could_not_search() {
+        assert!(could_not_search(false, true));
+        assert!(!could_not_search(true, true), "a page came back: what it found stands");
+        assert!(!could_not_search(false, false), "nothing was asked (no query)");
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("GetComics couldn't be searched"));
+        assert_eq!(paused_until_of(&failed), None, "a plain failure is no pause");
+        let paused: anyhow::Result<()> = Err(SearchPaused { until: 42 }.into());
+        assert_eq!(paused_until_of(&paused), Some(42));
+        assert_eq!(paused_until_of(&Ok::<(), anyhow::Error>(())), None);
     }
 }

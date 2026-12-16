@@ -80,4 +80,20 @@ describe('Component: InteractiveSearchModal', () => {
             expect(searchInput).toHaveValue('Batman 1 2016');
         });
     });
+
+    // beta.057: the search says when GetComics is rate limiting us, and the dialog shows it.
+    it("shows the search's notice about a paused GetComics", async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            json: async () => ({ prowlarr: [], getcomics: [], notice: 'GetComics is rate limiting searches, so its results may be missing. The pause ends in about 20 minutes.' }),
+        });
+        render(<InteractiveSearchModal isOpen={true} onClose={vi.fn()} initialQuery="Batman" comicData={{ cvId: 1, year: '2016', publisher: 'DC Comics', image: '', type: 'issue' as const }} />);
+        await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('GetComics is rate limiting searches'));
+    });
+
+    it('shows no notice when the search sends none', async () => {
+        render(<InteractiveSearchModal isOpen={true} onClose={vi.fn()} initialQuery="Batman" comicData={{ cvId: 1, year: '2016', publisher: 'DC Comics', image: '', type: 'issue' as const }} />);
+        await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+        expect(screen.queryByText(/rate limiting/)).toBeNull();
+    });
 });
+

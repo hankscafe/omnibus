@@ -150,6 +150,10 @@ struct SearchResponse {
     // Prowlarr: 12 results, none matched"). Node keeps it as the request's note (beta.008).
     #[serde(skip_serializing_if = "Option::is_none")]
     search_note: Option<String>,
+    // beta.057: nothing found while GetComics was rate limiting us (it wasn't searched): when its pause ends
+    // (epoch ms). Node keeps the request waiting and searches it again then, instead of parking it NOT_FOUND.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1857,6 +1861,8 @@ async fn handle_search(
     // What each source answered, before the blocklist - for the no-match summary (beta.008).
     let found = |raw: &anyhow::Result<Vec<prowlarr::ProwlarrResult>>| (raw.is_err(), raw.as_ref().map_or(0, |v| v.len()));
     let ((get_err, get_found), (annas_err, annas_found), (prow_err, prow_found)) = (found(&get_res_raw), found(&annas_res_raw), found(&prow_res_raw));
+    // beta.057: GetComics waited out its rate limit - when nothing else matches, Node searches again when it ends.
+    let get_paused_until = getcomics::paused_until_of(&get_res_raw);
     let get_res: Vec<prowlarr::ProwlarrResult> = get_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
     let annas_res: Vec<prowlarr::ProwlarrResult> = annas_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
     let prow_res: Vec<prowlarr::ProwlarrResult> = prow_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
@@ -1891,7 +1897,7 @@ async fn handle_search(
                     get_res.iter().map(|r| search_engine::normalize_edition_title(&r.title)).collect();
                 if get_res.len() > 1 && editions.len() > 1 {
                     log::warn!("Multiple distinct DDL editions found for {}. Stalling for admin review.", payload.name);
-                    return Json(SearchResponse { success: false, best_match: None, stall_for_review: true, stall_reason: None, manual_ddl: None, ddl_candidates: Vec::new(), search_note: None });
+                    return Json(SearchResponse { success: false, best_match: None, stall_for_review: true, stall_reason: None, manual_ddl: None, ddl_candidates: Vec::new(), search_note: None, retry_at: None });
                 }
 
                 // GetComics results are already relevance-filtered in getcomics::search → operator
@@ -1920,6 +1926,7 @@ async fn handle_search(
                                 manual_ddl: None,
                                 ddl_candidates: Vec::new(),
                                 search_note: None,
+                                retry_at: None,
                             });
                         }
                         getcomics::DeepLinkOutcome::Links(c) => c,
@@ -1970,7 +1977,7 @@ async fn handle_search(
 
     // DDL deep-links are already resolved above; Prowlarr results are torrents/usenet, returned as-is.
     if let Some(best) = best_match {
-        return Json(SearchResponse { success: true, best_match: Some(best), stall_for_review: false, stall_reason: None, manual_ddl: None, ddl_candidates, search_note: None });
+        return Json(SearchResponse { success: true, best_match: Some(best), stall_for_review: false, stall_reason: None, manual_ddl: None, ddl_candidates, search_note: None, retry_at: None });
     }
 
     // Nothing auto-downloadable. If we held a GetComics link and GetComics is an enabled hoster, surface
@@ -1979,19 +1986,19 @@ async fn handle_search(
     if let Some((url, name)) = manual_fallback {
         if getcomics::is_getcomics_enabled(&state.db.pool).await {
             log::warn!("No downloadable release for {}. Reverting to the GetComics manual DDL fallback.", payload.name);
-            return Json(SearchResponse { success: false, best_match: None, stall_for_review: false, stall_reason: None, manual_ddl: Some(ManualDdl { url, name }), ddl_candidates: Vec::new(), search_note: None });
+            return Json(SearchResponse { success: false, best_match: None, stall_for_review: false, stall_reason: None, manual_ddl: Some(ManualDdl { url, name }), ddl_candidates: Vec::new(), search_note: None, retry_at: None });
         }
     }
 
     // WHY nothing was found, source by source (beta.008): logged, and returned for the request's note.
     let summary = search_engine::summarize_search(&source_order, &[
-        search_engine::SourceRun { source: "getcomics", errored: get_err, found: get_found, kept: get_res.len(), no_hoster: gc_no_hoster },
-        search_engine::SourceRun { source: "annas_archive", errored: annas_err, found: annas_found, kept: annas_res.len(), no_hoster: false },
-        search_engine::SourceRun { source: "prowlarr", errored: prow_err, found: prow_found, kept: prow_res.len(), no_hoster: false },
+        search_engine::SourceRun { source: "getcomics", errored: get_err, found: get_found, kept: get_res.len(), no_hoster: gc_no_hoster, paused: get_paused_until.is_some() },
+        search_engine::SourceRun { source: "annas_archive", errored: annas_err, found: annas_found, kept: annas_res.len(), no_hoster: false, paused: false },
+        search_engine::SourceRun { source: "prowlarr", errored: prow_err, found: prow_found, kept: prow_res.len(), no_hoster: false, paused: false },
     ]);
     let note = search_engine::describe_search_summary(&summary);
     log::warn!("No valid release found for {} after checking all sources: {}", payload.name, note);
-    Json(SearchResponse { success: false, best_match: None, stall_for_review: false, stall_reason: None, manual_ddl: None, ddl_candidates: Vec::new(), search_note: Some(note) })
+    Json(SearchResponse { success: false, best_match: None, stall_for_review: false, stall_reason: None, manual_ddl: None, ddl_candidates: Vec::new(), search_note: Some(note), retry_at: get_paused_until })
 }
 
 async fn handle_interactive_search(

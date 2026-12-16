@@ -101,6 +101,8 @@ export function InteractiveSearchModal({ isOpen, onClose, initialQuery, comicDat
   const [query, setQuery] = useState(() => getOptimizedSearchQuery(initialQuery, comicData?.year));
   const [loading, setLoading] = useState(false)
   const [results, setResults] = useState<InteractiveSearchResult[]>([])
+  // beta.057: what the search says about a source it couldn't fully use (GetComics rate limiting us).
+  const [notice, setNotice] = useState<string | null>(null)
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set())
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
 
@@ -129,6 +131,7 @@ export function InteractiveSearchModal({ isOpen, onClose, initialQuery, comicDat
       if (comicData?.isManga) params.set('isManga', 'true');
       const res = await fetch(`/api/search/interactive?${params.toString()}`)
       const data: InteractiveSearchReply = await res.json()
+      setNotice(data.notice ?? null);
       const combined = [];
       if (data.prowlarr) combined.push(...data.prowlarr);
       if (data.getcomics) combined.push(...data.getcomics);
@@ -247,6 +250,10 @@ export function InteractiveSearchModal({ isOpen, onClose, initialQuery, comicDat
                     Flag for Admin
                 </Button>
             </div>
+
+            {notice && !loading && (
+                <p role="status" className="text-sm text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2">{notice}</p>
+            )}
 
             <div className="hidden lg:block border border-border rounded-lg overflow-hidden bg-background shadow-sm">
                 <div className="overflow-x-auto pb-2 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-track]:bg-muted/50 [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-thumb]:rounded-full hover:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/50">

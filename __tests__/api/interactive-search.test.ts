@@ -94,3 +94,27 @@ describe('API Route: Interactive Search (/api/search/interactive)', () => {
         expect(mocks.engineFetch).not.toHaveBeenCalled();
     });
 });
+
+// beta.057: Interactive Search still asks GetComics while it is rate limiting us, and says so.
+const pauseMock = vi.hoisted(() => ({ read: vi.fn().mockResolvedValue({}) }));
+vi.mock('@/lib/service-pause', async (orig) => ({ ...(await orig<typeof import('@/lib/service-pause')>()), readServicePauses: pauseMock.read }));
+
+describe('Interactive Search while GetComics is paused (beta.057)', () => {
+    afterEach(() => { vi.unstubAllGlobals(); pauseMock.read.mockReset().mockResolvedValue({}); });
+
+    it('passes the results through with a notice while GetComics is rate limited', async () => {
+        pauseMock.read.mockResolvedValue({ getcomics: { blockedUntil: Date.now() + 20 * 60_000, reason: 'rate_limited', since: 0, strikes: 1, updatedAt: 0 } });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ prowlarr: [], getcomics: [] }) }));
+        const data = await (await GET(new Request('http://localhost/api/search/interactive?q=Batman'))).json();
+        expect(data.prowlarr).toEqual([]);
+        expect(data.notice).toMatch(/^GetComics is rate limiting searches, so its results may be missing\. The pause ends in about 2\d minutes\.$/);
+    });
+
+    it('adds no notice for a Cloudflare pause or none', async () => {
+        pauseMock.read.mockResolvedValue({ getcomics: { blockedUntil: Date.now() + 60_000, reason: 'cloudflare', since: 0, strikes: 1, updatedAt: 0 } });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ prowlarr: [] }) }));
+        expect((await (await GET(new Request('http://localhost/api/search/interactive?q=Batman'))).json()).notice).toBeUndefined();
+        pauseMock.read.mockResolvedValue({});
+        expect((await (await GET(new Request('http://localhost/api/search/interactive?q=Batman'))).json())).toEqual({ prowlarr: [] });
+    });
+});

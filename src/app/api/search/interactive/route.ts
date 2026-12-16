@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
+import { aboutUntil, readServicePauses } from '@/lib/service-pause';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,6 +28,12 @@ export async function GET(req: Request) {
         
         // Rust returns exactly { prowlarr: [...], getcomics: [...] }
         const results = await rustResponse.json();
+        // beta.057: Interactive Search still asks GetComics while it is rate limiting us (a person asked), but
+        // says so: its results may be missing until the pause ends.
+        const paused = (await readServicePauses()).getcomics;
+        if (paused?.reason === 'rate_limited') {
+            return NextResponse.json({ ...results, notice: `GetComics is rate limiting searches, so its results may be missing. The pause ends ${aboutUntil(paused.blockedUntil)}.` });
+        }
         return NextResponse.json(results);
 
     } catch (error: unknown) {

@@ -28,6 +28,10 @@ import { SCHEDULE_SEED_KEY, newScheduleSeed, scheduleOffsetMs } from '@/lib/sche
 import { SCHEDULE_KEYS, scheduleValue } from '@/lib/schedule-defaults';
 import { comicInfoWritesEnabled } from '@/lib/comicinfo-writes';
 
+// beta.057: how many times in a row a search waits out GetComics' rate limit (at most an hour each) before
+// the request is parked NOT_FOUND as before.
+export const MAX_SEARCH_DEFERRALS = 6;
+
 function isNewerVersion(latest: string, current: string): boolean {
     const cleanLatest = latest.replace(/^v/, '');
     const cleanCurrent = current.replace(/^v/, '');
@@ -398,6 +402,25 @@ export function initWorker() {
                                         || `Multiple distinct versions (variants/special editions) were found for **${name}**. Please use Interactive Search in the Active Downloads queue to select the correct edition.`,
                                     publisher, year
                                 }).catch(() => {});
+                            } else if (resultData.retry_at && resultData.retry_at > Date.now() && (Number(job.data.searchDeferrals) || 0) < MAX_SEARCH_DEFERRALS) {
+                                // beta.057: no source had it while GetComics was rate limiting us, so GetComics
+                                // wasn't searched - not "nothing found". The request waits and is searched again
+                                // once the pause ends (plus up to a minute), a delayed job that survives a restart
+                                // in Redis; Retry and Cancel find it by its requestId. After MAX_SEARCH_DEFERRALS
+                                // such waits in a row it is parked NOT_FOUND as before.
+                                const deferrals = (Number(job.data.searchDeferrals) || 0) + 1;
+                                const delay = Math.max(60_000, resultData.retry_at - Date.now()) + Math.floor(Math.random() * 60_000);
+                                const again = aboutUntil(Date.now() + delay);
+                                const waiting = await writeUnlessClosed(requestId, {
+                                    status: 'PENDING',
+                                    statusNote: `GetComics is rate limiting searches and no other source had it, so it is searched again ${again}.`,
+                                });
+                                if (waiting) {
+                                    await omnibusQueue.add('SEARCH_AND_DOWNLOAD', { ...job.data, searchDeferrals: deferrals }, {
+                                        jobId: `SEARCH_${requestId}_after_${Date.now()}`, delay, priority: job.opts?.priority ?? JOB_PRIORITY.BACKGROUND,
+                                    });
+                                    Logger.log(`[BullMQ] GetComics is rate limiting searches; searching for ${name} again ${again} (wait ${deferrals} of ${MAX_SEARCH_DEFERRALS}).`, 'info');
+                                }
                             } else {
                                 // Searched everywhere and found nothing — normal for a brand-new or small-press
                                 // title that isn't indexed anywhere yet. Park as NOT_FOUND (NOT STALLED) so the

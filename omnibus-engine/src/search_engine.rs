@@ -110,6 +110,8 @@ pub struct SourceRun {
     pub found: usize,
     pub kept: usize,
     pub no_hoster: bool,
+    /// beta.057: the source didn't search - it is rate limiting us and its pause is running.
+    pub paused: bool,
 }
 
 /// One source's outcome: "off" (not in the source order), "error" (its search failed), "empty" (no
@@ -136,7 +138,8 @@ pub fn source_outcome(ran: bool, errored: bool, found: usize, blocked: usize, no
 pub fn summarize_search(order: &[String], runs: &[SourceRun]) -> Vec<SourceSummary> {
     let summary = |r: &SourceRun, ran: bool| {
         let blocked = r.found.saturating_sub(r.kept);
-        SourceSummary { source: r.source.to_string(), outcome: source_outcome(ran, r.errored, r.found, blocked, r.no_hoster), found: r.found, blocked }
+        let outcome = if ran && r.paused { "paused" } else { source_outcome(ran, r.errored, r.found, blocked, r.no_hoster) };
+        SourceSummary { source: r.source.to_string(), outcome, found: r.found, blocked }
     };
     let mut out: Vec<SourceSummary> = order.iter()
         .filter_map(|o| runs.iter().find(|r| r.source == o.as_str()))
@@ -159,6 +162,7 @@ pub fn describe_search_summary(summary: &[SourceSummary]) -> String {
         let what = match s.outcome {
             "off" => "off".to_string(),
             "error" => "search failed".to_string(),
+            "paused" => "rate limited, not searched".to_string(),
             "empty" => "nothing found".to_string(),
             "blocked" => format!("{}, all failed before", results(s.found)),
             "no_hoster" => "found, but no enabled file host".to_string(),
@@ -1078,7 +1082,21 @@ mod search_summary_tests {
     }
 
     fn run(source: &'static str, errored: bool, found: usize, kept: usize, no_hoster: bool) -> SourceRun {
-        SourceRun { source, errored, found, kept, no_hoster }
+        SourceRun { source, errored, found, kept, no_hoster, paused: false }
+    }
+
+    // beta.057: a source that waited out its rate limit says so, ahead of its error.
+    #[test]
+    fn a_paused_source_reads_rate_limited_not_searched() {
+        let order = vec!["getcomics".to_string(), "prowlarr".to_string()];
+        let mut gc = run("getcomics", true, 0, 0, false);
+        gc.paused = true;
+        let mut off = run("annas_archive", true, 0, 0, false);
+        off.paused = true;
+        let summary = summarize_search(&order, &[gc, run("prowlarr", false, 3, 3, false), off]);
+        let got: Vec<(&str, &str)> = summary.iter().map(|s| (s.source.as_str(), s.outcome)).collect();
+        assert_eq!(got, vec![("getcomics", "paused"), ("prowlarr", "rejected"), ("annas_archive", "off")]);
+        assert_eq!(describe_search_summary(&summary[..1]), "GetComics: rate limited, not searched");
     }
 
     #[test]

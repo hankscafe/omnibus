@@ -37,4 +37,6 @@ export interface InteractiveSearchReply {
     /** Empty unless Anna's Archive is switched on for interactive search. */
     annas_archive?: InteractiveSearchResult[];
     error?: string;
+    /** beta.057: a source the search couldn't fully use (GetComics rate limiting us), said in the dialog. */
+    notice?: string;
 }

@@ -915,7 +915,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
         const seriesNameMissing = seriesTokens.length > 0 && !seriesTokens.every((t: string) => downloadLabel.includes(t));
 
         if (seriesNameMissing) {
-            const parsedIssue = extractIssueNumber(path.basename(actualSourceFile), undefined, { manga: isManga });
+            const parsedIssue = extractIssueNumber(path.basename(actualSourceFile), series.name || undefined, { manga: isManga });
             const knownIssues = await prisma.issue.findMany({ where: { seriesId: series.id } });
             const issueInVolume = knownIssues.some((i: any) => isSameIssue(i.number, parsedIssue));
 
@@ -1083,7 +1083,10 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     // Special's (below), else the number its name carries, else the request's own (a name like
     // "Bellatrix.T03.2025.cbz" carries none), else "1" - and that number names the file too.
     // beta.037: a manga series' download is read in manga mode - "Kaiju No. 8 v01" is volume 1, not #8.
-    const named = describeFilenameNumber(rawFileName, undefined, { manga: isManga });
+    // beta.055: and with its series' name, as a library scan reads it (scanner.rs), so digits that belong
+    // to the title aren't its number: "Batman '66 Meets the Green Hornet (2014)" carries none, not #66.
+    // Only a series row's own name - the fallback built from the download's name could hold its number.
+    const named = describeFilenameNumber(rawFileName, series?.name || undefined, { manga: isManga });
     const nameNum = named.number;
     const requestedNum = issueNumberOf(req);
     const fallbackNum = nameNum || requestedNum || "1";

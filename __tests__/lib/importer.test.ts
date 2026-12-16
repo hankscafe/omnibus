@@ -820,13 +820,13 @@ describe('File System: Importer Engine', () => {
     // is, while that request waits for a person instead of reading as done.
     describe('#291: the number a download is filed under', () => {
         const LINK = 'https://getcomics.org/dls/bellatrix';
-        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}, opts?: { sourcePathOverride?: string }) => {
+        const download = async (req: Record<string, unknown>, comicInfo: Record<string, unknown> = {}, opts?: { sourcePathOverride?: string }, seriesRow: Record<string, unknown> = {}) => {
             mocks.findUniqueRequest.mockResolvedValueOnce({
                 id: 'req_1', status: 'DOWNLOADING', volumeId: 'cv_123', createdAt: new Date(), ...req,
             });
             mocks.parseComicInfo.mockResolvedValueOnce(comicInfo);
             mocks.findFirstSeries.mockResolvedValueOnce({
-                id: 'series_1', name: 'Bellatrix', publisher: 'Delcourt', year: 2025, libraryId: 'lib_1', isManga: false,
+                id: 'series_1', name: 'Bellatrix', publisher: 'Delcourt', year: 2025, libraryId: 'lib_1', isManga: false, ...seriesRow,
             });
             mocks.createIssue.mockClear();
             mocks.updateRequest.mockClear();
@@ -905,6 +905,47 @@ describe('File System: Importer Engine', () => {
             expect(out.numbers).toEqual(['3']);
             expect(out.fileName).toBe('Bellatrix #003.cbz');
             expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+        });
+
+        // beta.055: the download's name is read with its series' name, as a library scan reads it.
+        describe("a series whose name has digits (beta.055)", () => {
+            const hornet = { name: "Batman '66 Meets the Green Hornet", publisher: 'DC Comics', year: 2014 };
+
+            it.each([
+                "Batman '66 Meets the Green Hornet (2014).cbz",
+                "Batman '66 Meets the Green Hornet.cbz",
+            ])("files %s - no number of its own - under the request's number, not the title's 66", async (file) => {
+                const out = await download({ activeDownloadName: file, issueNumber: '3' }, {}, undefined, hornet);
+                expect(out.numbers).toEqual(['3']);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+                expect(out.logged('info', /no issue number.*#3/)).toBe(true);
+            });
+
+            it('still files a numbered download by its own number', async () => {
+                const out = await download({ activeDownloadName: "Batman '66 Meets the Green Hornet 005 (2014).cbz", issueNumber: '3' }, {}, undefined, hornet);
+                expect(out.numbers).toEqual(['5']);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+            });
+
+            it("doesn't take a download named for its series as another series for the title's digits", async () => {
+                // The wrong-series guard: the download's label lacks the series' words, so the file's own
+                // number is checked against the volume - "66" isn't one of its issues, its #1 is.
+                const { prisma } = await import('@/lib/db');
+                (prisma.issue.findMany as any).mockResolvedValue([{
+                    id: 'iss_1', seriesId: 'series_1', number: '1', releaseDate: null, isAnnual: false, filePath: null, status: 'WANTED',
+                    name: null, description: null, writers: null, artists: null, characters: null, attachedVolumeId: null,
+                }]);
+                const out = await download({ activeDownloadName: 'GH pack', issueNumber: '1' }, {},
+                    { sourcePathOverride: "/downloads/Batman '66 Meets the Green Hornet (2014).cbz" }, hornet);
+                expect(out.result).toBe(true);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+            });
+
+            it("reads a manga series' download with its name too", async () => {
+                const out = await download({ activeDownloadName: 'Kaiju No. 8 (2020).cbz', issueNumber: '2' }, {}, undefined, { name: 'Kaiju No. 8', publisher: 'VIZ Media', year: 2020, isManga: true });
+                expect(out.numbers).toEqual(['2']);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
+            });
         });
 
         it('still reads a file with no number anywhere as #1', async () => {
@@ -1252,9 +1293,11 @@ describe('File System: Importer Engine', () => {
             expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }) });
         });
 
-        it("still reads a comic's file name as before", async () => {
+        // beta.055 changed this: .037 left a comic's name read as before (the title's "8"); a comic series'
+        // download is now read with its series' name too, so the 8 is the title's and v01 the number.
+        it("reads a comic series' download with its name, not the title's digit", async () => {
             const out = await download({ activeDownloadName: 'Kaiju No. 8 v01.cbz', issueNumber: '1' }, {}, undefined, false);
-            expect(out.numbers).toEqual(['8']);
+            expect(out.numbers).toEqual(['1']);
         });
 
         it.each([

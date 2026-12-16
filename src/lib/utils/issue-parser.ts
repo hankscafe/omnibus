@@ -206,7 +206,9 @@ function describeIssue(filename: string, seriesName?: string, manga = false): { 
             if (/\d/.test(rest) || /(?<![a-zA-Z])annual(?![a-zA-Z])/i.test(rest)) {
                 return describeIssue(rest, undefined, manga);
             }
-            return { number: "1", isAnnual: false, chapterOnly: false };
+            // beta.055: a name that is just the series' carries no number of its own - the descriptor
+            // still reads it as a one-shot ("1", engine parity), the importer files it under the request's.
+            return { number: null, isAnnual: false, chapterOnly: false };
         }
     }
     // #205: an extension STARTS WITH A LETTER. The Smart Matcher hands over names with the

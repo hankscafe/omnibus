@@ -304,4 +304,17 @@ describe('#291: a file name that carries no issue number', () => {
         expect(describeIssueFromFilename('Bellatrix.T03.2025.cbz')).toEqual({ number: '1', isAnnual: false });
         expect(extractIssueNumber('Bellatrix.T03.2025.cbz')).toBe('1');
     });
+
+    // beta.055: the importer reads a download with its series' name; one that is just that name carries no
+    // number of its own (the request's is used), while the descriptor still reads it as a one-shot.
+    it("reads digits that belong to the series' name as no number", () => {
+        const hornet = "Batman '66 Meets the Green Hornet";
+        expect(issueNumberFromFilename(`${hornet} (2014).cbz`)).toBe('66');
+        expect(issueNumberFromFilename(`${hornet} (2014).cbz`, hornet)).toBeNull();
+        expect(issueNumberFromFilename(`${hornet}.cbz`, hornet)).toBeNull();
+        expect(issueNumberFromFilename(`${hornet} 005 (2014).cbz`, hornet)).toBe('5');
+        expect(issueNumberFromFilename('100 Bullets - Brother Lono (2013).cbz', '100 Bullets: Brother Lono')).toBeNull();
+        expect(extractIssueNumber(`${hornet}.cbz`, hornet)).toBe('1');
+        expect(describeIssueFromFilename(`${hornet}.cbz`, hornet)).toEqual({ number: '1', isAnnual: false });
+    });
 });

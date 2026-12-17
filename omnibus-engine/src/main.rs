@@ -8,7 +8,6 @@ mod attached_volumes;
 mod prowlarr;
 mod search_engine;
 mod getcomics;
-mod annas_archive;
 mod clearance;
 mod rate_limiter;
 mod metadata_writer;
@@ -175,10 +174,6 @@ struct DdlCandidate {
 struct InteractiveResponse {
     prowlarr: Vec<prowlarr::ProwlarrResult>,
     getcomics: Vec<prowlarr::ProwlarrResult>,
-    // Anna's Archive results (protocol "ddl", indexer "Anna's Archive"). Empty when the source is
-    // disabled for interactive search (the default) — see annas_archive::is_interactive_enabled.
-    #[serde(default)]
-    annas_archive: Vec<prowlarr::ProwlarrResult>,
 }
 
 struct AppState {
@@ -281,7 +276,7 @@ mod search_note_tests {
         let Json(answer) = handle_search(State(state), Json(payload)).await;
 
         assert!(!answer.success);
-        assert_eq!(answer.search_note.as_deref(), Some("Prowlarr: nothing found · GetComics: off · Anna's Archive: off"));
+        assert_eq!(answer.search_note.as_deref(), Some("Prowlarr: nothing found · GetComics: off"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
@@ -1817,7 +1812,7 @@ async fn handle_search(
         queries.insert(0, payload.name.clone());
     }
 
-    // Resolve the admin-configured source order (default: GetComics → Prowlarr; Anna's Archive opt-in).
+    // Resolve the admin-configured source order (default: GetComics → Prowlarr).
     // skip_indexers (DDL-only requests) drops Prowlarr from the order.
     let ssp: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'search_source_priority'"#)
         .fetch_optional(&state.db.pool).await.ok().flatten();
@@ -1829,21 +1824,17 @@ async fn handle_search(
     log::info!("Search source order for {}: [{}]", payload.name, source_order.join(", "));
 
     let run_get = source_order.iter().any(|s| s == "getcomics");
-    let run_annas = source_order.iter().any(|s| s == "annas_archive");
     let run_prow = source_order.iter().any(|s| s == "prowlarr");
 
     // Search every enabled source concurrently; the priority loop below picks the first that yields a
     // downloadable match.
-    let (get_res_raw, annas_res_raw, prow_res_raw) = tokio::join!(
+    let (get_res_raw, prow_res_raw) = tokio::join!(
         async { if run_get {
             getcomics::search(&state.db.pool, &state.limiter, &queries, false, &payload.name, req_year.as_deref(), series_year.as_deref(), is_manga, Some(use_packs), &acronyms).await
         } else { Ok::<Vec<prowlarr::ProwlarrResult>, anyhow::Error>(Vec::new()) } },
-        async { if run_annas {
-            annas_archive::search(&state.db.pool, &state.limiter, &queries, false, is_manga).await
-        } else { Ok::<Vec<prowlarr::ProwlarrResult>, anyhow::Error>(Vec::new()) } },
         async { if run_prow {
             // Manga (beta.034): Prowlarr is also asked for "{Series} v03" and "{Series} Vol. 3" - the
-            // way manga releases are named. GetComics and Anna's Archive keep the list (their pacing).
+            // way manga releases are named. GetComics keeps the list (its pacing).
             let prow_queries = search_engine::prowlarr_queries(&queries, &payload.name, is_manga);
             prowlarr::search(&state.db.pool, &state.limiter, &prow_queries, is_manga, true).await
         } else { Ok::<Vec<prowlarr::ProwlarrResult>, anyhow::Error>(Vec::new()) } }
@@ -1860,11 +1851,10 @@ async fn handle_search(
     };
     // What each source answered, before the blocklist - for the no-match summary (beta.008).
     let found = |raw: &anyhow::Result<Vec<prowlarr::ProwlarrResult>>| (raw.is_err(), raw.as_ref().map_or(0, |v| v.len()));
-    let ((get_err, get_found), (annas_err, annas_found), (prow_err, prow_found)) = (found(&get_res_raw), found(&annas_res_raw), found(&prow_res_raw));
+    let ((get_err, get_found), (prow_err, prow_found)) = (found(&get_res_raw), found(&prow_res_raw));
     // beta.057: GetComics waited out its rate limit - when nothing else matches, Node searches again when it ends.
     let get_paused_until = getcomics::paused_until_of(&get_res_raw);
     let get_res: Vec<prowlarr::ProwlarrResult> = get_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
-    let annas_res: Vec<prowlarr::ProwlarrResult> = annas_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
     let prow_res: Vec<prowlarr::ProwlarrResult> = prow_res_raw.unwrap_or_default().into_iter().filter(|r| not_blocked(r)).collect();
 
     let mut best_match: Option<prowlarr::ProwlarrResult> = None;
@@ -1891,8 +1881,8 @@ async fn handle_search(
                 if get_res.is_empty() { continue; }
 
                 // Multiple distinct GetComics editions for one request → stall for human review. This is
-                // a GetComics-specific ambiguity (curated articles); Anna's Archive routinely returns
-                // many results and is resolved by scoring instead, so the stall doesn't apply there.
+                // a GetComics-specific ambiguity (curated articles); Prowlarr's many results are
+                // resolved by scoring instead, so the stall doesn't apply there.
                 let editions: std::collections::HashSet<String> =
                     get_res.iter().map(|r| search_engine::normalize_edition_title(&r.title)).collect();
                 if get_res.len() > 1 && editions.len() > 1 {
@@ -1946,21 +1936,6 @@ async fn handle_search(
                     }
                 }
             }
-            "annas_archive" => {
-                if annas_res.is_empty() { continue; }
-                // Anna's Archive results aren't pre-filtered (unlike GetComics) → full relevance scoring.
-                if let Ok(Some(mut best_aa)) = search_engine::filter_and_score(
-                    &state.db.pool, annas_res.clone(), &payload.name, is_manga, req_year.clone(), series_year.clone(), false, Some(use_packs), &acronyms
-                ).await {
-                    // The result's download_url is already the resolvable /md5/ link — emit one candidate
-                    // tagged for the existing Node resolver (premium key → stream; keyless → MANUAL_DDL).
-                    log::info!("[Anna's Archive] Matched a result for {}.", payload.name);
-                    ddl_candidates = vec![DdlCandidate { url: best_aa.download_url.clone(), hoster: "annas_archive".to_string(), via_redirect: false }];
-                    best_aa.indexer = "annas_archive".to_string();
-                    best_match = Some(best_aa);
-                    break;
-                }
-            }
             "prowlarr" => {
                 if prow_res.is_empty() { continue; }
                 if let Ok(Some(best_prow)) = search_engine::filter_and_score(
@@ -1993,7 +1968,6 @@ async fn handle_search(
     // WHY nothing was found, source by source (beta.008): logged, and returned for the request's note.
     let summary = search_engine::summarize_search(&source_order, &[
         search_engine::SourceRun { source: "getcomics", errored: get_err, found: get_found, kept: get_res.len(), no_hoster: gc_no_hoster, paused: get_paused_until.is_some() },
-        search_engine::SourceRun { source: "annas_archive", errored: annas_err, found: annas_found, kept: annas_res.len(), no_hoster: false, paused: false },
         search_engine::SourceRun { source: "prowlarr", errored: prow_err, found: prow_found, kept: prow_res.len(), no_hoster: false, paused: false },
     ]);
     let note = search_engine::describe_search_summary(&summary);
@@ -2010,9 +1984,9 @@ async fn handle_interactive_search(
     // Prowlarr gets a specific→broad query ladder walked in first-hit mode: the raw modal term
     // alone ("…49 2026") misses zero-padded scene names ("…049…") and year-less tracker names
     // entirely, because newznab free-text search AND-matches every token (field report on
-    // SIKTC #49). GetComics and Anna's keep the single raw query — both fan out / paginate
-    // internally (getcomics::interactive_query_variants incl. de-pad; Anna's aggregates every
-    // page per query), so handing them the ladder would multiply their anti-ban throttles.
+    // SIKTC #49). GetComics keeps the single raw query — it fans out / paginates internally
+    // (getcomics::interactive_query_variants incl. de-pad), so handing it the ladder would multiply
+    // its anti-ban throttle.
     let ladder = search_engine::interactive_search_ladder(&payload.query, payload.year.as_deref());
     log::info!("[Interactive] Prowlarr query ladder ({} rung(s)): {:?}", ladder.len(), ladder);
     let queries = vec![payload.query.clone()];
@@ -2021,26 +1995,14 @@ async fn handle_interactive_search(
     // Mutant Ninja Turtles"), interactive included.
     let acronyms = search_engine::get_custom_acronyms(&state.db.pool).await.unwrap_or_default();
 
-    // Anna's Archive is key-free for interactive search but OFF by default — only query it when the
-    // admin has opted in. The empty-on-disabled future keeps all three sources in one concurrent join.
-    let annas_enabled = annas_archive::is_interactive_enabled(&state.db.pool).await;
-
-    let (prow_res, get_res, annas_res) = tokio::join!(
+    let (prow_res, get_res) = tokio::join!(
         prowlarr::search(&state.db.pool, &state.limiter, &ladder, is_manga, false),
         getcomics::search(&state.db.pool, &state.limiter, &queries, true, &payload.query, payload.year.as_deref(), payload.year.as_deref(), is_manga, None, &acronyms),
-        async {
-            if annas_enabled {
-                annas_archive::search(&state.db.pool, &state.limiter, &queries, true, is_manga).await
-            } else {
-                Ok(Vec::new())
-            }
-        }
     );
 
     Json(InteractiveResponse {
         prowlarr: prow_res.unwrap_or_default(),
         getcomics: get_res.unwrap_or_default(),
-        annas_archive: annas_res.unwrap_or_default(),
     })
 }
 

@@ -56,17 +56,18 @@ pub fn normalize_edition_title(t: &str) -> String {
     s.trim().to_string()
 }
 
-/// Recognized automation search sources. Default order = GetComics then Prowlarr (legacy behavior);
-/// Anna's Archive is OFF by default (opt-in + API-key-gated at save time on the Node side).
-pub const KNOWN_SEARCH_SOURCES: [&str; 3] = ["getcomics", "annas_archive", "prowlarr"];
+/// Recognized automation search sources. Default order = GetComics then Prowlarr (legacy behavior).
+/// v1.4.12-beta.059: Anna's Archive is gone (the site was taken down) - a saved order that still names
+/// it is read without it.
+pub const KNOWN_SEARCH_SOURCES: [&str; 2] = ["getcomics", "prowlarr"];
 
 /// Parse the `search_source_priority` setting into an ordered list of ENABLED source keys (mirrors the
 /// hoster-priority parser in getcomics.rs). Accepts a bare string array (all enabled, in order) or an
 /// object array of `{"source","enabled"}`. Unknown source keys and disabled entries are dropped; the
 /// order and first occurrence are preserved. Unset, unparsable, or empty-after-filter falls back to the
-/// default order so automation never ends up with zero sources. This only decides the ORDER and whether
-/// Anna's Archive participates: `getcomics` (via ddl_enabled) and `prowlarr` (via its config) stay
-/// independently gated downstream, so listing them here cannot force a disabled source to run.
+/// default order so automation never ends up with zero sources. This only decides the ORDER: `getcomics`
+/// (via ddl_enabled) and `prowlarr` (via its config) stay independently gated downstream, so listing
+/// them here cannot force a disabled source to run.
 pub fn parse_search_source_order(value: Option<&str>) -> Vec<String> {
     let default = || vec!["getcomics".to_string(), "prowlarr".to_string()];
     let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) else { return default(); };
@@ -149,14 +150,13 @@ pub fn summarize_search(order: &[String], runs: &[SourceRun]) -> Vec<SourceSumma
     out
 }
 
-/// The summary as one line: "GetComics: nothing found · Prowlarr: 12 results, none matched · Anna's Archive: off".
+/// The summary as one line: "GetComics: nothing found · Prowlarr: 12 results, none matched".
 pub fn describe_search_summary(summary: &[SourceSummary]) -> String {
     let results = |n: usize| if n == 1 { "1 result".to_string() } else { format!("{} results", n) };
     summary.iter().map(|s| {
         let name = match s.source.as_str() {
             "getcomics" => "GetComics",
             "prowlarr" => "Prowlarr",
-            "annas_archive" => "Anna's Archive",
             other => other,
         };
         let what = match s.outcome {
@@ -507,8 +507,8 @@ pub(crate) fn interactive_search_ladder(raw_query: &str, year: Option<&str>) -> 
 /// Manga only (v1.4.12-beta.034): a light-novel release - the prose books sold under a manga's name -
 /// is never the manga volume. Narrow markers only: a bare "novel" would hit "Graphic Novel" and "The
 /// Novel's Extra". An EPUB from an indexer (torrent/Usenet) is the light novel far more often than not;
-/// Anna's Archive (DDL) keeps its EPUBs, which are often the real manga volume. A marker the request
-/// itself carries never rejects (a series named for it).
+/// a direct download keeps its EPUBs (no direct download reaches this check since Anna's Archive went in
+/// beta.059: GetComics' skip it). A marker the request itself carries never rejects (a series named for it).
 pub(crate) fn manga_ln_release(title_lower: &str, request_lower: &str, is_ddl: bool) -> bool {
     const MARKERS: [&str; 6] = ["light novel", "(ln)", "[ln]", "(novel)", "[novel]", "j-novel"];
     let spaced = |s: &str| format!(" {} ", s.replace(|c: char| !c.is_alphanumeric() && c != '-', " "));
@@ -681,7 +681,7 @@ fn reverse_noise_set() -> &'static std::collections::HashSet<String> {
 /// "Wolverine - Blood Hunt 003" for "Wolverine #3", "Batman 66 030" for "Batman #30" (#202). The
 /// required-words check can never catch these (it only detects MISSING words), and the ±1 year guard
 /// is defeated by facsimile/reprint years — or, for same-era siblings like Batman '66, by a genuinely
-/// identical release year. Shared by the Prowlarr, Anna's Archive, and GetComics automation filters.
+/// identical release year. Shared by the Prowlarr and GetComics automation filters.
 pub(crate) fn off_series_extra_words(title_lower: &str, significant_query_words: &[String]) -> Vec<String> {
     core_series_words(title_lower, reverse_noise_set())
         .into_iter()
@@ -978,7 +978,7 @@ pub async fn filter_and_score(
         // series word the request lacks. Packs are no longer blanket-exempt (#202): they run the
         // pack variant, which allows bundle vocabulary and numerics ("Complete Collection",
         // "Vol. 1-9") but still rejects foreign words ("Arkham City Game Spin-Offs"). Applies to
-        // Prowlarr (beta.068) AND Anna's Archive — GetComics results run the same guards inside
+        // Prowlarr (beta.068) — GetComics results run the same guards inside
         // getcomics::search (they bypass this filter via skip_relevance).
         // Series-word comparisons from here on read the acronym-expanded title.
         let title_cmp = expander.expand(&title_lower);
@@ -1088,30 +1088,31 @@ mod search_summary_tests {
     // beta.057: a source that waited out its rate limit says so, ahead of its error.
     #[test]
     fn a_paused_source_reads_rate_limited_not_searched() {
-        let order = vec!["getcomics".to_string(), "prowlarr".to_string()];
+        let order = vec!["getcomics".to_string()];
         let mut gc = run("getcomics", true, 0, 0, false);
         gc.paused = true;
-        let mut off = run("annas_archive", true, 0, 0, false);
+        let mut off = run("prowlarr", true, 0, 0, false);
         off.paused = true;
-        let summary = summarize_search(&order, &[gc, run("prowlarr", false, 3, 3, false), off]);
+        let summary = summarize_search(&order, &[gc, off]);
         let got: Vec<(&str, &str)> = summary.iter().map(|s| (s.source.as_str(), s.outcome)).collect();
-        assert_eq!(got, vec![("getcomics", "paused"), ("prowlarr", "rejected"), ("annas_archive", "off")]);
+        assert_eq!(got, vec![("getcomics", "paused"), ("prowlarr", "off")]);
         assert_eq!(describe_search_summary(&summary[..1]), "GetComics: rate limited, not searched");
     }
 
     #[test]
     fn the_summary_follows_the_configured_order_then_lists_the_sources_that_were_off() {
-        let order = vec!["prowlarr".to_string(), "getcomics".to_string()];
-        let summary = summarize_search(&order, &[
-            run("getcomics", false, 0, 0, false),
-            run("annas_archive", false, 0, 0, false),
-            run("prowlarr", false, 12, 10, false),
+        let runs = [run("getcomics", false, 0, 0, false), run("prowlarr", false, 12, 10, false)];
+        let got = |order: &[&str]| -> Vec<(String, &'static str, usize, usize)> {
+            let order: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+            summarize_search(&order, &runs).into_iter().map(|s| (s.source, s.outcome, s.found, s.blocked)).collect()
+        };
+        assert_eq!(got(&["prowlarr", "getcomics"]), vec![
+            ("prowlarr".to_string(), "rejected", 12, 2),
+            ("getcomics".to_string(), "empty", 0, 0),
         ]);
-        let got: Vec<(&str, &str, usize, usize)> = summary.iter().map(|s| (s.source.as_str(), s.outcome, s.found, s.blocked)).collect();
-        assert_eq!(got, vec![
-            ("prowlarr", "rejected", 12, 2),
-            ("getcomics", "empty", 0, 0),
-            ("annas_archive", "off", 0, 0),
+        assert_eq!(got(&["prowlarr"]), vec![
+            ("prowlarr".to_string(), "rejected", 12, 2),
+            ("getcomics".to_string(), "off", 0, 0),
         ]);
     }
 
@@ -1119,14 +1120,16 @@ mod search_summary_tests {
     fn the_search_note_names_every_source_and_what_it_did() {
         let s = |source: &str, outcome: &'static str, found: usize, blocked: usize| SourceSummary { source: source.into(), outcome, found, blocked };
         assert_eq!(
-            describe_search_summary(&[s("getcomics", "empty", 0, 0), s("prowlarr", "rejected", 12, 0), s("annas_archive", "off", 0, 0)]),
-            "GetComics: nothing found · Prowlarr: 12 results, none matched · Anna's Archive: off"
+            describe_search_summary(&[s("getcomics", "empty", 0, 0), s("prowlarr", "rejected", 12, 0)]),
+            "GetComics: nothing found · Prowlarr: 12 results, none matched"
         );
+        assert_eq!(describe_search_summary(&[s("prowlarr", "off", 0, 0)]), "Prowlarr: off");
         assert_eq!(describe_search_summary(&[s("getcomics", "rejected", 1, 0)]), "GetComics: 1 result, none matched");
         assert_eq!(
-            describe_search_summary(&[s("prowlarr", "blocked", 2, 2), s("getcomics", "error", 0, 0), s("annas_archive", "no_hoster", 1, 0)]),
-            "Prowlarr: 2 results, all failed before · GetComics: search failed · Anna's Archive: found, but no enabled file host"
+            describe_search_summary(&[s("prowlarr", "blocked", 2, 2), s("getcomics", "error", 0, 0)]),
+            "Prowlarr: 2 results, all failed before · GetComics: search failed"
         );
+        assert_eq!(describe_search_summary(&[s("getcomics", "no_hoster", 1, 0)]), "GetComics: found, but no enabled file host");
     }
 }
 
@@ -1212,19 +1215,23 @@ mod tests {
 
     #[test]
     fn search_source_order_defaults_and_parses() {
-        // Unset / blank / invalid JSON → default (GetComics then Prowlarr; Anna's Archive off).
+        // Unset / blank / invalid JSON → default (GetComics then Prowlarr).
         assert_eq!(parse_search_source_order(None), sv(&["getcomics", "prowlarr"]));
         assert_eq!(parse_search_source_order(Some("   ")), sv(&["getcomics", "prowlarr"]));
         assert_eq!(parse_search_source_order(Some("not json")), sv(&["getcomics", "prowlarr"]));
-        // Object array honors order + enabled flags; unknown keys + disabled entries dropped.
+        // Object array honors order + enabled flags; unknown keys + disabled entries dropped - Anna's
+        // Archive (beta.059) included, so an order saved before its removal still runs.
         let json = r#"[{"source":"annas_archive","enabled":true},{"source":"prowlarr","enabled":false},{"source":"getcomics","enabled":true},{"source":"bogus","enabled":true}]"#;
-        assert_eq!(parse_search_source_order(Some(json)), sv(&["annas_archive", "getcomics"]));
+        assert_eq!(parse_search_source_order(Some(json)), sv(&["getcomics"]));
+        assert_eq!(parse_search_source_order(Some(r#"["annas_archive","prowlarr","getcomics"]"#)), sv(&["prowlarr", "getcomics"]));
+        // A saved order of Anna's Archive alone falls back to the default.
+        assert_eq!(parse_search_source_order(Some(r#"[{"source":"annas_archive","enabled":true}]"#)), sv(&["getcomics", "prowlarr"]));
         // Bare string array → all enabled, in order.
         assert_eq!(parse_search_source_order(Some(r#"["prowlarr","getcomics"]"#)), sv(&["prowlarr", "getcomics"]));
         // All-disabled → fall back to default (automation never gets zero sources).
         assert_eq!(parse_search_source_order(Some(r#"[{"source":"getcomics","enabled":false}]"#)), sv(&["getcomics", "prowlarr"]));
         // Dedup keeps the first occurrence.
-        assert_eq!(parse_search_source_order(Some(r#"["getcomics","getcomics","annas_archive"]"#)), sv(&["getcomics", "annas_archive"]));
+        assert_eq!(parse_search_source_order(Some(r#"["prowlarr","getcomics","prowlarr"]"#)), sv(&["prowlarr", "getcomics"]));
     }
 
     #[test]
@@ -1262,7 +1269,7 @@ mod tests {
         assert_eq!(extract_number("hellboy v2", false, true), None);
     }
 
-    // ==== Off-series reverse guard, shared by Prowlarr AND the DDL sources (GetComics/Anna's).
+    // ==== Off-series reverse guard, shared by Prowlarr AND GetComics.
     // Field incident: a monitor search for "Wolverine #1" (2024 series) matched GetComics'
     // "Savage Wolverine #1 (2025)" facsimile — the required-words check only catches MISSING words,
     // the ±1 year guard was defeated by the reprint year, and the reverse guard was Prowlarr-only.
@@ -1679,7 +1686,7 @@ mod tests {
         assert!(ln("Overlord v03 [J-Novel Club]", true));
         assert!(ln("Overlord v03 (EPUB)", false), "an indexer's EPUB is the light novel");
         assert!(ln("Overlord v03.epub", false));
-        // Anna's Archive keeps an EPUB with no light-novel marker: often the real manga volume.
+        // A direct download keeps an EPUB with no light-novel marker.
         assert!(!ln("Overlord v03.epub", true));
         // Kept: the manga itself, "Graphic Novel", a series with "Novel" in its name.
         assert!(!ln("Overlord v03 (2016) (Digital)", false));

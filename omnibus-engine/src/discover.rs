@@ -70,8 +70,7 @@ fn dedup_take3(v: Vec<String>) -> Vec<String> {
 
 /// True when `needle` appears in `haystack` as a whole word — bounded by string edges or non-ASCII-
 /// alphanumeric characters — so a blocklist keyword like "love" doesn't match "lovely"/"glove", and
-/// "man" doesn't match "manga". Both arguments must already be lowercased. Shared by the Anna's Archive
-/// content filter (crate::discover::contains_word).
+/// "man" doesn't match "manga". Both arguments must already be lowercased.
 pub(crate) fn contains_word(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() { return false; }
     let hb = haystack.as_bytes();

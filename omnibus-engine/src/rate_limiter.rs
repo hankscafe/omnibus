@@ -2,19 +2,14 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration, Instant};
 
 // The service names `enforce` paces. Every call site passes one of these constants, never a literal,
-// so a misspelled name can't compile into an unpaced no-op - which "annas_archive" was until
-// v1.4.12-beta.032: it had no slot, so its search pages were never paced.
+// so a misspelled name can't compile into an unpaced no-op (v1.4.12-beta.032: a source once went
+// unpaced that way).
 pub(crate) const GETCOMICS: &str = "getcomics";
 pub(crate) const PROWLARR: &str = "prowlarr";
-pub(crate) const ANNAS_ARCHIVE: &str = "annas_archive";
-
-/// Anna's Archive search pages: 2.5 s apart, for an interactive search and an automated one alike.
-pub(crate) const ANNAS_ARCHIVE_PACE_MS: u64 = 2500;
 
 pub struct RateLimiter {
     getcomics: Mutex<Instant>,
     prowlarr: Mutex<Instant>,
-    annas_archive: Mutex<Instant>,
     comicvine: Mutex<Instant>,
     metron: Mutex<Instant>,
 }
@@ -27,7 +22,6 @@ impl RateLimiter {
         Self {
             getcomics: Mutex::new(past),
             prowlarr: Mutex::new(past),
-            annas_archive: Mutex::new(past),
             comicvine: Mutex::new(past),
             metron: Mutex::new(past),
         }
@@ -38,7 +32,6 @@ impl RateLimiter {
         let mut lock = match service {
             GETCOMICS => self.getcomics.lock().await,
             PROWLARR => self.prowlarr.lock().await,
-            ANNAS_ARCHIVE => self.annas_archive.lock().await,
             "comicvine" => self.comicvine.lock().await,
             "metron" => self.metron.lock().await,
             // Never block a caller over a name, but say so: a new source can't go unpaced unnoticed.
@@ -91,22 +84,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn annas_archive_paces_back_to_back_calls() {
+    async fn a_slot_paces_back_to_back_calls() {
         let rl = RateLimiter::new();
-        rl.enforce(ANNAS_ARCHIVE, ANNAS_ARCHIVE_PACE_MS).await;
+        rl.enforce(PROWLARR, 2500).await;
         let t0 = Instant::now();
-        rl.enforce(ANNAS_ARCHIVE, ANNAS_ARCHIVE_PACE_MS).await;
-        assert!(t0.elapsed() >= Duration::from_millis(2500), "Anna's Archive pages must be paced 2.5 s apart");
+        rl.enforce(PROWLARR, 2500).await;
+        assert!(t0.elapsed() >= Duration::from_millis(2500), "back-to-back calls must be paced 2.5 s apart");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn annas_archive_has_its_own_slot() {
+    async fn each_service_has_its_own_slot() {
         let rl = RateLimiter::new();
         // Age every slot past the paused clock's checked_sub fallback, so a first call never waits.
         sleep(Duration::from_secs(10)).await;
         rl.enforce(GETCOMICS, 5000).await;
         let t0 = Instant::now();
-        rl.enforce(ANNAS_ARCHIVE, 5000).await;
-        assert!(t0.elapsed() < Duration::from_millis(1), "Anna's Archive must not wait on GetComics' slot");
+        rl.enforce(PROWLARR, 5000).await;
+        assert!(t0.elapsed() < Duration::from_millis(1), "Prowlarr must not wait on GetComics' slot");
     }
 }

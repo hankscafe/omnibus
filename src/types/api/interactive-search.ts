@@ -5,7 +5,7 @@
 // reply through as it is.
 
 /** One release, as the engine serializes it (ProwlarrResult in omnibus-engine/src/prowlarr.rs - Prowlarr's
- *  hits, GetComics' and Anna's Archive's downloads all share it). */
+ *  hits and GetComics' downloads share it). */
 export interface InteractiveSearchResult {
     guid: string;
     title: string;
@@ -16,9 +16,9 @@ export interface InteractiveSearchResult {
     peers: number;
     infoUrl: string;
     downloadUrl: string;
-    /** 'torrent' or 'usenet' from Prowlarr; 'ddl' for GetComics and Anna's Archive. */
+    /** 'torrent' or 'usenet' from Prowlarr; 'ddl' for GetComics. */
     protocol: string;
-    /** "N/A" for a GetComics or Anna's Archive download. */
+    /** "N/A" for a GetComics download. */
     publishDate: string;
     infoHash: string | null;
     /** Prowlarr only: the query of the search ladder that found it, and its rung (0 = the exact term). */
@@ -34,8 +34,6 @@ export interface InteractiveSearchResult {
 export interface InteractiveSearchReply {
     prowlarr?: InteractiveSearchResult[];
     getcomics?: InteractiveSearchResult[];
-    /** Empty unless Anna's Archive is switched on for interactive search. */
-    annas_archive?: InteractiveSearchResult[];
     error?: string;
     /** beta.057: a source the search couldn't fully use (GetComics rate limiting us), said in the dialog. */
     notice?: string;

@@ -8,9 +8,8 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
 import { syncSchedules } from '@/lib/queue';
 import { CACHE_DIR, LOGS_DIR, BACKUPS_DIR, WATCHED_DIR, UNMATCHED_DIR, serverPathProblem } from '@/lib/utils/paths';
-import { encryptSecret, decryptSecret } from '@/lib/encryption';
+import { encryptSecret } from '@/lib/encryption';
 import { SECRET_SETTING_KEYS } from '@/lib/secret-keys';
-import { testAnnasArchiveKey } from '@/lib/annas-test';
 import { isRuntimeSettingKey, SERVER_ONLY_SETTING_KEYS } from '@/lib/runtime-setting-keys';
 import type { AdminConfigPayload } from '@/types/api/config';
 import { mangaFilterSettings, queueSyncsIfMangaFilterChanged } from '@/lib/discover-manga-filter';
@@ -209,48 +208,6 @@ export async function POST(request: Request) {
     const encDownloadClients = await encryptRows(downloadClients, ['pass', 'apiKey']);
     const encHosterAccounts = await encryptRows(hosterAccounts, ['password', 'apiKey']);
 
-    // --- Anna's Archive automation gate ---
-    // Enabling Anna's Archive as an AUTOMATION source requires a working premium API key + a passing
-    // connection test; otherwise revert that entry to disabled before persisting (interactive search is
-    // unaffected). Only runs on the enable transition (annas off→on), so unrelated saves aren't re-tested.
-    // The effective key may be a new one in this same payload or the already-stored one.
-    const gateWarnings: string[] = [];
-    if (settings && typeof settings.search_source_priority === 'string') {
-        try {
-            const ssp = JSON.parse(settings.search_source_priority);
-            const annasIdx = Array.isArray(ssp)
-                ? ssp.findIndex((s: any) => s?.source === 'annas_archive' && s?.enabled)
-                : -1;
-            if (annasIdx !== -1) {
-                const prior = await prisma.systemSetting.findUnique({ where: { key: 'search_source_priority' } });
-                let wasEnabled = false;
-                try {
-                    const priorArr = prior?.value ? JSON.parse(prior.value) : [];
-                    wasEnabled = Array.isArray(priorArr) && priorArr.some((s: any) => s?.source === 'annas_archive' && s?.enabled);
-                } catch { /* prior unparsable — treat as not-enabled so the gate runs */ }
-
-                if (!wasEnabled) {
-                    const rawIncoming = Array.isArray(hosterAccounts)
-                        ? hosterAccounts.find((h: any) => h.hoster === 'annas_archive') : null;
-                    let key: string | null = "";
-                    if (rawIncoming?.apiKey && rawIncoming.apiKey !== '********') {
-                        key = rawIncoming.apiKey; // new plaintext key from this save
-                    } else {
-                        const dbAcct = await prisma.hosterAccount.findFirst({ where: { hoster: 'annas_archive', isActive: true } });
-                        key = dbAcct?.apiKey ? await decryptSecret(dbAcct.apiKey) : "";
-                    }
-                    const test = await testAnnasArchiveKey(key, settings.annas_archive_base_url);
-                    if (!test.success) {
-                        ssp[annasIdx].enabled = false;
-                        settings.search_source_priority = JSON.stringify(ssp);
-                        gateWarnings.push(`Anna's Archive automation was disabled: a premium API key with a successful connection test is required (${test.message}). It remains available for interactive search.`);
-                        Logger.log(`[Config] Anna's Archive automation gate failed: ${test.message}`, 'warn');
-                    }
-                }
-            }
-        } catch { /* malformed search_source_priority — leave it untouched */ }
-    }
-
     // Pre-encrypt the flat settings bag OUTSIDE the transaction (issue #195). encryptSecret →
     // getEncryptionKey used to query the DB through the GLOBAL client mid-transaction; with
     // SQLite's connection_limit=1 pool that query queued behind the open transaction's own
@@ -259,7 +216,6 @@ export async function POST(request: Request) {
     // encryption, which is why long-configured installs never hit it — but the SETUP WIZARD
     // finishes through this route, so every new SQLite install did). Same rule as encryptRows
     // above: no awaited non-transaction work inside an interactive transaction, ever.
-    // NOTE: runs AFTER the Anna's Archive gate, which may rewrite settings.search_source_priority.
     const preparedSettings: Array<[string, string]> = [];
     if (settings) {
         for (const [key, value] of Object.entries(settings)) {
@@ -421,7 +377,7 @@ export async function POST(request: Request) {
         void queueSyncsIfMangaFilterChanged(mangaFilterBefore, preparedSettings);
     }
 
-    return NextResponse.json({ success: true, warnings: gateWarnings });
+    return NextResponse.json({ success: true });
   } catch (error: unknown) {
     Logger.log(`Settings Save Error: ${getErrorMessage(error)}`, 'error');
     return NextResponse.json({ error: "Failed to save configuration. Please check the server logs." }, { status: 500 });

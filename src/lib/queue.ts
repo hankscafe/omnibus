@@ -526,10 +526,8 @@ export function initWorker() {
                                     if (candidates.length > 1) Logger.log(`[BullMQ] Hoster '${cand.hoster}' failed for ${name}; trying next...`, 'info');
                                 }
                                 // Every candidate failed — surface a manually-resolvable link for pickup if
-                                // present: a Cloudflare-gated GetComics /dls/ link, or an Anna's Archive
-                                // /md5/ link a keyless user must pass in-browser (downloadDirectFile already
-                                // holds the latter as MANUAL_DDL; this keeps the log accurate + is a backstop).
-                                const manualHold = candidates.find(c => /getcomics\.org\/dls\//i.test(c.url) || /\/md5\/[a-f0-9]{32}/i.test(c.url));
+                                // present: a Cloudflare-gated GetComics /dls/ link.
+                                const manualHold = candidates.find(c => /getcomics\.org\/dls\//i.test(c.url));
                                 // #287 (Tobechukwu-Njoku): when many requests start together GetComics answers
                                 // 429 for all of them; holding each for a manual click only sends the user into
                                 // the same throttle, and the throttle is gone in minutes. beta.035: such a request

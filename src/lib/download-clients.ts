@@ -121,7 +121,7 @@ export const DownloadService = {
       // --- THE FIX: Let Omnibus fetch the file into memory for ALL clients except magnets, so the
       // download client receives the .nzb/.torrent bytes instead of a URL it may not be able to reach.
       // NOTE: this is a plain fetch — it does NOT route through FlareSolverr (only the engine's
-      // GetComics/Anna's fetch+stream paths do). A Cloudflare-fronted indexer link falls through to
+      // GetComics fetch+stream paths do). A Cloudflare-fronted indexer link falls through to
       // the raw-URL hand-off below.
       if (!downloadUrl.startsWith('magnet:')) {
         try {
@@ -396,17 +396,6 @@ export const DownloadService = {
                       filePath = path.join(getComicsFolder, finalFilename);
                       partFilePath = `${filePath}.part`;
                   }
-              } else if (hoster === 'annas_archive') {
-                  // Anna's Archive without a usable premium key (or a key/quota error) can't be resolved
-                  // automatically — the file sits behind a slow-download CAPTCHA wall only a human can
-                  // pass. Hold the /md5/ link for manual pickup instead of throwing into a STALLED retry
-                  // loop (parity with the Cloudflare-gated GetComics manual-hold below). #277: the request
-                  // says WHY (no key, a refused key, no membership, no downloads left today...), in
-                  // Request Management and the log - it used to say "needs a premium API key" for all of them.
-                  const reason = resolvedHoster.error || "Anna's Archive gave no fast-download link.";
-                  Logger.log(`[Internal DL] Holding the Anna's Archive link for a manual download (${reason}): ${url}`, 'warn');
-                  await writeUnlessClosed(requestId, { status: 'MANUAL_DDL', downloadLink: url, activeDownloadName: finalFilename, statusNote: `Held for a manual download. ${reason}` }).catch(() => {});
-                  return false;
               } else if (resolvedHoster.limited && serviceOfHoster(hoster)) {
                   // beta.035: the hoster's download limit (PixelDrain's daily one) pauses it until the
                   // limit resets: its links are skipped meanwhile, and a request left only with them waits.

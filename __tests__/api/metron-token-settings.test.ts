@@ -35,7 +35,6 @@ vi.mock('@/lib/encryption', () => ({
     encryptSecret: vi.fn(async (v: string) => `enc:v2:${v}`),
     decryptSecret: vi.fn(async (v: string) => v),
 }));
-vi.mock('@/lib/annas-test', () => ({ testAnnasArchiveKey: vi.fn() }));
 
 const mockReq = (body: any) => ({
     json: async () => body,

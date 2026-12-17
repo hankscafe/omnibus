@@ -378,9 +378,9 @@ async fn fetch_html(client: &Client, db: &sqlx::AnyPool, url: &str, flaresolverr
         log::info!("[GetComics] {} redirected to {}", url, res.url());
     }
     // 403 is Cloudflare's modern challenge status; 503 is the legacy "Just a moment…" interstitial.
-    // The Anna's Archive copy of this fetcher always handled both — the GetComics path only caught
-    // 403, so a 503 interstitial on a SEARCH page sailed past the solver entirely (2026-07 worklist
-    // item 2). Both now route through the shared session-wrapped solver call.
+    // The GetComics path once caught only 403, so a 503 interstitial on a SEARCH page sailed past the
+    // solver entirely (2026-07 worklist item 2). Both now route through the shared session-wrapped
+    // solver call.
     if res.status() == 403 || res.status() == 503 {
         if let Some(html) = replay_kept_clearance_on_page(client, url, "GetComics").await {
             return Ok(html);
@@ -455,7 +455,7 @@ fn parse_flaresolverr_clearance(data: &serde_json::Value) -> Option<SolverCleara
 
 /// A challenged page (403/503) fetched again with the site's kept Cloudflare clearance (clearance.rs):
 /// its body when the challenge is gone; None when there is no kept clearance, or it no longer passes
-/// (then it is dropped). Shared by the GetComics and Anna's Archive page fetchers.
+/// (then it is dropped).
 pub(crate) async fn replay_kept_clearance_on_page(client: &Client, url: &str, tag: &str) -> Option<String> {
     let host = crate::clearance::host_key(url)?;
     let kept = crate::clearance::cache().get(&host).await?;
@@ -1579,7 +1579,7 @@ mod tests {
         let reason = h.skip_reason("getcomics.org", t0 + Duration::from_secs(5));
         assert!(reason.is_some(), "the failed host is skipped");
         assert!(reason.unwrap().contains("failed to solve"), "reason names the unsolved challenge");
-        assert!(h.skip_reason("annas-archive.org", t0 + Duration::from_secs(5)).is_none(), "other hosts are unaffected");
+        assert!(h.skip_reason("comicvine.gamespot.com", t0 + Duration::from_secs(5)).is_none(), "other hosts are unaffected");
         assert!(h.skip_reason("getcomics.org", t0 + super::SOLVER_NEGATIVE_TTL + Duration::from_secs(1)).is_none(), "expires after the TTL");
     }
 
@@ -2288,6 +2288,41 @@ mod post_filter_tests {
 
         assert_eq!(html, "challenge", "no solver: the challenge body, as before");
         assert!(crate::clearance::cache().get(&host).await.is_none());
+    }
+
+    // beta.059 (moved from the Anna's Archive fetcher's tests when it was removed): the legacy 503
+    // interstitial replays the kept clearance too - its cookie, with the solver's User-Agent.
+    #[tokio::test]
+    async fn a_503_interstitial_replays_the_kept_cookie_with_its_user_agent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const CHALLENGE_503: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            for resp in [CHALLENGE_503, RESULTS_PAGE] {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => head.extend_from_slice(&buf[..n]) }
+                }
+                seen.lock().unwrap().push(String::from_utf8_lossy(&head).to_lowercase());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let db = scratch_db().await;
+        let url = format!("{base}/?s=berserk");
+        keep_for(&url, "cf_clearance=kept").await;
+
+        let html = super::fetch_html(&reqwest::Client::new(), &db.pool, &url, None).await.unwrap();
+
+        assert_eq!(html, "results");
+        let heads = heads.lock().unwrap();
+        assert!(heads[1].contains("cookie: cf_clearance=kept"), "{}", heads[1]);
+        assert!(heads[1].contains("user-agent: keptua"), "{}", heads[1]);
     }
 
     const STAYS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchallenge";

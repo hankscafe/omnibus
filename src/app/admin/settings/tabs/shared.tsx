@@ -20,14 +20,12 @@ export const hosterDisplayNames: Record<string, string> = {
     'pixeldrain': 'Pixeldrain',
     'rootz': 'Rootz',
     'vikingfile': 'VikingFile',
-    'terabox': 'Terabox',
-    'annas_archive': "Anna's Archive"
+    'terabox': 'Terabox'
 };
 
 // Display names for the automation Search Source priority list (distinct from file hosters above).
 export const sourceDisplayNames: Record<string, string> = {
     'getcomics': 'GetComics (Direct Downloads)',
-    'annas_archive': "Anna's Archive",
     'prowlarr': 'Indexers (Prowlarr)'
 };
 
@@ -137,7 +135,6 @@ export interface SettingsBag {
     moveHosterPriority: (index: number, direction: -1 | 1) => void;
     toggleHosterEnabled: (index: number) => void;
     configuredHosters: HosterAccountConfig[];
-    setAnnasKey: (value: string) => void;
     openHosterSetup: (hosterName: string) => void;
     deleteHoster: (id: string) => void;
 

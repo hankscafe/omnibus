@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
-import { Download, Server, Search, ArrowUp, ArrowDown, CheckCircle2, CheckCircle, Plus, Trash2, Loader2, Zap, FolderOpen, Settings, Shield } from "lucide-react"
+import { Download, Server, Search, ArrowUp, ArrowDown, CheckCircle2, Plus, Trash2, Loader2, Zap, FolderOpen, Settings, Shield } from "lucide-react"
 import { StatusBox, hosterDisplayNames, sourceDisplayNames } from "./shared"
 import type { ClientType, SettingsBag } from "./shared"
 
@@ -20,7 +20,7 @@ export function DownloadsTab({ s }: { s: SettingsBag }) {
     setClientModalOpen, setTestResults, testing, testResults, handleTest,
     searchSourcePriority, moveSearchSource, toggleSearchSourceEnabled,
     hosterPriority, moveHosterPriority, toggleHosterEnabled,
-    configuredHosters, setAnnasKey, openHosterSetup, deleteHoster
+    configuredHosters, openHosterSetup, deleteHoster
   } = s;
 
   return (
@@ -125,12 +125,6 @@ export function DownloadsTab({ s }: { s: SettingsBag }) {
                                         <span className={`font-bold ${!item.enabled ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
                                             {sourceDisplayNames[item.source] || item.source}
                                         </span>
-                                        {item.source === 'annas_archive' && (
-                                            <>
-                                                <Badge variant="outline" className="text-[10px] uppercase font-bold border-orange-500 text-orange-600 bg-orange-50 dark:bg-orange-900/20">Experimental</Badge>
-                                                <Badge variant="outline" className="text-[10px] text-amber-600 border-amber-300 dark:border-amber-700">needs API key</Badge>
-                                            </>
-                                        )}
                                     </div>
                                     <div className="flex items-center gap-3">
                                         <div className="flex items-center gap-2 mr-2 sm:border-r sm:border-border sm:pr-3">
@@ -155,7 +149,6 @@ export function DownloadsTab({ s }: { s: SettingsBag }) {
                                 </div>
                             ))}
                         </div>
-                        <p className="text-[11px] text-muted-foreground">Enabling <strong>Anna&apos;s Archive</strong> for automation requires a premium API key and a passing connection test — otherwise it reverts to disabled on save. Turning it on runs that test, which uses one of your fast downloads for the day. Interactive search still works without a key (toggle below).</p>
                     </div>
 
                     
@@ -252,74 +245,6 @@ export function DownloadsTab({ s }: { s: SettingsBag }) {
                         </div>
                     </div>
 
-                    {/* --- Anna's Archive (its own search source, independent of GetComics/Indexers) --- */}
-                    <div className="space-y-4 mt-4 pt-6 border-t border-border">
-                        <h3 className="text-lg font-bold text-foreground flex items-center gap-2"><Server className="w-5 h-5 text-primary" /> Anna&apos;s Archive (Search Source) <Badge variant="outline" className="text-[10px] uppercase font-bold border-orange-500 text-orange-600 bg-orange-50 dark:bg-orange-900/20">Experimental</Badge></h3>
-                        <p className="text-xs text-muted-foreground">Anna&apos;s Archive is its own search source, separate from GetComics and your Indexers. Interactive search works <strong>without</strong> an API key — gated files are sent to the manual download queue. For automatic downloads, add a premium API key under &quot;Hoster Accounts&quot; below.</p>
-
-                        <div className="flex items-center space-x-4 bg-muted/30 p-4 rounded-lg border border-border">
-                            <Switch
-                                id="annas-interactive-toggle"
-                                checked={config.annas_archive_interactive_enabled === "true"}
-                                onCheckedChange={(c) => setConfig({...config, annas_archive_interactive_enabled: c ? "true" : "false"})}
-                                className="scale-110 sm:scale-100"
-                            />
-                            <div className="grid gap-1">
-                                <Label htmlFor="annas-interactive-toggle" className="cursor-pointer font-bold text-base text-foreground">Include in Interactive Search</Label>
-                                <p className="text-[11px] text-muted-foreground">When enabled, Interactive Search also queries Anna&apos;s Archive and shows its results alongside GetComics and your indexers. (No API key required.)</p>
-                            </div>
-                        </div>
-
-                        <div className="space-y-2 bg-muted/30 p-4 rounded-lg border border-border">
-                            <Label htmlFor="annas_archive_base_url" className="font-bold text-foreground">Anna&apos;s Archive Base URL</Label>
-                            <Input
-                                id="annas_archive_base_url"
-                                value={config.annas_archive_base_url || ""}
-                                placeholder="https://annas-archive.gl"
-                                onChange={(e) => setConfig({ ...config, annas_archive_base_url: e.target.value })}
-                                className="h-12 sm:h-10 bg-background border-border text-foreground"
-                            />
-                            <p className="text-[11px] text-muted-foreground mt-1">Anna&apos;s Archive rotates mirror domains frequently under takedown pressure (the old .org / .se / .li are gone; .gl is current as of mid-2026). If searches fail with a DNS / &quot;no such host&quot; error, set the current working mirror here — see the Anna&apos;s Archive Wikipedia page for the live list. Leave blank to use the default (annas-archive.gl).</p>
-                        </div>
-
-                        <div className="space-y-2 bg-muted/30 p-4 rounded-lg border border-border">
-                            <Label htmlFor="annas_archive_api_key" className="font-bold text-foreground">Premium API Key <span className="text-muted-foreground font-normal">(optional)</span></Label>
-                            <Input
-                                id="annas_archive_api_key"
-                                type="password"
-                                value={configuredHosters.find(h => h.hoster === 'annas_archive')?.apiKey || ""}
-                                placeholder="Required for automated downloads"
-                                onChange={(e) => setAnnasKey(e.target.value)}
-                                className="h-12 sm:h-10 bg-background border-border text-foreground"
-                            />
-                            <p className="text-[11px] text-muted-foreground mt-1">A membership <a href="https://annas-archive.gl/donate" target="_blank" rel="noreferrer" className="underline text-primary hover:text-primary/80">donation</a> grants a fast-download API key. Without one, Anna&apos;s Archive works for interactive search only. Use &quot;Test API Key&quot; below to verify it.</p>
-                        </div>
-
-                        <div className="space-y-2 bg-muted/30 p-4 rounded-lg border border-border">
-                            <Label htmlFor="annas_archive_formats" className="font-bold text-foreground">Comic File Formats</Label>
-                            <Input
-                                id="annas_archive_formats"
-                                value={config.annas_archive_formats || ""}
-                                placeholder="cbz,cbr,epub"
-                                onChange={(e) => setConfig({ ...config, annas_archive_formats: e.target.value })}
-                                className="h-12 sm:h-10 bg-background border-border text-foreground"
-                            />
-                            <p className="text-[11px] text-muted-foreground mt-1">Comma-separated file extensions to include in Anna&apos;s Archive searches. Leave blank for the default (cbz, cbr, epub). Formats Omnibus can&apos;t import yet, such as PDF, are left out even if listed.</p>
-                        </div>
-
-                        {!configuredHosters.find(c => c.hoster === 'annas_archive')?.apiKey && (
-                            <div className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3">
-                                No Anna&apos;s Archive API key is configured. Anna&apos;s Archive will work for <strong>interactive search only</strong> — gated files are sent to the manual download queue. Automation requires a premium API key (enter it above).
-                            </div>
-                        )}
-
-                        <Button className="w-full h-12 sm:h-10 font-bold border-border hover:bg-muted text-foreground transition-colors" variant="outline" onClick={() => handleTest('annas_archive')} disabled={!!testing}>
-                            {testing === 'annas_archive' ? <Loader2 className="w-5 h-5 sm:w-4 sm:h-4 animate-spin mr-2 text-primary"/> : <CheckCircle className="w-5 h-5 sm:w-4 sm:h-4 mr-2 text-primary"/>} Test API Key
-                        </Button>
-                        <p className="text-[11px] text-muted-foreground">Testing the key asks Anna&apos;s Archive for a real download link (nothing is downloaded), so each test uses one of your fast downloads for the day. The result shows how many are left.</p>
-                        <StatusBox result={testResults.annas_archive} />
-                    </div>
-
                     <div className={`space-y-8 transition-opacity duration-300 pt-6 border-t border-border ${config.ddl_enabled === "false" ? "opacity-50 pointer-events-none" : ""}`}>
                     
                     {/* Priority List */}
@@ -396,10 +321,10 @@ export function DownloadsTab({ s }: { s: SettingsBag }) {
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            {configuredHosters.filter(h => h.hoster !== 'annas_archive').length === 0 ? (
+                            {configuredHosters.length === 0 ? (
                                 <div className="col-span-1 sm:col-span-2 text-center py-10 border-2 border-dashed border-border rounded-xl text-muted-foreground">No hoster accounts configured.</div>
                             ) : (
-                                configuredHosters.filter(h => h.hoster !== 'annas_archive').map((hoster) => (
+                                configuredHosters.map((hoster) => (
                                     <Card key={hoster.id} className="shadow-sm border-border bg-background">
                                         <CardContent className="p-4 space-y-3">
                                             <div className="flex justify-between items-start">

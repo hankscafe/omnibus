@@ -8,7 +8,6 @@ import { resolveMega } from './mega';
 import { resolveRootz } from './rootz';
 import { resolveVikingfile } from './vikingfile';
 import { resolveTerabox } from './terabox';
-import { resolveAnnasArchive } from './annas-archive';
 import { getErrorMessage } from '@/lib/utils/error';
 import { noteHosterLimit } from '@/lib/utils/system-flags';
 
@@ -61,9 +60,6 @@ export const HosterEngine = {
                     break;
                 case 'terabox':
                     result = await resolveTerabox(url, account);
-                    break;
-                case 'annas_archive':
-                    result = await resolveAnnasArchive(url, account);
                     break;
                 default:
                     result = { success: false, error: `No resolver found for hoster: ${hoster}` };

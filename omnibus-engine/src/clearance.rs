@@ -1,6 +1,6 @@
 // Cloudflare clearance kept per site, until its cf_clearance cookie expires (capped), and shared by
 // everything that meets a challenge on that site: downloads (download.rs), search pages (the GetComics
-// and Anna's Archive fetchers) and the GetComics redirect resolver. Before v1.4.12-beta.033 one global
+// fetcher) and the GetComics redirect resolver. Before v1.4.12-beta.033 one global
 // slot held one clearance for 10 minutes, filled only by downloads (every host waited on one lock), and
 // a challenged search page threw its solve's cookies away - so every page and every link paid a solve.
 //
@@ -241,7 +241,7 @@ mod tests {
     fn one_entry_per_site_with_www_and_case_folded() {
         assert_eq!(host_key("https://getcomics.org/dls/x").as_deref(), Some("getcomics.org"));
         assert_eq!(host_key("https://WWW.GetComics.org/").as_deref(), Some("getcomics.org"));
-        assert_eq!(host_key("https://annas-archive.li/search?q=x").as_deref(), Some("annas-archive.li"));
+        assert_eq!(host_key("https://pixeldrain.com/u/x").as_deref(), Some("pixeldrain.com"));
         // An explicit port is part of the site (and keeps the tests' local servers apart).
         assert_eq!(host_key("http://127.0.0.1:4100/a").as_deref(), Some("127.0.0.1:4100"));
         assert_eq!(host_key("not a url"), None);
@@ -358,7 +358,7 @@ mod tests {
         assert!(matches!(again, Solved::Skipped));
         assert_eq!(solves.load(Ordering::SeqCst), 1);
         // Only the main page is skipped, only for that site.
-        assert!(!cache.main_page_known_unchallenged("annas-archive.li"));
+        assert!(!cache.main_page_known_unchallenged("pixeldrain.com"));
         let link = cache.solve_fresh("getcomics.org", Source::Link, || async { Ok(solved("cf_clearance=link", true, None)) }).await.unwrap();
         assert!(link.has_cf_clearance);
         assert_eq!(cache.get("getcomics.org").await.unwrap().source, Source::Link);

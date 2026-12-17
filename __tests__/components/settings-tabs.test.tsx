@@ -58,7 +58,7 @@ const mkBag = (overrides: Record<string, any> = {}) => ({
     searchSourcePriority: [], moveSearchSource: vi.fn(), toggleSearchSourceEnabled: vi.fn(),
     hosterPriority: [], moveHosterPriority: vi.fn(), toggleHosterEnabled: vi.fn(),
     configuredHosters: [],
-    setAnnasKey: vi.fn(), openHosterSetup: vi.fn(), deleteHoster: vi.fn(),
+    openHosterSetup: vi.fn(), deleteHoster: vi.fn(),
     applyRecommendedFilters: vi.fn(), applyForeignFilters: vi.fn(),
     configuredWebhooks: [],
     openWebhookModal: vi.fn(), handleTestWebhook: vi.fn(), testingWebhookId: null,
@@ -162,22 +162,12 @@ describe('Settings tabs (Phase 1 reorganization)', () => {
         expect(screen.getByText(/Flag stalled requests/i)).toBeInTheDocument();
     });
 
-    // #277: the key test now asks Anna's Archive for a real download link, which counts as one of the
-    // account's fast downloads - and the same test runs when Anna's Archive automation is turned on.
-    it('DownloadsTab says that testing the Anna\'s Archive key, or turning automation on, uses a fast download', () => {
-        render(<DownloadsTab s={mkBag()} />);
-        expect(screen.getByText(/Testing the key asks Anna.s Archive for a real download link/)).toHaveTextContent(/uses one of your fast downloads/);
-        expect(screen.getByText(/requires a premium API key and a passing connection test/)).toHaveTextContent(/uses one of your fast downloads/);
-    });
 
-    // #290: PDF isn't a library format yet, so Anna's Archive's default formats leave it out, and the
-    // help says a format Omnibus can't import is left out even when it's listed.
-    it('DownloadsTab says Anna\'s Archive leaves PDF out until Omnibus can import it', () => {
+    // beta.059: Anna's Archive was removed (the site was taken down) - no section, key, test or note.
+    it('DownloadsTab has no Anna\'s Archive', () => {
         render(<DownloadsTab s={mkBag()} />);
-        expect(screen.getByLabelText(/Comic File Formats/i)).toHaveAttribute('placeholder', 'cbz,cbr,epub');
-        const help = screen.getByText(/Comma-separated file extensions to include in Anna.s Archive searches/);
-        expect(help).toHaveTextContent(/default \(cbz, cbr, epub\)/);
-        expect(help).toHaveTextContent(/can.t import yet, such as PDF, are left out even if listed/);
+        expect(screen.queryByText(/Anna.s Archive/)).toBeNull();
+        expect(screen.queryByLabelText(/Comic File Formats/i)).toBeNull();
     });
 
     it('DiscoveryTab unifies the manga story: visibility, request gate, and detection lists', () => {

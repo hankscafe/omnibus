@@ -37,14 +37,14 @@ pub struct ProwlarrResult {
     pub info_hash: Option<String>,
     // Which query produced this hit and its position in the caller's ladder (0 = most specific).
     // Set only on Prowlarr results; the interactive UI badges query_rung > 0 as "via broadened
-    // search". Absent (skipped) for GetComics/Anna's results, which share this struct.
+    // search". Absent (skipped) for GetComics results, which share this struct.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_rung: Option<u8>,
     // Prowlarr's grab count, when the indexer gives one (Usenet indexers do). The Interactive Search dialog
     // shows it for a Usenet release; until beta.045 it was dropped here and every Usenet row read "Grabs: 0".
-    // Absent (skipped) when there is none - GetComics' and Anna's results, most torrents.
+    // Absent (skipped) when there is none - GetComics' results, most torrents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grabs: Option<i64>,
 }

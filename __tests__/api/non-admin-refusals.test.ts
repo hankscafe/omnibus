@@ -17,7 +17,6 @@ vi.mock('@/lib/db', () => {
 // The real queue module dials Redis at import time — never load it in a unit test.
 vi.mock('@/lib/queue', () => ({ syncSchedules: vi.fn(), omnibusQueue: { add: vi.fn() } }));
 vi.mock('@/lib/encryption', () => ({ encryptSecret: vi.fn(async (v: string) => v), decryptSecret: vi.fn(async (v: string) => v) }));
-vi.mock('@/lib/annas-test', () => ({ testAnnasArchiveKey: vi.fn() }));
 vi.mock('@/lib/automation', () => ({ searchAndDownload: vi.fn(), processAutomationQueue: vi.fn() }));
 vi.mock('@/lib/trophy-evaluator', () => ({ evaluateTrophies: vi.fn() }));
 vi.mock('@/lib/manga-detector', () => ({ detectManga: vi.fn() }));

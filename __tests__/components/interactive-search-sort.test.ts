@@ -1,7 +1,7 @@
 // __tests__/components/interactive-search-sort.test.ts
 // Rung-aware ordering for interactive search results: the engine tags Prowlarr hits with the
 // query-ladder rung that found them (queryRung, 0 = exact term); broadened-fallback hits must sink
-// below exact hits from ANY source, and untagged sources (GetComics/Anna's) count as exact.
+// below exact hits from ANY source, and untagged sources (GetComics) count as exact.
 import { describe, it, expect } from 'vitest';
 import { sortByQueryRung } from '@/components/interactive-search-modal';
 

@@ -31,7 +31,7 @@ const onClose = vi.fn();
 beforeEach(() => {
     onClose.mockClear();
     fetchMock = stubFetchRouter([
-        ['/api/search/interactive', () => ok({ prowlarr: [TORRENT], getcomics: [DIRECT], annas_archive: [] })],
+        ['/api/search/interactive', () => ok({ prowlarr: [TORRENT], getcomics: [DIRECT] })],
         ['/api/request/manual', () => new Promise(resolve => {
             finishRequest = () => resolve({ ok: true, json: async () => ({ message: 'Queued' }) });
         })],
@@ -91,7 +91,7 @@ describe('Interactive Search: requests', () => {
 });
 
 // beta.045 (list item 9, found in beta.037's pass): a torrent with an info hash never showed its spinner (the
-// row tracked itself by guid first, the request by info hash first); every GetComics / Anna's Archive row's
+// row tracked itself by guid first, the request by info hash first); every GetComics row's
 // Age was blank (the dialog read an `age` the engine never sends); every Usenet row read "Grabs: 0" (the
 // engine dropped Prowlarr's grab count).
 describe('Interactive Search: what each row shows', () => {
@@ -104,7 +104,7 @@ describe('Interactive Search: what each row shows', () => {
 
     beforeEach(() => {
         fetchMock = stubFetchRouter([
-            ['/api/search/interactive', () => ok({ prowlarr: [HASHED, NZB, NZB_NO_GRABS], getcomics: [DIRECT], annas_archive: [] })],
+            ['/api/search/interactive', () => ok({ prowlarr: [HASHED, NZB, NZB_NO_GRABS], getcomics: [DIRECT] })],
             ['/api/request/manual', () => new Promise(resolve => {
                 finishRequest = () => resolve({ ok: true, json: async () => ({ message: 'Queued' }) });
             })],

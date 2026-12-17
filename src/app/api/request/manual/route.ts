@@ -19,8 +19,8 @@ import { settleDuplicateOnLink } from '@/lib/request-dedupe';
 
 export const dynamic = 'force-dynamic';
 
-// #240: what to tell the user when a link they picked is already consumed — the three manual paths
-// (torrent, GetComics, Anna's Archive) answer alike.
+// #240: what to tell the user when a link they picked is already consumed — the manual paths
+// (torrent, GetComics) answer alike.
 function settledMessage(status: 'COMPLETED' | 'NEEDS_REVIEW'): string {
     return status === 'COMPLETED'
         ? "That issue is already in your library — nothing was downloaded."
@@ -46,6 +46,11 @@ export async function POST(request: NextRequest) {
 
     // Use strict check since cvId might be 0 during an interactive search override
     if (cvId === undefined || cvId === null || !name) return NextResponse.json({ error: 'Missing parameters' }, { status: 400 });
+    // v1.4.12-beta.059: Anna's Archive was removed (the site was taken down). A result picked in a search
+    // window opened before the upgrade is refused, not turned into a request nothing will download.
+    if (source === 'annas_archive') {
+        return NextResponse.json({ error: "Anna's Archive was removed from Omnibus (the site was taken down). Search again to pick another release." }, { status: 410 });
+    }
 
     Logger.log(`[Manual Request] User ${token.name} initiated request for: ${name}`, 'info');
     Logger.log(`[Manual Request Debug] Payload received: type=${type}, source=${source}, searchResultTitle=${searchResult?.title}`, 'debug');
@@ -144,7 +149,7 @@ export async function POST(request: NextRequest) {
             searchName = `${name} #${body.issueNumber}`;
         }
 
-        const skipIndexers = source === 'getcomics' || source === 'annas_archive';
+        const skipIndexers = source === 'getcomics';
 
         const newReq = await prisma.request.create({
           data: {
@@ -294,53 +299,6 @@ export async function POST(request: NextRequest) {
                       data: { status: 'MANUAL_DDL', downloadLink: url, activeDownloadName: searchResult.title }
                     });
                 }
-            }
-        }
-        else if (source === 'annas_archive') {
-            // Anna's Archive result: the downloadUrl is already the resolvable /md5/ link, so there's no
-            // article to scrape. Stream it via the existing hoster resolver (premium API key); keyless,
-            // downloadDirectFile holds it as MANUAL_DDL for in-browser pickup.
-            if (searchResult && searchResult.downloadUrl) {
-                const url = searchResult.downloadUrl;
-                const safeTitle = searchResult.title.replace(/[<>:"/\\|?*]/g, ' - ').replace(/\s+/g, ' ').trim();
-                const settings = await prisma.systemSetting.findMany();
-                const config = Object.fromEntries(settings.map(s => [s.key, s.value]));
-
-                const duplicateDownload = await settleDuplicateOnLink(url, targetReqId);
-                if (duplicateDownload.action === 'park') {
-                    Logger.log(`[Manual Request] Anna's Archive file already downloading (${url}). Queuing for batch extraction.`, 'info');
-                    await prisma.request.update({
-                        where: { id: targetReqId },
-                        data: { status: 'DOWNLOADING', activeDownloadName: safeTitle, downloadLink: url }
-                    });
-                    return NextResponse.json({ success: true, message: "Added to existing batch download queue." });
-                }
-                if (duplicateDownload.action === 'join') {
-                    // #240 PR B: see the torrent branch above — the pack is in the watched folder, so
-                    // this request waits for the sweep instead of downloading it again.
-                    await prisma.request.update({
-                        where: { id: targetReqId },
-                        data: { status: 'IMPORTING', progress: 100, activeDownloadName: safeTitle, downloadLink: url }
-                    });
-                    return NextResponse.json({ success: true, message: "This pack is already in the watched folder — the request waits for the import instead of downloading it again." });
-                }
-                if (duplicateDownload.action === 'settle') {
-                    return NextResponse.json({ success: true, message: settledMessage(duplicateDownload.status) });
-                }
-
-                await prisma.request.update({
-                    where: { id: targetReqId },
-                    data: { status: 'DOWNLOADING', activeDownloadName: safeTitle, downloadLink: url }
-                });
-
-                DownloadService.downloadDirectFile(url, safeTitle, config.download_path, targetReqId, 'annas_archive')
-                    .then(async (success) => {
-                        if (success) {
-                            await new Promise(r => setTimeout(r, 2000));
-                            await Importer.importRequest(targetReqId);
-                        }
-                    })
-                    .catch(e => Logger.log(getErrorMessage(e), 'error'));
             }
         }
     }

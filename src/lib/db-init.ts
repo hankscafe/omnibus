@@ -397,6 +397,17 @@ export async function initDatabase() {
     const { backfillFileAddedAt } = await import('./file-added');
     await backfillFileAddedAt();
 
+    // 16. v1.4.12-beta.059: Anna's Archive was removed (the site was taken down). Its saved order entries,
+    //     settings and API key are cleared, and requests held on its links are searched again - not
+    //     awaited: those searches go through the queue, which must never hold the start up.
+    try {
+        const { clearAnnasArchiveLeftovers, researchAnnasArchiveHolds } = await import('./annas-archive-removal');
+        await clearAnnasArchiveLeftovers();
+        void researchAnnasArchiveHolds().catch(e => Logger.log(`[DB Init] Anna's Archive holds: ${getErrorMessage(e)}`, "error"));
+    } catch (e) {
+        Logger.log(`[DB Init] Anna's Archive clean-up failed: ${getErrorMessage(e)}`, "error");
+    }
+
     // Inside initDatabase(), right before Logger.log("[DB Init] Schema mapping complete.")
     const logLevelSetting = await prisma.systemSetting.findUnique({ where: { key: 'system_log_level' } });
     if (logLevelSetting?.value) {

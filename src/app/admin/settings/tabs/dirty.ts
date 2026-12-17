@@ -42,7 +42,6 @@ export const TAB_CONFIG_KEYS: Record<string, string[]> = {
     downloads: [
         'ddl_enabled', 'allow_bulk_packs', 'prioritize_packs', 'prowlarr_accept_yearless',
         'getcomics_interactive_pages', 'getcomics_automated_pages',
-        'annas_archive_interactive_enabled', 'annas_archive_base_url', 'annas_archive_formats',
         'gc_avoid_large_downloads', 'solver_type', 'flaresolverr_url', 'flaresolverr_timeout',
         'download_retry_delay', 'awaiting_retry_days', 'flag_stalled_requests',
         'usenet_delete_after_import',

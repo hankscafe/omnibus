@@ -65,8 +65,7 @@ const hosterDisplayNames: Record<string, string> = {
     'pixeldrain': 'Pixeldrain',
     'rootz': 'Rootz',
     'vikingfile': 'VikingFile',
-    'terabox': 'Terabox',
-    'annas_archive': "Anna's Archive"
+    'terabox': 'Terabox'
 };
 
 export default function SetupWizard() {
@@ -844,7 +843,7 @@ export default function SetupWizard() {
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
-                        {['mediafire', 'mega', 'pixeldrain', 'rootz', 'vikingfile', 'terabox', 'annas_archive'].map(type => {
+                        {['mediafire', 'mega', 'pixeldrain', 'rootz', 'vikingfile', 'terabox'].map(type => {
                             const isAdded = configuredHosters.some(c => c.hoster === type);
                             return (
                                 <Button key={type} variant="outline" className={`h-12 font-bold ${isAdded ? 'border-primary text-primary bg-primary/5' : ''}`} onClick={() => !isAdded && openHosterSetup(type)}>

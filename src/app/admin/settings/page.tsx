@@ -83,7 +83,6 @@ export default function SettingsPage() {
   // Automation search-source order (which source is tried first; separate from hoster-mirror priority).
   const [searchSourcePriority, setSearchSourcePriority] = useState<SearchSourceEntry[]>([
       { source: 'getcomics', enabled: true },
-      { source: 'annas_archive', enabled: false },
       { source: 'prowlarr', enabled: true }
   ])
   const [hosterModalOpen, setHosterModalOpen] = useState(false)
@@ -151,7 +150,6 @@ export default function SettingsPage() {
     ddl_enabled: "true",
     getcomics_interactive_pages: "4",
     getcomics_automated_pages: "5",
-    annas_archive_interactive_enabled: "false", annas_archive_base_url: "", annas_archive_formats: "cbz,cbr,epub",
     engine_max_scan_workers: "", engine_max_convert_workers: "", engine_cpu_cap: "",
     engine_max_blocking_threads: "", engine_memory_ceiling_mb: "", engine_max_db_connections: ""
   })
@@ -350,8 +348,7 @@ export default function SettingsPage() {
                     defaultHosters.forEach(dh => {
                         if (!mergedHosters.some(mh => mh.hoster === dh.hoster)) mergedHosters.push(dh);
                     });
-                    // Anna's Archive is a search source now, not a hoster mirror — drop any legacy entry
-                    // so it no longer shows in the Hoster Priority list (its API key lives in its own section).
+                    // Anna's Archive (removed in v1.4.12-beta.059; it was once a hoster mirror here) never shows.
                     mergedHosters = mergedHosters.filter((mh) => mh.hoster !== 'annas_archive');
                     setHosterPriority(mergedHosters);
                 } catch(e) {
@@ -364,7 +361,6 @@ export default function SettingsPage() {
             const sspSetting = data.settings.find((s) => s.key === 'search_source_priority');
             const defaultSources = [
                 { source: 'getcomics', enabled: true },
-                { source: 'annas_archive', enabled: false },
                 { source: 'prowlarr', enabled: true }
             ];
             if (sspSetting?.value) {
@@ -483,13 +479,6 @@ export default function SettingsPage() {
         })
 
         if (res.ok) {
-            const saveData: { warnings?: string[] } = await res.json().catch(() => ({}));
-            // The server may have reverted Anna's Archive automation (the API-key + connection-test gate);
-            // surface the reason. The toggle re-syncs to the persisted state on the next settings load.
-            if (Array.isArray(saveData?.warnings) && saveData.warnings.length > 0) {
-                saveData.warnings.forEach((w: string) =>
-                    toast({ title: "Heads up", description: w, variant: "destructive" }));
-            }
             setInitialStateHash(currentStateString);
 
             if (activeTab === 'discovery') {
@@ -614,20 +603,6 @@ export default function SettingsPage() {
       next[index] = { ...next[index], enabled: !next[index].enabled };
       setSearchSourcePriority(next);
   }
-
-  // Anna's Archive's premium key is stored as a HosterAccount; managed inline from the AA source section
-  // (it's a search source, so it no longer appears in the generic Hoster Accounts list).
-  const setAnnasKey = (value: string) => {
-      setConfiguredHosters(prev => {
-          const idx = prev.findIndex(h => h.hoster === 'annas_archive');
-          if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = { ...next[idx], apiKey: value };
-              return next;
-          }
-          return [...prev, { id: `tmp_${Math.random().toString(36).slice(2, 11)}`, name: "Anna's Archive", hoster: 'annas_archive', username: '', password: '', apiKey: value, isActive: true }];
-      });
-  };
 
   const openHosterSetup = (hosterName: string) => {
       setEditingHoster({
@@ -905,7 +880,7 @@ export default function SettingsPage() {
     configuredClients, openClientSetup, deleteClient, setEditingClient, setClientModalOpen,
     searchSourcePriority, moveSearchSource, toggleSearchSourceEnabled,
     hosterPriority, moveHosterPriority, toggleHosterEnabled,
-    configuredHosters, setAnnasKey, openHosterSetup, deleteHoster,
+    configuredHosters, openHosterSetup, deleteHoster,
     applyRecommendedFilters, applyForeignFilters,
     configuredWebhooks, openWebhookModal, handleTestWebhook, testingWebhookId,
     toggleWebhookActive, deleteWebhook, toggleProviderEvent,
@@ -964,9 +939,9 @@ export default function SettingsPage() {
                         <Input type="password" value={editingHoster.apiKey || ""} onChange={e => setEditingHoster({...editingHoster, apiKey: e.target.value})} placeholder="Paste your API key" className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
                     </div>
                     <p className="text-[10px] text-muted-foreground mt-2">
-                        {(editingHoster.hoster === 'pixeldrain' || editingHoster.hoster === 'annas_archive')
-                            ? <>An API key authenticates with <strong>{editingHoster.name}</strong> — it bypasses guest bandwidth limits (Pixeldrain) or enables automated downloads (Anna&apos;s Archive member key). Leave blank for anonymous downloads.</>
-                            : <><strong>{editingHoster.name}</strong> doesn&apos;t use credentials in Omnibus — downloads are anonymous, so this field has no effect. Only <strong>Pixeldrain</strong> and <strong>Anna&apos;s Archive</strong> currently use an API key.</>}
+                        {editingHoster.hoster === 'pixeldrain'
+                            ? <>An API key authenticates with <strong>{editingHoster.name}</strong> — it bypasses guest bandwidth limits. Leave blank for anonymous downloads.</>
+                            : <><strong>{editingHoster.name}</strong> doesn&apos;t use credentials in Omnibus — downloads are anonymous, so this field has no effect. Only <strong>Pixeldrain</strong> currently uses an API key.</>}
                     </p>
                 </div>
             )}

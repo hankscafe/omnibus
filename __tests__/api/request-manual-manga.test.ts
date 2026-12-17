@@ -134,3 +134,22 @@ describe('manual requests and manga (beta.040)', () => {
         expect(vi.mocked(DownloadService.addDownload).mock.calls.at(-1)?.at(-1)).toBe(false);
     });
 });
+
+// beta.059: Anna's Archive was removed (the site was taken down). A result picked in a search window opened
+// before the upgrade is refused - not turned into a request nothing would download.
+describe("a pick from Anna's Archive after its removal (beta.059)", () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        (getToken as any).mockResolvedValue({ id: 'user-1', role: 'ADMIN', name: 'Admin' });
+        (prisma.user.findUnique as any).mockResolvedValue({ id: 'user-1', role: 'ADMIN', canRequest: true, autoApproveRequests: true });
+    });
+
+    it('is refused with a reason, and no request is made', async () => {
+        const res = await manual({ source: 'annas_archive', searchResult: { title: 'Saga 061.cbz', downloadUrl: 'https://annas-archive.gl/md5/d6e1dc51a50726f00ec438af21952a45' } });
+
+        expect(res.status).toBe(410);
+        expect((await res.json()).error).toMatch(/Anna's Archive was removed/);
+        expect(prisma.request.create).not.toHaveBeenCalled();
+        expect(prisma.request.update).not.toHaveBeenCalled();
+    });
+});

@@ -8,6 +8,7 @@ import { evaluateTrophies } from '@/lib/trophy-evaluator';
 import { Logger } from '@/lib/logger';
 import { getErrorMessage } from '@/lib/utils/error';
 import { recordDailyReading } from '@/lib/reading-stats';
+import { isFinishedAt } from '@/lib/reading-finished';
 
 export const dynamic = 'force-dynamic';
 
@@ -99,7 +100,9 @@ export async function POST(request: Request) {
 
         if (!issue) return NextResponse.json({ error: "Issue not found" }, { status: 404 });
 
-        const isCompleted = newPage >= total - 2;
+        // Within 2 pages of the end for a long issue; a 1-3 page file only on its last page and
+        // never on the page it opens at (beta.061, reading-finished.ts).
+        const isCompleted = isFinishedAt(newPage, total);
 
         // --- NEW: CALCULATE PAGES READ TODAY ---
         const oldProgress = await prisma.readProgress.findUnique({

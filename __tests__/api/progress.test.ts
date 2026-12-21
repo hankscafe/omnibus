@@ -90,4 +90,30 @@ describe('API Route: Reading Progress Tracker', () => {
             update: expect.objectContaining({ pagesRead: { increment: 15 } })
         }));
     });
+
+    // beta.061: the reader saves page 0 about two seconds after opening, and "within 2 pages of the
+    // end" counted that save as finishing any 1-2 page file.
+    const saveAt = async (currentPage: number, totalPages: number) => {
+        mocks.upsertProgress.mockClear();
+        mocks.getServerSession.mockResolvedValueOnce({ user: { id: 'user_1' } });
+        mocks.findFirstIssue.mockResolvedValueOnce({ id: 'issue_1' });
+        mocks.findUniqueProgress.mockResolvedValueOnce(null);
+        await POST(createReq({ filePath: '/comics/pinup.cbz', currentPage, totalPages }));
+        return mocks.upsertProgress.mock.calls[0][0];
+    };
+
+    it('the opening save of a 1- or 2-page file does not finish it', async () => {
+        for (const total of [1, 2, 3]) {
+            const call = await saveAt(0, total);
+            expect(call.create).toEqual(expect.objectContaining({ currentPage: 0, totalPages: total, isCompleted: false }));
+            expect(call.update).toEqual(expect.objectContaining({ isCompleted: false }));
+        }
+    });
+
+    it('a short file is finished on its last page, and by Mark as Read', async () => {
+        expect((await saveAt(1, 2)).create.isCompleted).toBe(true);
+        expect((await saveAt(1, 3)).create.isCompleted).toBe(false);
+        expect((await saveAt(2, 3)).create.isCompleted).toBe(true);
+        expect((await saveAt(1, 1)).create.isCompleted).toBe(true);
+    });
 });

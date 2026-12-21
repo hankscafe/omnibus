@@ -380,3 +380,51 @@ describe('Reader zoom keeps the page in shape (beta.060)', () => {
         expect(page().style.height).toBe('563.2px');
     });
 });
+
+describe('Finishing an issue in the reader (beta.061)', () => {
+    let posts: any[] = [];
+    const useFile = (pages: string[]) => {
+        posts = [];
+        global.fetch = vi.fn().mockImplementation((url: string, options?: any) => {
+            if (url.includes('/api/reader/pages')) return Promise.resolve({ ok: true, json: async () => ({ pages }) });
+            if (url.includes('/api/progress')) {
+                if (options?.method === 'POST') posts.push(JSON.parse(options.body));
+                return Promise.resolve({ ok: true, json: async () => ({ currentPage: 0, isCompleted: false, bookmarks: [], issueId: 'issue-1' }) });
+            }
+            if (url.includes('/api/library/series')) return Promise.resolve({ json: async () => ({ isManga: false, downloadedIssues: [] }) });
+            return Promise.resolve({ ok: true, json: async () => ({}) });
+        });
+    };
+    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+    const open = async () => {
+        render(<ReaderPage />);
+        await waitFor(() => expect(screen.getByAltText(/^Page \d+$/)).toBeInTheDocument());
+        // The opening save is armed 500 ms after load and sent 1.5 s later: be inside that window.
+        await sleep(800);
+    };
+
+    it('turning past the last page finishes it, once, and the pending opening save does not undo it', async () => {
+        useFile(['pinup.jpg']);
+        await open();
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        await sleep(1700);
+        expect(posts).toEqual([{ filePath: '/comics/batman-001.cbz', currentPage: 1, totalPages: 1 }]);
+        expect(screen.getByTitle('Mark as Read').className).toContain('text-green-500');
+    }, 10000);
+
+    it('Mark as Read right after opening is not undone by the pending opening save', async () => {
+        useFile(['p1.jpg', 'p2.jpg', 'p3.jpg']);
+        await open();
+        fireEvent.click(screen.getByTitle('Mark as Read'));
+        await sleep(1700);
+        expect(posts).toEqual([{ filePath: '/comics/batman-001.cbz', currentPage: 3, totalPages: 3 }]);
+    }, 10000);
+
+    it('a file left open is still saved at the page it opened at', async () => {
+        useFile(['p1.jpg', 'p2.jpg', 'p3.jpg']);
+        await open();
+        await sleep(1700);
+        expect(posts).toEqual([{ filePath: '/comics/batman-001.cbz', currentPage: 0, totalPages: 3 }]);
+    }, 10000);
+});

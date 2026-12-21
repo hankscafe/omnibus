@@ -217,6 +217,8 @@ function ReaderContent() {
   // The issue was finished when it opened. It opens at page 1, and the progress API counts page 1 as
   // not finished, so the sync below writes nothing until a page is turned (a re-read) - opening a
   // finished issue just to look used to mark it unread about two seconds later.
+  // Also set when the issue is finished on the page on screen (Mark as Read, or turning past the last
+  // page - beta.061), so the opening save still pending from the debounce can't unfinish it.
   const openedFinishedRef = useRef(false);
 
   // Per-series reader preferences: seriesId identifies the series; prefsLoaded gates saving until the
@@ -404,6 +406,9 @@ function ReaderContent() {
     if (openedFinishedRef.current && currentIndex === syncedPageRef.current) return;
 
     const timer = setTimeout(() => {
+        // Finished on this page while the debounce ran (Mark as Read, or turning past the last page):
+        // writing the page now would unfinish it (beta.061).
+        if (openedFinishedRef.current && currentIndex === syncedPageRef.current) return;
         syncedPageRef.current = currentIndex;
         fetch('/api/progress', {
             method: 'POST',
@@ -586,7 +591,20 @@ function ReaderContent() {
     } else if (currentIndex < pages.length - 1) {
         setCurrentIndex(pages.length - 1);
         if (!showUI) triggerPageToast();
-    } else if (nextIssue) {
+    } else if (!nextIssue) {
+        // Turning past the last page finishes the issue, as moving on to the next one does. A 1-page
+        // file can't be finished by reaching its last page - that's the page it opens at (beta.061).
+        if (!isMarkedRead) {
+            setIsMarkedRead(true);
+            openedFinishedRef.current = true;
+            syncedPageRef.current = currentIndex; // Close mustn't overwrite the finish with the page on screen
+            fetch('/api/progress', {
+                method: 'POST',
+                headers: getAuthHeaders(),
+                body: JSON.stringify({ filePath, currentPage: pages.length, totalPages: pages.length })
+            }).catch(() => {});
+        }
+    } else {
         // Force sync the current issue as 100% complete before moving on
         fetch('/api/progress', {
             method: 'POST',
@@ -605,7 +623,7 @@ function ReaderContent() {
         // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
         router.replace(nextIssue.href);
     }
-  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders]);
+  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders, isMarkedRead]);
 
   const prevPage = useCallback(() => {
     if (currentIndex > 0) {
@@ -630,6 +648,7 @@ function ReaderContent() {
       const newStatus = !isMarkedRead;
       setIsMarkedRead(newStatus);
       syncedPageRef.current = currentIndex; // #270: Close mustn't overwrite the mark with the page on screen
+      openedFinishedRef.current = newStatus; // nor the opening save still pending from the debounce (beta.061)
       await fetch('/api/progress', {
           method: 'POST',
           headers: getAuthHeaders(),

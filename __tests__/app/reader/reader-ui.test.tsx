@@ -302,3 +302,81 @@ describe('Reader direction by manga type (beta.036)', () => {
         await waitFor(() => expect(screen.getAllByText(/Page 2/i).length).toBeGreaterThan(0));
     });
 });
+
+// beta.060: a zoomed page keeps its shape - both sides from its size at 100% times the zoom, with nothing
+// left to squeeze one side. Before, only its height (or its width) was set and the base max-width:100%
+// held the width back, so a zoomed page was stretched.
+describe('Reader zoom keeps the page in shape (beta.060)', () => {
+    const loadAs = (img: HTMLElement, w: number, h: number) => {
+        Object.defineProperty(img, 'naturalWidth', { configurable: true, value: w });
+        Object.defineProperty(img, 'naturalHeight', { configurable: true, value: h });
+        fireEvent.load(img);
+    };
+    const page = () => screen.getByAltText(/^Page \d+$/) as HTMLImageElement;
+
+    beforeEach(() => {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
+        Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 });
+        global.fetch = vi.fn().mockImplementation((url: string) => {
+            if (url.includes('/api/reader/pages')) return Promise.resolve({ ok: true, json: async () => ({ pages: ['page1.jpg', 'page2.jpg', 'page3.jpg'] }) });
+            if (url.includes('/api/progress')) return Promise.resolve({ ok: true, json: async () => ({ currentPage: 0, isCompleted: false, bookmarks: [], issueId: 'issue-1' }) });
+            if (url.includes('/api/library/series')) return Promise.resolve({ json: async () => ({ isManga: false, downloadedIssues: [] }) });
+            return Promise.resolve({ json: async () => ({}) });
+        });
+    });
+
+    it('fits the page at 100%, and zooms both its sides by the same factor', async () => {
+        render(<ReaderPage />);
+        await waitFor(() => expect(page()).toBeInTheDocument());
+        loadAs(page(), 1000, 1500);
+
+        // 100%: the fit setting's classes (Fit Height by default), no size of its own.
+        expect(page().className).toContain('object-contain');
+        expect(page().style.width).toBe('');
+
+        // 120%: Fit Height showed it 512 x 768 on a 1024 x 768 screen.
+        fireEvent.keyDown(window, { key: '+' });
+        fireEvent.keyDown(window, { key: '+' });
+        await waitFor(() => expect(page().style.width).toBe('614.4px'));
+        expect(page().style.height).toBe('921.6px');
+        expect(page().style.maxWidth).toBe('none');
+        expect(page().style.maxHeight).toBe('none');
+        expect(page().style.flexShrink).toBe('0');
+        expect(page().className).not.toContain('object-contain');
+
+        // Back to 100%: fitted again.
+        fireEvent.keyDown(window, { key: '-' });
+        fireEvent.keyDown(window, { key: '-' });
+        await waitFor(() => expect(page().style.width).toBe(''));
+        expect(page().className).toContain('object-contain');
+    });
+
+    it('zooms a wide page from the size it was shown at, not from the screen\'s height', async () => {
+        render(<ReaderPage />);
+        await waitFor(() => expect(page()).toBeInTheDocument());
+        loadAs(page(), 3000, 1500);
+
+        fireEvent.keyDown(window, { key: '+' });
+        // Shown 1024 x 512 at 100% (held to the screen's width); 110% of that, not 110vh tall.
+        await waitFor(() => expect(page().style.width).toBe('1126.4px'));
+        expect(page().style.height).toBe('563.2px');
+    });
+
+    it('a page whose size is not known yet shows fitted until it loads, then zoomed', async () => {
+        render(<ReaderPage />);
+        await waitFor(() => expect(page()).toBeInTheDocument());
+        loadAs(page(), 1000, 1500);
+        fireEvent.keyDown(window, { key: '+' });
+        await waitFor(() => expect(page().style.width).toBe('563.2px'));
+
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        await waitFor(() => expect(page().alt).toBe('Page 2'));
+        expect(page().style.width).toBe('');
+        expect(page().className).toContain('object-contain');
+
+        loadAs(page(), 2000, 1000);
+        // Fit Height showed it 1024 x 512 (held to the width); 110%.
+        await waitFor(() => expect(page().style.width).toBe('1126.4px'));
+        expect(page().style.height).toBe('563.2px');
+    });
+});

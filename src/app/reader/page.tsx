@@ -1,6 +1,7 @@
 "use client"
 
 import { mangaDirection } from '@/lib/manga-type';
+import { zoomedPageSize, spreadGapPx, type PageSize } from '@/lib/reader-zoom';
 import { useState, useEffect, useCallback, useRef, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
@@ -158,6 +159,10 @@ function ReaderContent() {
 
   // New Reader Features State
   const [zoomLevel, setZoomLevel] = useState(100);
+  // beta.060: a zoomed page is sized from its own pixels and the screen, so both sides scale by one
+  // factor (reader-zoom.ts). Each page's size is read as it loads; the screen's on every resize.
+  const [naturalSizes, setNaturalSizes] = useState<Record<string, PageSize>>({});
+  const [viewport, setViewport] = useState<PageSize>({ w: 0, h: 0 });
   const [jumpInput, setJumpInput] = useState("");
   const [isJumping, setIsJumping] = useState(false);
   const [pageLoadError, setPageLoadError] = useState(false);
@@ -663,6 +668,13 @@ function ReaderContent() {
       }
   };
 
+  useEffect(() => {
+      const read = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
+      read();
+      window.addEventListener('resize', read);
+      return () => window.removeEventListener('resize', read);
+  }, []);
+
   // Keep a ref copy of the zoom level so the native pinch listener reads the latest value without re-binding.
   useEffect(() => { zoomRef.current = zoomLevel; }, [zoomLevel]);
 
@@ -761,24 +773,39 @@ function ReaderContent() {
   const isZoomed = zoomLevel !== 100;
   const isDouble = settings.pageLayout === 'double' || (settings.pageLayout === 'double-no-cover' && currentIndex !== 0);
   
-  let imgClass = `shadow-2xl ${settings.animateTransitions === 'true' ? 'transition-all duration-300' : ''}`;
-  
-  if (!isZoomed) {
-      if (settings.scaleType === 'screen') imgClass += ' w-full h-full object-contain';
-      if (settings.scaleType === 'fit-height') imgClass += isDouble ? ' h-full max-w-[50%] object-contain' : ' h-full max-w-full object-contain';
-      if (settings.scaleType === 'fit-width') imgClass += ' w-full h-auto object-contain';
-      if (settings.scaleType === 'original') imgClass += ' w-auto h-auto max-w-none max-h-none';
-  }
+  const baseImgClass = `shadow-2xl ${settings.animateTransitions === 'true' ? 'transition-all duration-300' : ''}`;
+  let fitClass = '';
+  if (settings.scaleType === 'screen') fitClass = ' w-full h-full object-contain';
+  if (settings.scaleType === 'fit-height') fitClass = isDouble ? ' h-full max-w-[50%] object-contain' : ' h-full max-w-full object-contain';
+  if (settings.scaleType === 'fit-width') fitClass = ' w-full h-auto object-contain';
+  if (settings.scaleType === 'original') fitClass = ' w-auto h-auto max-w-none max-h-none';
 
-  // Combine scaling style with CSS Image Filters for Brightness/Contrast
-  const imgStyle: React.CSSProperties = isZoomed ? {
-      height: (settings.scaleType === 'fit-height' || settings.scaleType === 'screen' || settings.scaleType === 'original') ? `${zoomLevel}vh` : 'auto',
-      width: settings.scaleType === 'fit-width' ? (isDouble ? `${zoomLevel / 2}vw` : `${zoomLevel}vw`) : 'auto',
-  } : {};
-
-  if (settings.brightness !== 100 || settings.contrast !== 100) {
-      imgStyle.filter = `brightness(${settings.brightness}%) contrast(${settings.contrast}%)`;
-  }
+  // beta.060: zoomed, a page is its size at 100% times the zoom, both sides by the same factor, with no
+  // max-width/max-height or flex shrink left to squeeze one side (reader-zoom.ts). A page whose size
+  // isn't known yet (still loading) shows as it fits until it is.
+  const zoomedSize = (page: string | undefined): PageSize | null => {
+      const natural = page ? naturalSizes[page] : undefined;
+      if (!isZoomed || !natural || viewport.w <= 0) return null;
+      return zoomedPageSize(natural, viewport, settings.scaleType, isDouble, zoomLevel, spreadGapPx(settings.spreadGap));
+  };
+  const imgClassFor = (page: string | undefined) => baseImgClass + (zoomedSize(page) ? '' : fitClass);
+  const imgStyleFor = (page: string | undefined): React.CSSProperties => {
+      const size = zoomedSize(page);
+      const px = (n: number) => `${Math.round(n * 100) / 100}px`; // a hundredth of a pixel: no float noise
+      const style: React.CSSProperties = size
+          ? { width: px(size.w), height: px(size.h), maxWidth: 'none', maxHeight: 'none', flexShrink: 0 }
+          : {};
+      // CSS image filters for Brightness/Contrast
+      if (settings.brightness !== 100 || settings.contrast !== 100) {
+          style.filter = `brightness(${settings.brightness}%) contrast(${settings.contrast}%)`;
+      }
+      return style;
+  };
+  const noteNaturalSize = (page: string | undefined) => (e: React.SyntheticEvent<HTMLImageElement>) => {
+      const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+      if (!page || !(w > 0 && h > 0)) return;
+      setNaturalSizes(prev => (prev[page]?.w === w && prev[page]?.h === h ? prev : { ...prev, [page]: { w, h } }));
+  };
 
   const gapClass = settings.spreadGap === 'small' ? 'gap-2' : settings.spreadGap === 'large' ? 'gap-8' : 'gap-0';
 
@@ -923,11 +950,11 @@ function ReaderContent() {
                   <img
                       key={`p1-${currentIndex}`}
                       src={getPageUrl(pages[currentIndex])}
-                      style={imgStyle}
-                      className={imgClass}
+                      style={imgStyleFor(pages[currentIndex])}
+                      className={imgClassFor(pages[currentIndex])}
                       alt={`Page ${currentIndex + 1}`}
                       draggable={false}
-                      onLoad={() => setPageLoadError(false)}
+                      onLoad={(e) => { setPageLoadError(false); noteNaturalSize(pages[currentIndex])(e); }}
                       onError={() => setPageLoadError(true)}
                   />
                   
@@ -936,10 +963,11 @@ function ReaderContent() {
                       <img 
                           key={`p2-${currentIndex+1}`} 
                           src={getPageUrl(pages[currentIndex + 1])} 
-                          style={imgStyle} 
-                          className={imgClass} 
+                          style={imgStyleFor(pages[currentIndex + 1])} 
+                          className={imgClassFor(pages[currentIndex + 1])} 
                           alt="Page 2" 
                           draggable={false} 
+                          onLoad={noteNaturalSize(pages[currentIndex + 1])}
                       />
                   )}
               </div>

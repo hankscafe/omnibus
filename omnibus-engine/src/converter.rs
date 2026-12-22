@@ -1450,6 +1450,9 @@ pub fn remove_pages_from_cbz(path: &Path, entry_names: &[String]) -> Result<usiz
     if !is_zip_signature(&sig) {
         anyhow::bail!("Only CBZ archives can be rewritten in place. Convert this file to CBZ first.");
     }
+    if is_epub(path) {
+        anyhow::bail!("{}", EPUB_EDIT_REFUSED);
+    }
 
     let file = File::open(path).with_context(|| format!("Failed to open archive: {:?}", path))?;
     let opened = FileStamp::of(&file.metadata().context("Failed to read the archive's size and date")?);
@@ -1564,6 +1567,9 @@ pub fn insert_cover_into_cbz(path: &Path, image: &[u8], ext: &str) -> Result<(St
     let sig = read_file_signature(path);
     if !is_zip_signature(&sig) {
         anyhow::bail!("Only CBZ archives can be rewritten in place. Convert this file to CBZ first.");
+    }
+    if is_epub(path) {
+        anyhow::bail!("{}", EPUB_EDIT_REFUSED);
     }
 
     let file = File::open(path).with_context(|| format!("Failed to open archive: {:?}", path))?;
@@ -1836,6 +1842,38 @@ pub fn remove_pages_from_archive(path: &Path, entry_names: &[String]) -> Result<
 /// Real-container check for the sweep's candidate gate: extensions lie, signatures don't.
 pub fn is_zip_archive(path: &Path) -> bool {
     is_zip_signature(&read_file_signature(path))
+}
+
+/// beta.062: the reason every tool that rewrites an archive in place gives for an EPUB. An EPUB is
+/// a zip, so the CBZ writers would take it - and break it: the `mimetype` entry must stay first, and
+/// the book's own page list (its OPF and page XHTML) still points at a removed image or misses an
+/// inserted one.
+pub const EPUB_EDIT_REFUSED: &str = "This file is an EPUB. Omnibus doesn't remove pages from an EPUB or insert a cover into one - it would break the book - so the file was left as it is.";
+
+/// beta.062: a real EPUB - a zip holding `META-INF/container.xml`, or the EPUB `mimetype` entry -
+/// told by its contents, not its name: an EPUB renamed .cbz still is one, and a .cbz holding only
+/// pages and a ComicInfo.xml is not.
+pub fn is_epub(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::BufReader::new(file)) else { return false };
+    if archive.by_name("META-INF/container.xml").is_ok() {
+        return true;
+    }
+    let Ok(entry) = archive.by_name("mimetype") else { return false };
+    let mut kind = String::new();
+    entry.take(64).read_to_string(&mut kind).is_ok() && kind.trim() == "application/epub+zip"
+}
+
+/// beta.062: why the series page sweep skips a candidate file, or None to scan it: a RAR or 7z
+/// can't be rewritten in place (convert it to CBZ first), and an EPUB isn't edited at all.
+pub fn sweep_skip_reason(path: &Path) -> Option<&'static str> {
+    if !is_zip_archive(path) {
+        Some("not_cbz")
+    } else if is_epub(path) {
+        Some("epub")
+    } else {
+        None
+    }
 }
 
 /// #276: what a file with a zip name (.cbz / .zip) really is when its first bytes say RAR or 7z -
@@ -2493,6 +2531,103 @@ mod tests {
         drop(f);
         let err = remove_pages_from_cbz(&fake_rar, &["page1.jpg".to_string()]).unwrap_err();
         assert!(err.to_string().contains("CBZ"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ==== beta.062: EPUBs are never rewritten in place ====
+
+    /// A comic EPUB as e-book tools write one: `mimetype` first and stored, the container, an OPF and
+    /// two pages. With `container` false it has only the `mimetype` entry (still an EPUB).
+    fn make_epub(dir: &Path, name: &str, container: bool) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut zw = ZipWriter::new(File::create(&path).unwrap());
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"application/epub+zip").unwrap();
+        if container {
+            zw.start_file("META-INF/container.xml", SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zw.start_file("OEBPS/content.opf", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"<package/>").unwrap();
+        }
+        for n in 1..=2 {
+            zw.start_file(format!("OEBPS/images/page{}.jpg", n), SimpleFileOptions::default()).unwrap();
+            zw.write_all(format!("fake image bytes {}", n).as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn an_epub_is_told_by_its_contents_not_its_name() {
+        use std::io::Write;
+        let dir = scratch_dir();
+        assert!(is_epub(&make_epub(&dir, "book.epub", true)));
+        assert!(is_epub(&make_epub(&dir, "only_mimetype.epub", false)), "the mimetype entry alone");
+        assert!(is_epub(&make_epub(&dir, "renamed.cbz", true)), "an EPUB renamed .cbz is still one");
+        assert!(!is_epub(&make_pages_cbz(&dir)), "a CBZ with a ComicInfo.xml isn't");
+
+        let odd = dir.join("odd.cbz");
+        let mut zw = ZipWriter::new(File::create(&odd).unwrap());
+        zw.start_file("mimetype", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"text/plain").unwrap();
+        zw.finish().unwrap();
+        assert!(!is_epub(&odd), "a mimetype entry that doesn't say EPUB");
+
+        let container_only = dir.join("container_only.epub");
+        let mut zw = ZipWriter::new(File::create(&container_only).unwrap());
+        zw.start_file("META-INF/container.xml", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"<container/>").unwrap();
+        zw.finish().unwrap();
+        assert!(is_epub(&container_only), "the container alone");
+
+        let not_zip = dir.join("not_zip.epub");
+        fs::write(&not_zip, b"Rar!\x1a\x07\x00").unwrap();
+        assert!(!is_epub(&not_zip));
+        assert!(!is_epub(&dir.join("missing.epub")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_pages_from_an_epub_is_refused_and_leaves_it_untouched() {
+        let dir = scratch_dir();
+        for (name, container) in [("book.epub", true), ("renamed.cbz", true), ("only_mimetype.epub", false)] {
+            let epub = make_epub(&dir, name, container);
+            let before = fs::read(&epub).unwrap();
+            let err = remove_pages_from_cbz(&epub, &["OEBPS/images/page1.jpg".to_string()]).unwrap_err();
+            assert_eq!(err.to_string(), EPUB_EDIT_REFUSED, "{name}");
+            let err = remove_pages_from_archive(&epub, &["OEBPS/images/page1.jpg".to_string()]).unwrap_err();
+            assert_eq!(err.to_string(), EPUB_EDIT_REFUSED, "{name}");
+            assert_eq!(fs::read(&epub).unwrap(), before, "{name} byte-identical");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserting_a_cover_into_an_epub_is_refused_and_leaves_it_untouched() {
+        let dir = scratch_dir();
+        for (name, container) in [("book.epub", true), ("renamed.cbz", true), ("only_mimetype.epub", false)] {
+            let epub = make_epub(&dir, name, container);
+            let before = fs::read(&epub).unwrap();
+            let err = insert_cover_into_cbz(&epub, b"uploaded cover bytes", "jpg").unwrap_err();
+            assert_eq!(err.to_string(), EPUB_EDIT_REFUSED, "{name}");
+            let err = insert_cover_into_archive(&epub, b"uploaded cover bytes", "jpg").unwrap_err();
+            assert_eq!(err.to_string(), EPUB_EDIT_REFUSED, "{name}");
+            assert_eq!(fs::read(&epub).unwrap(), before, "{name} byte-identical");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_page_sweep_skips_epubs_and_non_zips_with_their_own_reasons() {
+        let dir = scratch_dir();
+        assert_eq!(sweep_skip_reason(&make_pages_cbz(&dir)), None);
+        assert_eq!(sweep_skip_reason(&make_epub(&dir, "book.epub", true)), Some("epub"));
+        assert_eq!(sweep_skip_reason(&make_epub(&dir, "renamed.cbz", true)), Some("epub"));
+        let fake_rar = dir.join("real_rar.cbr");
+        fs::write(&fake_rar, b"Rar!\x1a\x07\x00 not a zip").unwrap();
+        assert_eq!(sweep_skip_reason(&fake_rar), Some("not_cbz"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -35,6 +35,8 @@ interface Props {
 }
 
 const CBZ_REGEX = /\.(cbz|zip)$/i
+// beta.062: an EPUB is shown, never edited - removing a page would break the book (the engine refuses too).
+const EPUB_REGEX = /\.epub$/i
 
 export default function PageManagerModal({ open, onOpenChange, queue, onApplied, initialMarked }: Props) {
   const { toast } = useToast()
@@ -53,6 +55,7 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
 
   const target = queue[idx]
   const isCbz = !!target && CBZ_REGEX.test(target.filePath)
+  const isEpub = !!target && EPUB_REGEX.test(target.filePath)
   const isWalker = queue.length > 1
 
   // Reset to the first issue whenever the modal (re)opens with a queue.
@@ -97,6 +100,7 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
   }, [open, idx, target?.issueId, refreshKey])
 
   const toggle = (name: string) => {
+    if (isEpub) return
     setMarked(prev => {
       const next = new Set(prev)
       if (next.has(name)) next.delete(name)
@@ -173,7 +177,12 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
             </div>
           ) : pages ? (
             <div className="flex-1 min-h-0 overflow-y-auto pr-1">
-              {!isCbz && (
+              {isEpub ? (
+                <div className="flex items-start gap-2 p-3 mt-1 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-600 dark:text-amber-400">
+                  <FileArchive className="w-4 h-4 shrink-0 mt-px" />
+                  <span>This is an <strong>EPUB</strong>. Its pages are shown here, but Omnibus doesn&apos;t remove pages from an EPUB — it would break the book.</span>
+                </div>
+              ) : !isCbz && (
                 <div className="flex items-start gap-2 p-3 mt-1 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-600 dark:text-amber-400">
                   <FileArchive className="w-4 h-4 shrink-0 mt-px" />
                   <span>Removing pages rewrites this file as <strong>CBZ</strong> — RAR/7z archives can&apos;t be written back. Reading continues seamlessly afterward.</span>
@@ -234,7 +243,7 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
             )}
             <Button
               variant="destructive"
-              disabled={!pages || marked.size === 0 || allMarked || applying}
+              disabled={!pages || isEpub || marked.size === 0 || allMarked || applying}
               onClick={() => setConfirmOpen(true)}
               className="font-bold"
             >

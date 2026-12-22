@@ -122,7 +122,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Stream to a hidden ".part" sibling on the same volume. watched-sync only matches
-    // cbz/cbr/zip/rar/cb7 extensions, so a concurrent sync never grabs the partial; once the body
+    // cbz/cbr/zip/rar/cb7/epub extensions, so a concurrent sync never grabs the partial; once the body
     // is fully written we rename into place (same-dir rename = atomic, no EXDEV across volumes).
     // Chunked mode uses a DETERMINISTIC name (uploadId) so every chunk appends to the same file;
     // single-shot keeps the timestamped name.

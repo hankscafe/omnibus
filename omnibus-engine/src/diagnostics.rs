@@ -277,6 +277,12 @@ fn compute_orphans(
 /// The orphan-scan candidates under one library root, with forward slashes. Node's getPhysicalFiles
 /// matches /\.(cbz|cbr|zip)$/i — .rar is excluded (it is tracked as .cbr or pending conversion, not an
 /// orphan candidate).
+/// beta.062: every comic format the library holds - the scanner and the watched folder file .rar,
+/// .cb7 and .epub too, and the scanner's log sends a second copy of any of them here.
+fn is_orphan_scanned_ext(ext: &str) -> bool {
+    matches!(ext, "cbz" | "cbr" | "zip" | "rar" | "cb7" | "epub")
+}
+
 fn physical_comic_files(lib_path: &str) -> Vec<String> {
     if !Path::new(lib_path).exists() {
         return Vec::new();
@@ -286,7 +292,7 @@ fn physical_comic_files(lib_path: &str) -> Vec<String> {
         .filter(|e| e.file_type().is_file())
         .filter(|e| {
             let ext = e.path().extension().unwrap_or_default().to_string_lossy().to_lowercase();
-            matches!(ext.as_str(), "cbz" | "cbr" | "zip")
+            is_orphan_scanned_ext(&ext)
         })
         .map(|e| e.path().to_string_lossy().replace("\\", "/"))
         .collect()
@@ -367,7 +373,7 @@ fn orphan_candidate(path: &Path, roots: &[std::path::PathBuf]) -> Option<std::pa
         return None;
     }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "cbz" | "cbr" | "zip") {
+    if !is_orphan_scanned_ext(&extension) {
         return None;
     }
     let real = path.canonicalize().ok()?;
@@ -470,9 +476,10 @@ async fn inspect_orphans_with(
 }
 
 pub async fn run_integrity_scan(db: Db) -> Result<(i32, i32, String)> {
-    // Only test existing .cbz archives (case-insensitive), matching Node's existsSync + endsWith('.cbz').
-    // LOWER(...) LIKE replaces Postgres-only ILIKE (identical semantics for this ASCII pattern).
-    let issues = sqlx::query(r#"SELECT id, "filePath", status FROM "Issue" WHERE LOWER("filePath") LIKE '%.cbz'"#).fetch_all(&db.pool).await?;
+    // Only test existing .cbz archives and EPUBs (beta.062: an EPUB is a zip too, and opens the same
+    // way), case-insensitive. LOWER(...) LIKE replaces Postgres-only ILIKE (identical semantics for
+    // these ASCII patterns).
+    let issues = sqlx::query(r#"SELECT id, "filePath", status FROM "Issue" WHERE LOWER("filePath") LIKE '%.cbz' OR LOWER("filePath") LIKE '%.epub'"#).fetch_all(&db.pool).await?;
     let cfg = crate::engine_config::EngineConfig::load(&db.pool).await;
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(cfg.scan_workers));
     let mut join_set = JoinSet::new();
@@ -753,6 +760,50 @@ mod tests {
         assert_eq!(status_of(&db, "repaired").await, "DOWNLOADED");
         assert_eq!(status_of(&db, "broken").await, "CORRUPTED");
         assert_eq!(status_of(&db, "other").await, "WANTED", "a row that isn't CORRUPTED is never changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn integrity_scan_checks_epubs_too() {
+        let db = status_db().await;
+        let dir = scratch_dir("integrity_epub");
+        let good = dir.join("good.EPUB");
+        let broken = dir.join("broken.epub");
+        let rar = dir.join("kept.cbr");
+        write_valid_cbz(&good);
+        std::fs::write(&broken, b"not a zip").unwrap();
+        std::fs::write(&rar, b"Rar!\x1a\x07\x00").unwrap();
+        add_issue(&db, "good", &good, "CORRUPTED").await;
+        add_issue(&db, "broken", &broken, "DOWNLOADED").await;
+        add_issue(&db, "rar", &rar, "DOWNLOADED").await;
+
+        let (scanned, corrupted, _) = run_integrity_scan(db.clone()).await.unwrap();
+
+        assert_eq!((scanned, corrupted), (2, 1), "both EPUBs are tested; a RAR still isn't");
+        assert_eq!(status_of(&db, "good").await, "DOWNLOADED");
+        assert_eq!(status_of(&db, "broken").await, "CORRUPTED");
+        assert_eq!(status_of(&db, "rar").await, "DOWNLOADED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_orphan_scan_lists_every_comic_format() {
+        let dir = scratch_dir("orphan_formats");
+        for name in ["a.cbz", "b.cbr", "c.zip", "d.rar", "e.cb7", "f.epub", "g.EPUB", "notes.txt", "cover.jpg"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let base = dir.to_string_lossy().replace('\\', "/");
+        let mut found = physical_comic_files(&dir.to_string_lossy());
+        found.sort();
+        let expected: Vec<String> = ["a.cbz", "b.cbr", "c.zip", "d.rar", "e.cb7", "f.epub", "g.EPUB"]
+            .iter().map(|n| format!("{base}/{n}")).collect();
+        assert_eq!(found, expected);
+
+        let roots = vec![dir.clone()];
+        for name in ["d.rar", "e.cb7", "f.epub", "g.EPUB"] {
+            assert!(orphan_candidate(&dir.join(name), &roots).is_some(), "{name}");
+        }
+        assert!(orphan_candidate(&dir.join("notes.txt"), &roots).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

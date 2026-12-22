@@ -41,6 +41,7 @@ function mockFetch({ pages = PAGES, removeResult = { success: true, newPageCount
 
 const cbzTarget = { issueId: 'i1', filePath: '/comics/S/S 001.cbz', label: 'Series #1' };
 const cbrTarget = { issueId: 'i2', filePath: '/comics/S/S 002.cbr', label: 'Series #2' };
+const epubTarget = { issueId: 'i3', filePath: '/comics/S/S 003.EPUB', label: 'Series #3' };
 
 describe('Page Manager modal (issue #189)', () => {
     beforeEach(() => {
@@ -87,6 +88,18 @@ describe('Page Manager modal (issue #189)', () => {
         expect(screen.getByText(/rewrites this file as/i)).toBeInTheDocument();
         fireEvent.click(screen.getByTitle('002.jpg'));
         expect(screen.getByRole('button', { name: /Delete 1 Page/i })).toBeEnabled();
+    });
+
+    it('shows an EPUB\'s pages but never marks or deletes them (beta.062)', async () => {
+        render(<PageManagerModal open onOpenChange={vi.fn()} queue={[epubTarget]} initialMarked={['002.jpg']} />);
+
+        expect(await screen.findByTitle('001.jpg')).toBeInTheDocument();
+        expect(screen.getByText(/doesn.t remove pages from an EPUB/i)).toBeInTheDocument();
+        expect(screen.queryByText(/rewrites this file as/i)).not.toBeInTheDocument();
+        fireEvent.click(screen.getByTitle('001.jpg'));
+        expect(screen.getByText(/^1 of 4 pages marked/i)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Delete 1 Page/i })).toBeDisabled();
+        expect(fetchMock.mock.calls.some(([u]: any[]) => u === '/api/library/issue/pages')).toBe(false);
     });
 
     it('pre-marks initialMarked pages from the reader handoff, dropping stale names (Phase 2)', async () => {

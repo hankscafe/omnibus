@@ -2021,6 +2021,31 @@ describe('File System: Importer Engine', () => {
             expect(mocks.requeue).not.toHaveBeenCalled();
         });
 
+        // beta.062: an EPUB is counted at import from its index too - it was left at 0 pages (and OPDS
+        // said so) until the next library scan.
+        it('an EPUB download gets its page count at import', async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.epub', volumeId: 'cv_123', createdAt: new Date()
+            });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false
+            });
+            // The page counter reads the filed file with node's own fs (fs-extra is mocked here); with
+            // no file on disk its index read fails and it counts through AdmZip's listing.
+            mocks.zipGetEntries.mockReturnValue(['mimetype', 'META-INF/container.xml', 'OEBPS/images/01.jpg', 'OEBPS/images/02.jpg', 'OEBPS/p1.xhtml']
+                .map(entryName => ({ entryName, isDirectory: false })));
+            const nodeFs = (await import('fs')).default;
+            const exists = vi.spyOn(nodeFs, 'existsSync').mockReturnValue(true);
+            try {
+                expect(await Importer.importRequest('req_1')).toBe(true);
+            } finally {
+                exists.mockRestore();
+            }
+
+            const written = mocks.createIssue.mock.calls.map(c => c[0]?.data ?? {});
+            expect(written.some(d => d.pageCount === 2), JSON.stringify(written)).toBe(true);
+        });
+
         // #276: a download that is really a 7z named .cbz is one comic. Read as a zip pack, its index
         // couldn't be read, so it was refused as cut short and its release blocked.
         it('imports a 7z named .cbz as one comic instead of refusing it as an unreadable zip', async () => {

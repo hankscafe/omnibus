@@ -2093,6 +2093,39 @@ mod handoff_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // beta.062: an EPUB dropped in the watched folder is filed under its own extension, byte for byte -
+    // Auto-Convert (on here, the default) never touches it - with its page count.
+    #[tokio::test]
+    async fn a_dropped_epub_is_filed_as_an_epub_and_left_as_it_is() {
+        let (base, watched, unmatched, _series_dir, db) = second_copy_fixture("epub").await;
+        let path = watched.join("Worlds Finest 006.epub");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("mimetype", stored).unwrap();
+            zw.write_all(b"application/epub+zip").unwrap();
+            zw.start_file("META-INF/container.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Series>Worlds Finest</Series><Number>6</Number><Year>2022</Year><Publisher>DC Comics</Publisher><ComicVineVolumeId>141907</ComicVineVolumeId></ComicInfo>"#).unwrap();
+            for (name, bytes) in [("OEBPS/images/01.jpg", [0xFF, 0xD8, 0xFF, 0xE0]), ("OEBPS/images/02.jpg", [0xFF, 0xD8, 0xFF, 0xE1])] {
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(&bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+
+        assert_eq!(sweep(&db, &watched, &unmatched).await, (1, 0));
+
+        let (filed, pages) = filed_row(&db, "6").await;
+        assert_eq!(file_name_of(&filed), "Worlds Finest #006.epub", "filed under its own extension");
+        assert_eq!(std::fs::read(&filed).unwrap(), bytes, "the EPUB is untouched");
+        assert_eq!(pages, 2);
+        assert!(names_in(&unmatched).is_empty(), "{:?}", names_in(&unmatched));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Auto-Convert CBR/RAR to CBZ turned off (Settings → Library & Files).
     async fn auto_convert_off(db: &Db) {
         sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('cbr_conversion_enabled', 'false')"#)

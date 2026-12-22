@@ -497,7 +497,7 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             Logger.log(`[Importer] Extracted single archive from folder: ${path.basename(actualSourceFile)}`, "info");
         } else {
             Logger.log(`[Importer] No valid comic archive found inside folder: ${sourcePath}`, "error");
-            await fail(`Downloaded "${req.activeDownloadName || path.basename(sourcePath)}", but its folder holds no comic file (.cbz, .cbr, .cb7, .zip, .rar): ${sourcePath}.`);
+            await fail(`Downloaded "${req.activeDownloadName || path.basename(sourcePath)}", but its folder holds no comic file (.cbz, .cbr, .cb7, .zip, .rar, .epub): ${sourcePath}.`);
             return false;
         }
     }
@@ -1402,10 +1402,10 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
           }
       }
 
-      // Page count: every import is counted here, from the final file - a .cbz/.zip from its index
-      // (never loaded whole), an unconverted .cbr/.rar/.cb7 via the engine's native listing - so
-      // OPDS-PSE never advertises a fresh import as "0 pages".
-      if (pageCount === 0 && /\.(cbz|zip|cbr|rar|cb7)$/i.test(finalPath)) {
+      // Page count: every import is counted here, from the final file - a .cbz/.zip/.epub from its
+      // index (never loaded whole), an unconverted .cbr/.rar/.cb7 via the engine's native listing - so
+      // OPDS-PSE never advertises a fresh import as "0 pages" (an EPUB did until the next scan, beta.062).
+      if (pageCount === 0 && /\.(cbz|zip|epub|cbr|rar|cb7)$/i.test(finalPath)) {
           const { countArchivePages, countArchivePagesViaEngine, isEngineCountable } = await import('./utils/archive-pages');
           pageCount = isEngineCountable(finalPath)
               ? await countArchivePagesViaEngine(finalPath)

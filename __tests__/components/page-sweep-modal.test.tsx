@@ -27,7 +27,8 @@ global.fetch = fetchMock as any;
 
 const source = { issueId: 'src', filePath: '/c/S 001.cbz', label: 'Series #1', entryName: 'credits.jpg' };
 
-function mockApis({ enqueueOk = true, runStatus = 'RUNNING', failed = [] as { label: string; error: string }[] } = {}) {
+function mockApis({ enqueueOk = true, runStatus = 'RUNNING', failed = [] as { label: string; error: string }[],
+    skipped = [{ issueId: 'i3', label: 'Series #3', reason: 'not_cbz' }] } = {}) {
     fetchMock.mockImplementation(async (url: string, init?: any) => {
         if (typeof url === 'string' && url.startsWith('/api/library/issue/pages/sweep/candidates')) {
             return { ok: true, json: async () => ({ seriesName: 'Series', candidates: [
@@ -40,7 +41,7 @@ function mockApis({ enqueueOk = true, runStatus = 'RUNNING', failed = [] as { la
                     { issueId: 'src', label: 'Series #1', filePath: '/c/S 001.cbz', entryName: 'credits.jpg', index: 5 },
                     { issueId: 'i2', label: 'Series #2', filePath: '/c/S 002.cbz', entryName: 'zz.jpg', index: 3 },
                 ],
-                skipped: [{ issueId: 'i3', label: 'Series #3', reason: 'not_cbz' }],
+                skipped,
                 errors: [],
             }) };
         }
@@ -78,6 +79,17 @@ describe('Page sweep modal (issue #189 Phase 3)', () => {
         checkboxes.forEach(c => expect(c).toBeChecked());
         expect(screen.getByText(/1 file skipped \(not CBZ/i)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /Remove 2 Pages/i })).toBeEnabled();
+    });
+
+    it('notes skipped EPUBs apart from the files to convert first (beta.062)', async () => {
+        mockApis({ skipped: [
+            { issueId: 'i3', label: 'Series #3', reason: 'not_cbz' },
+            { issueId: 'i4', label: 'Series #4', reason: 'epub' },
+        ] });
+        render(<PageSweepModal open onOpenChange={vi.fn()} source={source} />);
+
+        expect(await screen.findByText(/^1 file skipped \(not CBZ — convert first, then re-run the sweep\): Series #3$/)).toBeInTheDocument();
+        expect(screen.getByText(/^1 EPUB file skipped \(Omnibus doesn.t remove pages from an EPUB\): Series #4$/)).toBeInTheDocument();
     });
 
     it('unchecking a match shrinks the selection and the confirm posts only selected items', async () => {

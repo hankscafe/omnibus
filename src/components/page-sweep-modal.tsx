@@ -45,6 +45,9 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
   const [scanProgress, setScanProgress] = useState({ scanned: 0, total: 0 })
   const [matches, setMatches] = useState<SweepMatch[]>([])
   const [skipped, setSkipped] = useState<{ label: string; reason: string }[]>([])
+  // beta.062: an EPUB is skipped for good, not "convert first".
+  const epubSkipped = skipped.filter(s => s.reason === 'epub')
+  const notCbzSkipped = skipped.filter(s => s.reason !== 'epub')
   const [scanErrors, setScanErrors] = useState<{ label: string; error: string }[]>([])
   const [deselected, setDeselected] = useState<Set<string>>(new Set()) // keyed issueId_entryName
   const [error, setError] = useState<string | null>(null)
@@ -264,10 +267,16 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
                   )
                 })}
               </div>
-              {skipped.length > 0 && (
+              {notCbzSkipped.length > 0 && (
                 <div className="flex items-start gap-2 p-3 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-600 dark:text-amber-400">
                   <FileArchive className="w-4 h-4 shrink-0 mt-px" />
-                  <span>{skipped.length} file{skipped.length !== 1 ? 's' : ''} skipped (not CBZ — convert first, then re-run the sweep): {skipped.slice(0, 6).map(s => s.label).join(', ')}{skipped.length > 6 ? ` +${skipped.length - 6} more` : ''}</span>
+                  <span>{notCbzSkipped.length} file{notCbzSkipped.length !== 1 ? 's' : ''} skipped (not CBZ — convert first, then re-run the sweep): {notCbzSkipped.slice(0, 6).map(s => s.label).join(', ')}{notCbzSkipped.length > 6 ? ` +${notCbzSkipped.length - 6} more` : ''}</span>
+                </div>
+              )}
+              {epubSkipped.length > 0 && (
+                <div className="flex items-start gap-2 p-3 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-600 dark:text-amber-400">
+                  <FileArchive className="w-4 h-4 shrink-0 mt-px" />
+                  <span>{epubSkipped.length} EPUB file{epubSkipped.length !== 1 ? 's' : ''} skipped (Omnibus doesn&apos;t remove pages from an EPUB): {epubSkipped.slice(0, 6).map(s => s.label).join(', ')}{epubSkipped.length > 6 ? ` +${epubSkipped.length - 6} more` : ''}</span>
                 </div>
               )}
               {scanErrors.length > 0 && (

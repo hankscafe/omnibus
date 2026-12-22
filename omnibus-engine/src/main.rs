@@ -1234,8 +1234,9 @@ async fn handle_find_page(
                 continue;
             }
             let p = std::path::Path::new(cand);
-            if !converter::is_zip_archive(p) {
-                skipped.push(serde_json::json!({ "path": cand, "reason": "not_cbz" }));
+            // A RAR/7z can't be rewritten in place ("not_cbz"); an EPUB isn't edited at all ("epub").
+            if let Some(reason) = converter::sweep_skip_reason(p) {
+                skipped.push(serde_json::json!({ "path": cand, "reason": reason }));
                 continue;
             }
             match converter::find_matching_pages_in_cbz(p, &hash, size) {
@@ -1468,6 +1469,50 @@ mod path_guard_tests {
         // `..` is rejected even on an otherwise-absolute path.
         let traversal = std::env::temp_dir().join("..").join("etc");
         assert!(!is_absolute_non_traversing(&traversal.to_string_lossy()));
+    }
+}
+
+#[cfg(test)]
+mod find_page_tests {
+    use super::{handle_find_page, FindPageRequest};
+    use axum::Json;
+    use std::io::Write as _;
+
+    fn zip_with(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, bytes) in entries {
+            zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    fn text(path: &std::path::Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    // beta.062: the series page sweep never offers an EPUB's copy of the page for removal - it is
+    // skipped with its own reason, while a CBZ holding the same page is still found.
+    #[tokio::test]
+    async fn the_sweep_scan_skips_an_epub_holding_the_same_page() {
+        let dir = std::env::temp_dir().join(format!("omnibus_find_page_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page: &[u8] = b"the scanner's credits page";
+        let source = dir.join("S 001.cbz");
+        let cbz = dir.join("S 002.cbz");
+        let epub = dir.join("S 003.epub");
+        zip_with(&source, &[("01.jpg", b"cover one"), ("credits.jpg", page)]);
+        zip_with(&cbz, &[("01.jpg", b"cover two"), ("zz.jpg", page)]);
+        zip_with(&epub, &[("mimetype", b"application/epub+zip"), ("OEBPS/images/zz.jpg", page)]);
+
+        let req = FindPageRequest { source_path: text(&source), source_entry: "credits.jpg".into(), candidate_paths: vec![text(&cbz), text(&epub)] };
+        let Ok(Json(reply)) = handle_find_page(Json(req)).await else { panic!("the scan failed") };
+
+        let matches = reply["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{reply}");
+        assert_eq!(matches[0]["path"], text(&cbz));
+        assert_eq!(reply["skipped"], serde_json::json!([{ "path": text(&epub), "reason": "epub" }]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

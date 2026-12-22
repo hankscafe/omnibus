@@ -136,7 +136,6 @@ export function ManualUploadPanel({
   const inputRef = useRef<HTMLInputElement>(null)
 
   const queuedCount = items.filter((i) => i.status === "queued").length
-  const hasEpubQueued = items.some((i) => i.status === "queued" && /\.epub$/i.test(i.file.name))
 
   function addFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return
@@ -287,13 +286,6 @@ export function ManualUploadPanel({
           }}
         />
       </div>
-
-      {destination === "watched" && hasEpubQueued && (
-        <p className="text-[11px] text-amber-600 dark:text-amber-500 flex items-start gap-1.5">
-          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          ePub files aren&apos;t auto-imported from Watched — choose <strong>Unmatched</strong> for ePub.
-        </p>
-      )}
 
       {/* File list */}
       {items.length > 0 && (

@@ -153,6 +153,8 @@ function SeriesContent() {
   // "embed into the archive" choice (default on, remembered across sessions).
   const [pendingIssueCover, setPendingIssueCover] = useState<string | null>(null);
   const [embedCoverInArchive, setEmbedCoverInArchive] = useState(true);
+  // beta.062: an EPUB never gets a cover inserted (the engine refuses: it would break the book).
+  const activeIsEpub = /\.epub$/i.test(activeIssue?.fullPath || '');
   useEffect(() => {
     try { if (localStorage.getItem('omnibus-embed-issue-cover') === '0') setEmbedCoverInArchive(false); } catch { /* private mode */ }
   }, []);
@@ -860,7 +862,7 @@ function SeriesContent() {
   // it into the archive as page 0 — insert-only; an old cover page is removed via Manage Pages.
   const confirmIssueCoverUpload = async () => {
     if (!pendingIssueCover || !activeIssue?.id) return;
-    const embed = embedCoverInArchive && !!activeIssue?.fullPath;
+    const embed = embedCoverInArchive && !!activeIssue?.fullPath && !/\.epub$/i.test(activeIssue.fullPath);
     try { localStorage.setItem('omnibus-embed-issue-cover', embedCoverInArchive ? '1' : '0'); } catch { /* private mode */ }
     setCoverUploading(true);
     try {
@@ -2638,16 +2640,18 @@ function SeriesContent() {
                       {pendingIssueCover && <img src={pendingIssueCover} alt="Cover preview" className="w-full h-full object-cover" />}
                   </div>
                   <div className="flex-1 space-y-3">
-                      <label className={`flex items-start gap-2.5 ${activeIssue?.fullPath ? 'cursor-pointer' : 'opacity-60'}`}>
+                      <label className={`flex items-start gap-2.5 ${activeIssue?.fullPath && !activeIsEpub ? 'cursor-pointer' : 'opacity-60'}`}>
                           <Switch
-                              checked={embedCoverInArchive && !!activeIssue?.fullPath}
+                              checked={embedCoverInArchive && !!activeIssue?.fullPath && !activeIsEpub}
                               onCheckedChange={(c) => setEmbedCoverInArchive(!!c)}
-                              disabled={!activeIssue?.fullPath}
+                              disabled={!activeIssue?.fullPath || activeIsEpub}
                           />
                           <span className="text-sm leading-snug">
                               <span className="font-medium block">Also embed as the first page of the archive</span>
                               <span className="text-muted-foreground text-xs block mt-0.5">
-                                  {activeIssue?.fullPath
+                                  {activeIsEpub
+                                      ? 'This issue is an EPUB, and Omnibus doesn\'t insert pages into an EPUB, so the cover will be display-only.'
+                                      : activeIssue?.fullPath
                                       ? 'Bakes the image into the file as page 1 so external readers and OPDS see it too. Existing pages are never touched — remove a superseded cover page via Manage Pages. CBR/CB7 files are repacked as CBZ.'
                                       : 'This issue has no file on disk, so the cover will be display-only.'}
                               </span>

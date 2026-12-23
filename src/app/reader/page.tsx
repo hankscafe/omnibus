@@ -221,6 +221,10 @@ function ReaderContent() {
   // page - beta.061), so the opening save still pending from the debounce can't unfinish it.
   const openedFinishedRef = useRef(false);
 
+  // The series whose reading direction is applied (its folder, as in the URL). Settings carry over from
+  // issue to issue, but which way a book reads belongs to its series (beta.063).
+  const directionSeriesRef = useRef<string | null | undefined>(undefined);
+
   // Per-series reader preferences: seriesId identifies the series; prefsLoaded gates saving until the
   // saved prefs have been fetched + merged, so we never overwrite them with defaults on first load.
   const [seriesId, setSeriesId] = useState<string | null>(null);
@@ -331,7 +335,15 @@ function ReaderContent() {
         }
 
         // beta.036: a manga reads right-to-left unless its type is a left-to-right one (manga-type.ts).
-        if (seriesData && seriesData.downloadedIssues && mangaDirection(seriesData) === 'rtl') setSettings(s => ({ ...s, readingMode: 'rtl' }));
+        // beta.063: a different series starts in its own direction. This only ever set right-to-left, so
+        // a Reading List going from a manga to a comic opened the comic right-to-left, and the save below
+        // kept it that way. What this user chose for the series (its saved preferences) still wins.
+        if (directionSeriesRef.current !== seriesPath) {
+            const known = !seriesPath || !!seriesData?.downloadedIssues;
+            const direction = seriesData?.downloadedIssues ? mangaDirection(seriesData) : 'ltr';
+            setSettings(s => ({ ...s, readingMode: direction }));
+            directionSeriesRef.current = known ? seriesPath : undefined;
+        }
 
         // #270: opened from a list that still holds this file → the list decides what's next, from any
         // series, and its last entry you have a file for is the end even when the series goes on.
@@ -743,18 +755,20 @@ function ReaderContent() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isJumping) return;
+      // With a dialog open the keys are the dialog's: Escape closes it (not the reader), and arrows or
+      // + / - typed in the tag box or used in Reader Settings don't turn or zoom the page behind it.
+      // defaultPrevented as well: Radix uses the Escape first and marks it, and a real key press lets
+      // React close the dialog before this listener runs - by then "is one open" already says no.
+      if (isJumping || e.defaultPrevented || settingsOpen || tagDialogOpen || pageManagerOpen) return;
       if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') prevPage(); else nextPage(); }
       if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') nextPage(); else prevPage(); }
-      // Escape with the tag dialog open belongs to the dialog (Radix closes it) — without this
-      // guard the same keypress would also save-and-exit the whole reader.
-      if (e.key === 'Escape') { if (tagDialogOpen) return; if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
+      if (e.key === 'Escape') { if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
       if (e.key === '=' || e.key === '+') setZoomLevel(z => Math.min(z + 10, 300));
       if (e.key === '-') setZoomLevel(z => Math.max(z - 10, 50));
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, isJumping, handleReaderClose, tagDialogOpen]);
+  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, isJumping, handleReaderClose, settingsOpen, tagDialogOpen, pageManagerOpen]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
       if (zoomLevel === 100) return;

@@ -225,7 +225,7 @@ fn validate_extraction(extraction: &NativeExtraction, extracted_images: usize) -
 /// to /config/cache on the container, CACHE_DIR accepted as an alias) so temp files land on the
 /// mounted cache volume, never the container's ephemeral root fs. Defaults to /config/cache to match
 /// the Node app's paths.ts, so a missing env can't silently redirect heavy extraction to /tmp.
-fn extraction_temp_base() -> PathBuf {
+pub(crate) fn extraction_temp_base() -> PathBuf {
     std::env::var("OMNIBUS_CACHE_DIR")
         .or_else(|_| std::env::var("CACHE_DIR"))
         .map(PathBuf::from)
@@ -1122,37 +1122,70 @@ fn resolve_zip_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, entry_nam
 /// Node route keeps a local sharp fallback (and still owns the auto-crop path, which has no clean
 /// image-crate equivalent).
 pub fn extract_page_webp(archive_path: &Path, entry_name: &str, max_width: u32, quality: f32) -> Result<Option<Vec<u8>>> {
+    match read_page_bytes(archive_path, entry_name)? {
+        Some((_, bytes)) => Ok(Some(webp_from_image_bytes(&bytes, max_width, quality)?)),
+        None => Ok(None),
+    }
+}
+
+/// One page's own bytes and its real entry name, from any archive the reader opens. None when there's no
+/// such page. The page image and the guided view's panels (panels.rs) both start here, so they always
+/// describe the same picture.
+pub(crate) fn read_page_bytes(archive_path: &Path, entry_name: &str) -> Result<Option<(String, Vec<u8>)>> {
     // Native RAR reading (no conversion needed): resolve the entry against the unrar listing and
     // stream just that page's bytes. The signature (not the extension) decides, same as the zip path.
     let sig = read_file_signature(archive_path);
     if is_rar_signature(&sig) {
-        let pages = rar_image_entries(archive_path)?;
-        let name = match resolve_listed_entry(&pages, entry_name) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        return Ok(Some(webp_from_image_bytes(&rar_entry_bytes(archive_path, &name)?, max_width, quality)?));
+        let Some(name) = resolve_listed_entry(&rar_image_entries(archive_path)?, entry_name) else { return Ok(None) };
+        let bytes = rar_entry_bytes(archive_path, &name)?;
+        return Ok(Some((name, bytes)));
     }
     // Native 7z reading: resolve against the metadata listing, then decompress just that entry.
     if is_7z_signature(&sig) {
-        let pages = sevenz_image_entries(archive_path)?;
-        let name = match resolve_listed_entry(&pages, entry_name) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        return Ok(Some(webp_from_image_bytes(&sevenz_entry_bytes(archive_path, &name)?, max_width, quality)?));
+        let Some(name) = resolve_listed_entry(&sevenz_image_entries(archive_path)?, entry_name) else { return Ok(None) };
+        let bytes = sevenz_entry_bytes(archive_path, &name)?;
+        return Ok(Some((name, bytes)));
     }
-    let file = File::open(archive_path)?;
-    extract_page_webp_from_reader(file, entry_name, max_width, quality)
+    let mut archive = zip::ZipArchive::new(File::open(archive_path)?)?;
+    let Some(name) = resolve_zip_entry(&mut archive, entry_name) else { return Ok(None) };
+    let mut bytes = Vec::new();
+    archive.by_name(&name)?.read_to_end(&mut bytes)?;
+    Ok(Some((name, bytes)))
 }
 
-fn extract_page_webp_from_reader<R: Read + Seek>(reader: R, entry_name: &str, max_width: u32, quality: f32) -> Result<Option<Vec<u8>>> {
-    let mut archive = zip::ZipArchive::new(reader)?;
-    let name = match resolve_zip_entry(&mut archive, entry_name) {
-        Some(n) => n,
-        None => return Ok(None),
+/// A page's real entry name and a key for what's worked out about it. A zip or 7z lists each page's
+/// checksum and size, so the key is the page's own: renaming, moving or repacking the file, or removing
+/// other pages from it, leaves it valid, and a replaced page gets a new one. A RAR (and a page listed
+/// without a checksum) is keyed by the file as it stands on disk instead - path, size, modified time - as
+/// reading the page just to name it would cost more than the answer saves.
+pub(crate) fn page_key(archive_path: &Path, entry_name: &str) -> Result<Option<(String, String)>> {
+    let of_page = |crc: u32, size: u64| (crc != 0 && size > 0).then(|| format!("c{crc:08x}-{size}"));
+    let sig = read_file_signature(archive_path);
+    let (name, own) = if is_rar_signature(&sig) {
+        let Some(name) = resolve_listed_entry(&rar_image_entries(archive_path)?, entry_name) else { return Ok(None) };
+        (name, None)
+    } else if is_7z_signature(&sig) {
+        let archive = sevenz_rust2::Archive::open(archive_path)
+            .map_err(|e| anyhow::anyhow!("7z listing unavailable for {:?}: {e}", archive_path.file_name().unwrap_or_default()))?;
+        let Some(name) = resolve_listed_entry(&sevenz_image_entries(archive_path)?, entry_name) else { return Ok(None) };
+        let own = archive.files.iter().find(|f| f.name() == name && f.has_crc).and_then(|f| of_page(f.crc as u32, f.size()));
+        (name, own)
+    } else {
+        let mut archive = zip::ZipArchive::new(File::open(archive_path)?)?;
+        let Some(name) = resolve_zip_entry(&mut archive, entry_name) else { return Ok(None) };
+        let entry = archive.by_name(&name)?;
+        let own = of_page(entry.crc32(), entry.size());
+        drop(entry);
+        (name, own)
     };
-    extract_named_entry_webp(&mut archive, &name, max_width, quality)
+    if let Some(key) = own { return Ok(Some((name, key))); }
+
+    use sha2::{Digest, Sha256};
+    let meta = fs::metadata(archive_path)?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let hash = Sha256::digest(format!("{}\n{}\n{}\n{}", archive_path.display(), meta.len(), modified, name).as_bytes());
+    let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    Ok(Some((name, format!("f{hex}"))))
 }
 
 /// The zip's image pages in the OPDS manifest order: non-directory, no macOS junk, image extension,
@@ -3365,18 +3398,23 @@ mod tests {
         }
 
         let is_webp = |b: &[u8]| b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP";
+        let dir = std::env::temp_dir().join(format!("omnibus_page_webp_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cbz = dir.join("book.cbz");
+        fs::write(&cbz, &zip_buf).unwrap();
 
         // Exact name → valid WebP.
-        let out = extract_page_webp_from_reader(Cursor::new(&zip_buf), "page1.png", 1600, 80.0).unwrap().unwrap();
+        let out = extract_page_webp(&cbz, "page1.png", 1600, 80.0).unwrap().unwrap();
         assert!(is_webp(&out), "expected a WebP payload");
 
         // Basename fallback (a path prefix that isn't a real entry still resolves by file name).
-        let out2 = extract_page_webp_from_reader(Cursor::new(&zip_buf), "some/dir/page1.png", 1600, 80.0).unwrap();
+        let out2 = extract_page_webp(&cbz, "some/dir/page1.png", 1600, 80.0).unwrap();
         assert!(out2.is_some());
 
         // Unknown entry → None (not an error).
-        let out3 = extract_page_webp_from_reader(Cursor::new(&zip_buf), "nope.png", 1600, 80.0).unwrap();
+        let out3 = extract_page_webp(&cbz, "nope.png", 1600, 80.0).unwrap();
         assert!(out3.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

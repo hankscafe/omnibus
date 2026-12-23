@@ -42,6 +42,11 @@ const mocks = vi.hoisted(() => ({
     workerCb: { current: null as any }
 }));
 
+// beta.064: the clean-up's panel and temp-file steps are tested on their own (panel-cache, temp-sweep).
+const panelSweep = vi.hoisted(() => ({ run: vi.fn().mockResolvedValue(0) }));
+vi.mock('@/lib/panel-cache', () => ({ sweepPanelCache: panelSweep.run }));
+vi.mock('@/lib/temp-sweep', () => ({ sweepTempLeftovers: vi.fn().mockResolvedValue({ files: 0, folders: 0, failed: 0 }) }));
+
 // 2. Mock Dependencies
 vi.mock('@/lib/db', () => ({
     prisma: {
@@ -1647,6 +1652,22 @@ describe('Manga type fill jobs (beta.036)', () => {
         mangaFillMocks.runChunk.mockResolvedValueOnce(false);
         await mocks.workerCb.current({ id: 'fill_2', data: { type: 'MANGA_TYPE_FILL' }, updateProgress: vi.fn() });
         expect(mocks.queueAdd).not.toHaveBeenCalled();
+    });
+
+    it('clears panel positions nobody reads in the daily clean-up, and finishes it even if that fails (beta.064)', async () => {
+        initWorker();
+        mocks.systemSettingFindMany.mockResolvedValue([]);
+        const run = () => mocks.workerCb.current({ id: 'cc_1', data: { type: 'CACHE_CLEANUP' }, updateProgress: vi.fn() });
+        const finished = expect.objectContaining({ data: expect.objectContaining({ jobType: 'CACHE_CLEANUP', status: 'COMPLETED' }) });
+        panelSweep.run.mockResolvedValueOnce(3);
+        await run();
+        expect(panelSweep.run).toHaveBeenCalledTimes(1);
+        expect(mocks.jobLogCreate).toHaveBeenCalledWith(finished);
+
+        mocks.jobLogCreate.mockClear();
+        panelSweep.run.mockRejectedValueOnce(new Error('EACCES'));
+        await run();
+        expect(mocks.jobLogCreate).toHaveBeenCalledWith(finished);
     });
 
     it('queues a fill after a library scan', async () => {

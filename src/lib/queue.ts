@@ -733,6 +733,15 @@ export function initWorker() {
                         Logger.log(`[Cache Cleanup] The temp-file sweep failed: ${getErrorMessage(e)}`, 'warn');
                     }
 
+                    // beta.064: panel positions of pages nobody has read for a month (panel-cache.ts).
+                    try {
+                        const { sweepPanelCache } = await import('@/lib/panel-cache');
+                        const panelFiles = await sweepPanelCache();
+                        if (panelFiles > 0) Logger.log(`[Cache Cleanup] Removed the panel positions of ${panelFiles} page(s) not read for 30 days.`, 'info');
+                    } catch (e) {
+                        Logger.log(`[Cache Cleanup] The panel clean-up failed: ${getErrorMessage(e)}`, 'warn');
+                    }
+
                     const cleanupSummary = `Purged ${dbDeletedCount} DB entries, ${memDeletedCount} memory entries, ${metaCacheDeleted} metadata-cache responses and ${tempSwept} leftover temp files and folders.`;
                     if (dbDeletedCount > 0 || memDeletedCount > 0 || metaCacheDeleted > 0 || tempSwept > 0) {
                         Logger.log(`[Cache Cleanup] ${cleanupSummary}`, 'success');

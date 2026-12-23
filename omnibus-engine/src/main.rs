@@ -29,6 +29,8 @@ mod comicvine_refusal;
 mod coverage;
 mod file_added;
 mod monitor;
+mod panels;
+mod panel_cache;
 mod download;
 mod log_forward;
 mod renamer;
@@ -840,6 +842,7 @@ async fn run(db_url: String, db_connections: u32) -> anyhow::Result<()> {
         .route("/api/library/rename", post(handle_bulk_rename))
         .route("/api/reader/page", post(handle_reader_page))
         .route("/api/reader/entries", post(handle_reader_entries))
+        .route("/api/reader/panels", post(handle_reader_panels))
         .route("/api/archive/remove-pages", post(handle_remove_pages))
         .route("/api/archive/insert-cover", post(handle_insert_cover))
         .route("/api/archive/find-page", post(handle_find_page))
@@ -1321,6 +1324,41 @@ async fn handle_reader_page(
 }
 
 #[derive(serde::Deserialize)]
+struct ReaderPanelsRequest { path: String, entry: String }
+
+/// Guided view: where a page's panels are and the order they're read in (panels.rs). The boxes are
+/// fractions of the page, so they fit it at whatever size it's shown. Same path trust as the page route.
+async fn handle_reader_panels(Json(req): Json<ReaderPanelsRequest>) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_absolute_non_traversing(&req.path) {
+        log::warn!("[Panels] Rejected non-absolute or traversing path: {}", req.path);
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Held by the work itself, not by the request: a reader who has turned the page doesn't free a place
+    // that's still in use.
+    let permit = panel_cache::permits().acquire_owned().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (path, entry) = (req.path.clone(), req.entry.clone());
+    let (found, ms) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let started = std::time::Instant::now();
+        let found = panel_cache::for_page(&panel_cache::folder(), std::path::Path::new(&path), &entry);
+        (found, started.elapsed().as_millis() as u64)
+    })
+    .await
+    .map_err(|e| { log::error!("[Panels] join error: {:?}", e); StatusCode::INTERNAL_SERVER_ERROR })?;
+    let found = found
+        .map_err(|e| { log::warn!("[Panels] Couldn't look at {} in {}: {:?}", req.entry, req.path, e); StatusCode::UNPROCESSABLE_ENTITY })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    log::debug!("[Panels] {} in {}: {:?}, {} panels, {} ms{}", found.entry, req.path, found.page.kind, found.page.panels.len(), ms, if found.cached { " (kept)" } else { "" });
+    let mut reply = serde_json::to_value(&found.page).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    reply["entry"] = found.entry.into();
+    reply["key"] = found.key.into();
+    reply["cached"] = found.cached.into();
+    reply["ms"] = ms.into();
+    Ok(Json(reply))
+}
+
+#[derive(serde::Deserialize)]
 struct NestedArchivesRequest {
     path: String,
     /// Extraction destination (the WATCHED dir). Omitted = list-only mode, which is how the
@@ -1450,6 +1488,51 @@ async fn handle_convert_file(
     }
 
     Ok(Json(serde_json::json!({ "path": new_path_str })))
+}
+
+#[cfg(test)]
+mod reader_panels_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn the_panels_route_answers_with_boxes_or_the_reason_it_cannot() {
+        std::env::set_var("OMNIBUS_CACHE_DIR", std::env::temp_dir());
+        let dir = std::env::temp_dir().join(format!("omnibus_panels_route_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = dir.join("book.cbz");
+        let mut img = image::RgbImage::from_pixel(600, 900, image::Rgb([255; 3]));
+        // Two panels side by side. The random corner keeps this run's page out of an earlier run's cache.
+        let shade = uuid::Uuid::new_v4().as_bytes()[0] / 4;
+        for y in 30..870 { for x in (30..290).chain(310..570) { img.put_pixel(x, y, image::Rgb([90, shade, 40])); } }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageOutputFormat::Png).unwrap();
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&book).unwrap());
+        for (name, bytes) in [("art/01.png", png.get_ref().as_slice()), ("02.png", b"not a picture".as_slice())] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        let ask = |path: String, entry: &str| handle_reader_panels(Json(ReaderPanelsRequest { path, entry: entry.to_string() }));
+        let path = book.to_string_lossy().to_string();
+
+        let Json(reply) = ask(path.clone(), "01.png").await.unwrap();
+        assert_eq!((reply["kind"].as_str(), reply["entry"].as_str(), reply["width"].as_u64()), (Some("panels"), Some("art/01.png"), Some(600)));
+        assert_eq!((&reply["order"]["ltr"], &reply["order"]["rtl"]), (&serde_json::json!([0, 1]), &serde_json::json!([1, 0])));
+        assert_eq!(reply["panels"].as_array().map(|p| p.len()), Some(2));
+        assert!(reply["ms"].is_u64() && reply["key"].is_string() && reply["v"].is_u64());
+        let Json(again) = ask(path.clone(), "01.png").await.unwrap();
+        assert_eq!((again["cached"].as_bool(), &again["panels"]), (Some(true), &reply["panels"]));
+
+        assert_eq!(ask(path.clone(), "nope.png").await.unwrap_err(), StatusCode::NOT_FOUND);
+        assert_eq!(ask(path.clone(), "02.png").await.unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(ask("book.cbz".into(), "01.png").await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(ask(dir.join("..").join("book.cbz").to_string_lossy().to_string(), "01.png").await.unwrap_err(), StatusCode::FORBIDDEN);
+        let free = panel_cache::permits().available_permits();
+        assert!(free >= 1, "every place is given back, after a failure too");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(panel_cache::folder().join(format!("v{}-{}.json", panels::ALGO_VERSION, reply["key"].as_str().unwrap())));
+    }
 }
 
 #[cfg(test)]

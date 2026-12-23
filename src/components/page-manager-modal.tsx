@@ -13,8 +13,9 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
-import { Loader2, Trash2, AlertTriangle, SkipForward, FileArchive, ScanSearch } from "lucide-react"
+import { Loader2, Trash2, AlertTriangle, SkipForward, FileArchive, ScanSearch, Grid2x2 } from "lucide-react"
 import PageSweepModal from "@/components/page-sweep-modal"
+import PanelCheckModal from "@/components/panel-check-modal"
 import { errorMessageOr } from '@/lib/utils/error';
 
 export interface PageManagerTarget {
@@ -52,6 +53,8 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
   // finished sweep bumps refreshKey so this grid reloads (its own pages may have been removed).
   const [sweepEntry, setSweepEntry] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
+  // beta.064: the panels Omnibus finds on this issue's pages (guided view's first step). Looks only.
+  const [panelCheckOpen, setPanelCheckOpen] = useState(false)
 
   const target = queue[idx]
   const isCbz = !!target && CBZ_REGEX.test(target.filePath)
@@ -63,6 +66,7 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
     if (!open) return
     setIdx(0)
     setAppliedAny(false)
+    setPanelCheckOpen(false)
   }, [open])
 
   // Load the current issue's page list. Entry NAMES are the unit of work end to end. RAR/7z
@@ -235,6 +239,11 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
                 {allMarked ? ' — at least one page must remain' : ''}
               </span>
             )}
+            {pages && (
+              <Button variant="outline" onClick={() => setPanelCheckOpen(true)} disabled={applying} title="See the panels Omnibus finds on each page" className="border-border hover:bg-muted">
+                <Grid2x2 className="w-4 h-4 mr-2" /> Check Panels
+              </Button>
+            )}
             <Button variant="outline" onClick={() => closeModal(false)} className="border-border hover:bg-muted">Close</Button>
             {isWalker && (
               <Button variant="outline" onClick={advance} disabled={applying} className="border-border hover:bg-muted">
@@ -272,6 +281,9 @@ export default function PageManagerModal({ open, onOpenChange, queue, onApplied,
           source={sweepEntry ? { issueId: target.issueId, filePath: target.filePath, label: target.label, entryName: sweepEntry } : null}
           onApplied={() => { setAppliedAny(true); setRefreshKey(k => k + 1) }}
         />
+      )}
+      {target && (
+        <PanelCheckModal open={open && panelCheckOpen} onOpenChange={setPanelCheckOpen} source={{ filePath: target.filePath, label: target.label }} />
       )}
     </>
   )

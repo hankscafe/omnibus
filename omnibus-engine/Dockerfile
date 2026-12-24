@@ -32,11 +32,13 @@ FROM debian:bookworm-slim
 # unar corrupts some RAR 2.0 streams) and `unar` (format-agnostic fallback, handles genuine 7z .cb7).
 RUN sed -i 's/Components: main/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libstdc++6 unar unrar \
+        ca-certificates libstdc++6 unar unrar gosu \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY --from=builder /app/target/release/omnibus-engine /usr/local/bin/omnibus-engine
+COPY docker-entrypoint.sh /usr/local/bin/omnibus-engine-entrypoint
+RUN chmod 0755 /usr/local/bin/omnibus-engine-entrypoint
 
 # Listen on all interfaces so other containers (the Node web app) can reach the engine.
 ENV OMNIBUS_ENGINE_BIND=0.0.0.0:8000
@@ -51,4 +53,5 @@ RUN printf '%s' "${OMNIBUS_VERSION}" > /etc/omnibus-version
 
 EXPOSE 8000
 
+ENTRYPOINT ["/usr/local/bin/omnibus-engine-entrypoint"]
 CMD ["omnibus-engine"]

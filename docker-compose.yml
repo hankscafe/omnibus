@@ -35,6 +35,8 @@ services:
     container_name: omnibus_engine
     restart: always
     environment:
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
       # SQLite file on the shared /config volume — same path the web app uses.
       DATABASE_URL: file:/config/omnibus.db
       OMNIBUS_ENGINE_BIND: 0.0.0.0:8000
@@ -74,6 +76,8 @@ services:
       omnibus-engine:
         condition: service_started
     environment:
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
       # Same SQLite file as the engine (shared /config volume). A file: URL selects the SQLite
       # provider automatically (the entrypoint bakes the SQLite client; no regeneration needed).
       DATABASE_URL: file:/config/omnibus.db

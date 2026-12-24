@@ -113,7 +113,7 @@ omnibus/
 * Keep `config/` on a disk in the server itself, **not a network share** — the SQLite database can be corrupted over SMB/NFS. `data/` can live on a NAS share.
 * Keep `comics/` and `downloads/` inside the one `data/` folder so Omnibus moves files instantly instead of copying them.
 * Comics already somewhere else? Point the data mount (step 3) at the folder that holds them instead — e.g. `/mnt/media:/data` when your comics are in `/mnt/media/comics`.
-* On Linux, the web container runs as user ID 1000, which must be able to write to `config/` and `data/`. Create the folders as your regular user rather than with `sudo`: a folder Docker creates for you is owned by root, and the web app can't create its database there. (`sudo chown -R 1000:1000 config data` fixes that.)
+* The web image defaults to UID/GID `1000:1000`; the engine defaults to root for compatibility. Set the same optional `PUID` and `PGID` values on both services to choose another identity. The images do not change ownership on `/config` or `/data`: make sure the chosen IDs can write to those host folders using ownership, groups, or ACLs. For SQLite, both services need write access to `/config`.
 
 ### Step 2 — Make a secret
 
@@ -133,6 +133,7 @@ Save the file below as `docker-compose.yml` in your `omnibus` folder, then fill 
 | `NEXTAUTH_SECRET` | Your secret from step 2 — in **both** the `omnibus` and `omnibus-engine` services. |
 | `TZ` | Your [timezone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), e.g. `Europe/London` — in both services. |
 | `volumes` | `./config` and `./data` work as written when the folders sit next to this file; otherwise use full paths. Keep the two lines **identical in both services**. |
+| `PUID` / `PGID` | Optional numeric IDs for both services. Put the same values in your `.env`; unset values preserve each image's default. Ensure those IDs have host-side write access to the mounted folders. |
 
 ```yaml
 services:
@@ -148,6 +149,9 @@ services:
       omnibus-engine:
         condition: service_started
     environment:
+      # Optional: set the same numeric identity in the engine service and your .env.
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
       # CHANGE ME: your timezone (the same value in the engine below)
       - TZ=America/New_York
 
@@ -219,6 +223,9 @@ services:
     container_name: omnibus-engine
     restart: unless-stopped
     environment:
+      # Optional: set the same numeric identity in the web service and your .env.
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
       # CHANGE ME: the same timezone as the web app
       - TZ=America/New_York
 
@@ -312,7 +319,7 @@ Omnibus pages send a Content-Security-Policy that only lets the app's own script
 
 ### Running on Unraid
 
-Omnibus runs on Unraid as the same three containers, managed as one compose stack by the free **Compose Manager Plus** plugin. This is for the standard SQLite setup above: with the PostgreSQL profile (`docker-compose.postgres.yml`), the web container has to run as its own user, so leave out the `user:` lines below. Tested on Unraid 7.1.4 with Omnibus v1.4.10; the plugin itself lists Unraid 7.2.3 and later as verified.
+Omnibus runs on Unraid as the same three containers, managed as one compose stack by the free **Compose Manager Plus** plugin. For PostgreSQL, set `PUID=99` and `PGID=100` in the stack environment instead of adding the `user:` lines below. This lets the entrypoint prepare the Prisma client before running as that user. Tested on Unraid 7.1.4 with Omnibus v1.4.10; the plugin itself lists Unraid 7.2.3 and later as verified.
 
 **1. Install the plugin.** In **Apps**, search for **Compose Manager Plus** and install it.
 
@@ -324,7 +331,7 @@ mkdir -p /mnt/cache/appdata/omnibus/config /mnt/user/omnibus/comics /mnt/user/om
 
 * **Put `config` on your pool's own path** (`/mnt/cache/...`, using your pool's name), not under `/mnt/user/`. The SQLite database can be slow through Unraid's user-share layer.
 * **Comics already in a share?** Point the data mount at that share instead, e.g. `/mnt/user/media:/data` when your comics are in `/mnt/user/media/comics`.
-* **No `chown` is needed.** Folders made in the Unraid terminal are writable by everyone, so the `chown -R 1000:1000` from step 1 doesn't apply here.
+* **No `chown` is needed.** Folders made in the Unraid terminal are writable by everyone.
 
 **3. Add the stack.** On the **Docker** tab, add a new stack under **Compose** (e.g. `omnibus`) and paste the compose file from [step 3](#step-3--create-docker-composeyml) into it. Then make three changes:
 
@@ -405,7 +412,7 @@ With the folder layout from [step 1](#step-1--make-the-folders):
 The download finished, but Omnibus couldn't move it into your library. Open **Admin → Logs** and look for lines starting with `[Importer]` from around the time it finished:
 
 * **"No Library Path found for this import"** — no library folder is set. Add `/data/comics` under **Admin → Settings → Library & Files → Root Library Folders**.
-* **"Permission denied"** — Omnibus isn't allowed to write to the folder. On Linux the web container runs as user ID 1000: `sudo chown -R 1000:1000 data`. On Unraid with `user: "99:100"` (see [Running on Unraid](#running-on-unraid)), it's `chown -R 99:100` on your data folder instead.
+* **"Permission denied"** — Omnibus isn't allowed to write to the folder. For an existing library, set `PUID` and `PGID` to the numeric IDs that already have write access. Check permissions on the config directory too. On Unraid with `user: "99:100"` (see [Running on Unraid](#running-on-unraid)), it's `chown -R 99:100` on your data folder instead.
 * **"Source file not found … Check Path Mappings!"** (torrent / usenet) — your download client saved the file somewhere Omnibus can't see. Mount the downloads folder at the same path in both containers, or map it with the client's **Settings** button under **Admin → Settings → Downloads**.
 
 The **System Health** card on the Admin Dashboard checks the first two for you.

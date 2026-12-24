@@ -52,6 +52,8 @@ services:
       db:
         condition: service_healthy
     environment:
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
       DATABASE_URL: postgresql://omnibus:omnibus_password@db:5432/omnibus?schema=public
       OMNIBUS_ENGINE_BIND: 0.0.0.0:8000
       # The engine calls back to the Node web app to fire detached-job completion notifications.
@@ -90,6 +92,8 @@ services:
       omnibus-engine:
         condition: service_started
     environment:
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
       DATABASE_URL: postgresql://omnibus:omnibus_password@db:5432/omnibus?schema=public
       OMNIBUS_REDIS_URL: redis://redis:6379
       # Reach the Rust engine over the compose network (NOT 127.0.0.1).

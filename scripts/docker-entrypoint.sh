@@ -10,6 +10,43 @@
 # image, so this entrypoint may not run. See UPGRADING.md — recreate the container, or add the
 # provider-select step to the command override.
 set -e
+
+# PUID/PGID are optional runtime overrides. The web image defaults to the upstream node identity
+# (1000:1000); a container already started as non-root keeps its supplied identity by default.
+if [ "$(id -u)" -eq 0 ]; then
+    PUID=${PUID:-1000}
+    PGID=${PGID:-1000}
+else
+    PUID=${PUID:-$(id -u)}
+    PGID=${PGID:-$(id -g)}
+fi
+for identity in "$PUID" "$PGID"; do
+    case "$identity" in
+        ''|*[!0-9]*|0?*) echo "PUID and PGID must be decimal IDs without leading zeros" >&2; exit 1 ;;
+    esac
+    if ! [ "$identity" -le 2147483647 ]; then
+        echo "PUID and PGID must fit in a signed 32-bit integer" >&2
+        exit 1
+    fi
+done
+
+if [ "$(id -u)" -eq 0 ] && [ "$(id -u):$(id -g)" != "$PUID:$PGID" ]; then
+    # These are image-owned paths that Prisma/Next may write during startup. Never chown /config,
+    # /data, or any other mount: bind-mount ownership must be prepared on the host.
+    for path in /app/prisma /app/node_modules/.prisma /app/.next/cache /home/node; do
+        if [ -e "$path" ]; then chown -R "$PUID:$PGID" "$path"; fi
+    done
+    chown "$PUID:$PGID" /app/node_modules
+    chown "$PUID:$PGID" /app/.next
+    export PUID PGID
+    exec gosu "$PUID:$PGID" /bin/sh "$0" "$@"
+fi
+
+if [ "$(id -u)" != "$PUID" ] || [ "$(id -g)" != "$PGID" ]; then
+    echo "Container is running as $(id -u):$(id -g), but PUID:PGID is $PUID:$PGID" >&2
+    exit 1
+fi
+
 cd /app
 
 # 1. Select the datasource provider from DATABASE_URL. SQLite (default) is baked at build time; a

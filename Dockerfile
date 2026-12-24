@@ -48,7 +48,7 @@ ARG CACHEBUST=2
 # 1. Grab any patches Debian DOES have available, and install OpenSSL, unar, and official unrar (non-free)
 RUN sed -i 's/Components: main/Components: main non-free/' /etc/apt/sources.list.d/debian.sources && \
     apt-get update && apt-get dist-upgrade -y && \
-    apt-get install -y --no-install-recommends openssl ca-certificates unar unrar
+    apt-get install -y --no-install-recommends openssl ca-certificates unar unrar gosu
 
 # 2. --- THE NUCLEAR OS CLEANUP ---
 # Because apt-get refuses to uninstall tar/perl due to dpkg dependencies, 
@@ -90,7 +90,8 @@ COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/node_modules/prisma ./node_modules/prisma
 COPY --from=builder --chown=node:node /app/node_modules/@prisma ./node_modules/@prisma
 
-USER node
+# Start as root only long enough to prepare image-owned writable paths and drop to PUID:PGID.
+USER root
 EXPOSE 3000
 ENV PORT=3000
 

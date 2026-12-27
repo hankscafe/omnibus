@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { ok, err, stubFetchRouter } from '../../helpers/fetch';
+import { autoScan } from '../../helpers/smart-match-scan';
 
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
 vi.mock('@/components/ui/use-toast', () => ({ useToast: () => ({ toast }) }));
@@ -75,7 +76,7 @@ const setup = async (opts: { unmatched?: unknown[]; open?: () => any; match?: (b
     ]);
     render(<SmartMatchPage />);
     await screen.findByText(((opts.unmatched ?? [RAW])[0] as { name: string }).name);
-    fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+    await autoScan(toast);
     await screen.findByText('Sergio Bonelli Editore • 2026');
     fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
 };

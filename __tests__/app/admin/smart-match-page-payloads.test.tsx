@@ -6,7 +6,8 @@
 // (they pass on the page before the batch too).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
-import { ok, err, stubFetchRouter, stubImmediateTimers } from '../../helpers/fetch';
+import { ok, err, stubFetchRouter } from '../../helpers/fetch';
+import { autoScan } from '../../helpers/smart-match-scan';
 
 const { toast, dialogProps } = vi.hoisted(() => ({ toast: vi.fn(), dialogProps: [] as any[] }));
 vi.mock('@/components/ui/use-toast', () => ({ useToast: () => ({ toast }) }));
@@ -61,7 +62,6 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('Smart Matcher - the auto-scan query year', () => {
     it('uses a folder\'s own year, else the year in its name; a loose file always takes its name\'s year', async () => {
-        stubImmediateTimers(1500);
         const searches: string[] = [];
         stubFetchRouter([
             ['/api/admin/unmatched', () => ok([
@@ -75,9 +75,9 @@ describe('Smart Matcher - the auto-scan query year', () => {
         ]);
         render(<SmartMatchPage />);
         await screen.findByText('Zagor');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
 
-        await waitFor(() => expect(searches).toHaveLength(3), { timeout: 5000 });
+        expect(searches).toHaveLength(3);
         expect(searches).toEqual(expect.arrayContaining(['Zagor 1999', 'Martin Mystere 1982', 'Dylan Dog 1986']));
     });
 });
@@ -93,7 +93,7 @@ describe('Smart Matcher - a row\'s suggestion', () => {
         ]);
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero 001');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
     };
 
     it('labels a NOT_FOUND row with the active provider', async () => {
@@ -150,7 +150,7 @@ describe('Smart Matcher - an Accept the route turns down or files only in part',
         ]);
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero 001');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
         await screen.findByText('Sergio Bonelli Editore • 2026');
         fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
         return bodies;

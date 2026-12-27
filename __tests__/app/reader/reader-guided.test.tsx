@@ -133,7 +133,11 @@ const seen = () => {
     return hit.map(([name]) => name).join('') || 'nothing';
 };
 const at = () => `${page()} ${seen()}`;
-const lands = (where: string) => waitFor(() => expect(at()).toBe(where));
+// The keys are bound again just after the page is drawn, so a press right then would still go to the old handler.
+const lands = async (where: string) => {
+    await waitFor(() => expect(at()).toBe(where));
+    await settle(1);
+};
 
 const open = async (first = 'Page 1 A') => {
     const view = render(<ReaderPage />);
@@ -511,13 +515,27 @@ describe('Guided view: asking for panels (beta.066)', () => {
         await open('Page 1 A');
         await settle(200);
         asked = [];
+        // The 100 ms a page has to stay on screen are held here, not timed: a busy machine can take longer than
+        // that over one step of the slider.
+        const { setTimeout: start, clearTimeout: stop } = globalThis;
+        const held = new Map<unknown, () => void>();
+        vi.stubGlobal('setTimeout', (run: () => void, ms?: number) => {
+            if (ms !== 100) return start(run, ms);
+            const id = { held: true };
+            held.set(id, run);
+            return id;
+        });
+        vi.stubGlobal('clearTimeout', (id: Parameters<typeof stop>[0]) => { if (!held.delete(id)) stop(id); });
         for (let i = 10; i <= 40; i++) {
             fireEvent.change(slider(), { target: { value: String(i) } });
-            await act(async () => { await new Promise(r => setTimeout(r, 5)); }); // a hand on the slider, not a jump
+            await settle(5); // a hand on the slider, not a jump
         }
-        await lands('Page 41 A');
-        await settle(100);
+        expect(asked).toEqual([]);
+        await act(async () => held.forEach(run => run()));
+        await waitFor(() => expect(asked).toHaveLength(5));
+        await settle(50);
         expect(asked).toEqual(['p41.jpg', 'p42.jpg', 'p40.jpg', 'p43.jpg', 'p44.jpg'].map(p => `001.cbz ${p}`));
+        await lands('Page 41 A');
     });
 
     it.each([

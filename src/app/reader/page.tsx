@@ -3,11 +3,11 @@
 import { mangaDirection } from '@/lib/manga-type';
 import { zoomedPageSize, spreadGapPx, type PageSize } from '@/lib/reader-zoom';
 import { useGuidedView } from '@/hooks/use-guided-view';
+import { useSavedPages } from '@/hooks/use-saved-pages';
 import { useState, useEffect, useCallback, useRef, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import localforage from "localforage"
 import {
   ChevronLeft, ChevronRight, X, Loader2, Maximize, Minimize, BookOpen,
   Settings as SettingsIcon, SkipBack, SkipForward, CheckCircle2,
@@ -146,8 +146,8 @@ function ReaderContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, issueId, pendingTagCount, pendingTags, toast]);
 
-  // PWA Offline Caching State
-  const [pageUrls, setPageUrls] = useState<Record<string, string>>({});
+  // The Offline button: pages saved on this device are drawn from it (use-saved-pages.ts).
+  const { savedUrls, savePages } = useSavedPages(filePath, pages);
   const [isCaching, setIsCaching] = useState(false);
   const [cacheProgress, setCacheProgress] = useState(0);
 
@@ -249,6 +249,28 @@ function ReaderContent() {
     return { 'Content-Type': 'application/json' };
   }, []);
 
+  // Every progress save goes through here. Saved pages can be read without a connection, but a save made then
+  // doesn't get through: the newest one is sent again once the browser is back online (beta.067). Before, your
+  // place stayed where the connection went until the next page turn.
+  const lastSaveRef = useRef<{ body: string, lost: boolean } | null>(null);
+  const sendProgress = useCallback(async (body: string) => {
+    const save = { body, lost: false };
+    lastSaveRef.current = save;
+    try {
+        const res = await fetch('/api/progress', { method: 'POST', headers: getAuthHeaders(), body });
+        save.lost = !res.ok;
+    } catch {
+        save.lost = true;
+    }
+  }, [getAuthHeaders]);
+  const saveProgress = useCallback((currentPage: number) =>
+    sendProgress(JSON.stringify({ filePath, currentPage, totalPages: pages.length })), [sendProgress, filePath, pages.length]);
+  useEffect(() => {
+    const sendAgain = () => { if (lastSaveRef.current?.lost) sendProgress(lastSaveRef.current.body); };
+    window.addEventListener('online', sendAgain);
+    return () => window.removeEventListener('online', sendAgain);
+  }, [sendProgress]);
+
   // Flag/unflag the page on screen (by entry NAME — the unit the Page Manager works in).
   const toggleFlagCurrentPage = () => {
     const name = pages[currentIndex];
@@ -268,12 +290,8 @@ function ReaderContent() {
   const flushProgress = useCallback(async () => {
     if (!isReadyToSync || !filePath || pages.length === 0 || syncedPageRef.current === currentIndex) return;
     syncedPageRef.current = currentIndex;
-    await fetch('/api/progress', {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ filePath, currentPage: currentIndex, totalPages: pages.length })
-    }).catch(() => {});
-  }, [isReadyToSync, filePath, pages.length, currentIndex, getAuthHeaders]);
+    await saveProgress(currentIndex);
+  }, [isReadyToSync, filePath, pages.length, currentIndex, saveProgress]);
 
   // Close intercept: pending tags save silently first (#199 round 2 — additive and non-destructive,
   // so no review step needed; a failed save toasts but never traps the user in the reader), then the
@@ -435,15 +453,11 @@ function ReaderContent() {
         // writing the page now would unfinish it (beta.061).
         if (openedFinishedRef.current && currentIndex === syncedPageRef.current) return;
         syncedPageRef.current = currentIndex;
-        fetch('/api/progress', {
-            method: 'POST',
-            headers: getAuthHeaders(),
-            body: JSON.stringify({ filePath, currentPage: currentIndex, totalPages: pages.length })
-        });
+        saveProgress(currentIndex);
     }, 1500);
 
     return () => clearTimeout(timer);
-  }, [currentIndex, pages.length, filePath, loading, isReadyToSync, getAuthHeaders]);
+  }, [currentIndex, pages.length, loading, isReadyToSync, saveProgress]);
 
   // Persist reader settings per series (debounced). Gated on prefsLoaded so the defaults/merge on
   // first load don't overwrite the user's saved prefs before they've been fetched.
@@ -466,85 +480,40 @@ function ReaderContent() {
     return 1;
   }, [pageLayout, settings.readingMode, currentIndex]);
 
-  // PWA Offline Caching & Local URL resolution
-  const loadCachedPage = useCallback(async (pageName: string) => {
-    if (!pageName || pageUrls[pageName]) return;
-    const cacheKey = `omnibus_cache_${filePath}_${pageName}`;
-    try {
-        const cachedBlob = await localforage.getItem<Blob>(cacheKey);
-        if (cachedBlob) {
-            setPageUrls(prev => ({ ...prev, [pageName]: URL.createObjectURL(cachedBlob) }));
-        }
-    } catch (e) {}
-  }, [filePath, pageUrls]);
+  // Where a page's picture comes from: this device when it's saved there, otherwise the server.
+  const livePageUrl = (pageName: string) =>
+    `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${cropMargins}`;
+  const getPageUrl = (pageName: string) => (pageName ? savedUrls[pageName] ?? livePageUrl(pageName) : "");
 
-  const getPageUrl = useCallback((pageName: string) => {
-    if (!pageName) return "";
-    if (pageUrls[pageName]) return pageUrls[pageName];
-    // Dynamic fallback to the API route with cropping setting
-    return `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${cropMargins}`;
-  }, [pageUrls, filePath, cropMargins]);
-
+  // The next three turns' pages are loaded and decoded ahead, so a turn is instant.
+  const ahead: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+      const next = currentIndex + getStep() * i;
+      ahead.push(...pages.slice(next, next + (pageLayout.includes('double') ? 2 : 1)).map(getPageUrl));
+  }
+  const preload = ahead.join('\n');
   useEffect(() => {
-      if (!pages.length || !filePath) return;
-      
-      const preloadImage = (index: number) => {
-          if (index >= pages.length) return;
-          const pageName = pages[index];
-          
-          loadCachedPage(pageName).then(() => {
-              // Preload into browser memory whether cached or live; decode ahead so the page swap is instant.
-              const img = new Image();
-              img.src = getPageUrl(pageName);
-              if ('decode' in img) img.decode().catch(() => {});
-          });
-      };
-
-      const step = getStep();
-      for (let i = 1; i <= 3; i++) {
-          preloadImage(currentIndex + (step * i));
-          if (pageLayout.includes('double')) preloadImage(currentIndex + (step * i) + 1);
+      if (!preload) return;
+      for (const url of preload.split('\n')) {
+          const img = new Image();
+          img.src = url;
+          if ('decode' in img) img.decode().catch(() => {});
       }
-  }, [currentIndex, pages, filePath, getStep, pageLayout, loadCachedPage, getPageUrl]);
+  }, [preload]);
 
   // Clear the page-load error overlay whenever the page changes or the pages reload.
   useEffect(() => { setPageLoadError(false); }, [currentIndex, pages]);
-
-  // Cleanup object URLs on unmount
-  useEffect(() => {
-      return () => {
-          Object.values(pageUrls).forEach(url => {
-              if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-          });
-      };
-  }, [pageUrls]);
 
   const handleMakeOffline = async () => {
       if (isCaching || !filePath || pages.length === 0) return;
       setIsCaching(true);
       setCacheProgress(0);
-      let downloaded = 0;
-      
-      for (const pageName of pages) {
-          const cacheKey = `omnibus_cache_${filePath}_${pageName}`;
-          try {
-              const exists = await localforage.getItem(cacheKey);
-              if (!exists) {
-                  const res = await fetch(`/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${cropMargins}`);
-                  if (res.ok) {
-                      const blob = await res.blob();
-                      await localforage.setItem(cacheKey, blob);
-                  }
-              }
-          } catch (e) {
-              console.error("Failed to cache page", pageName, e);
-          }
-          downloaded++;
-          setCacheProgress(Math.round((downloaded / pages.length) * 100));
-      }
-      
+      const missing = await savePages(livePageUrl, setCacheProgress);
       setIsCaching(false);
-      toast({ title: "Available Offline", description: "Issue has been fully downloaded to your device." });
+      // Opening an issue still asks the server for its page list, so what this gives is reading on in the open one.
+      toast(missing === 0
+          ? { title: "Saved on This Device", description: `Every page of ${issueName} is saved. Keep it open and you can read on without a connection.` }
+          : { title: "Not Every Page Was Saved", description: `${missing} of ${pages.length} pages of ${issueName} couldn't be saved. Press Offline again to try those.`, variant: "destructive" });
   };
 
   // The route is /api/progress/bookmarks; from v1.0.7-beta.004 until beta.011 the reader called
@@ -623,23 +592,11 @@ function ReaderContent() {
             setIsMarkedRead(true);
             openedFinishedRef.current = true;
             syncedPageRef.current = currentIndex; // Close mustn't overwrite the finish with the page on screen
-            fetch('/api/progress', {
-                method: 'POST',
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ filePath, currentPage: pages.length, totalPages: pages.length })
-            }).catch(() => {});
+            saveProgress(pages.length);
         }
     } else {
         // Force sync the current issue as 100% complete before moving on
-        fetch('/api/progress', {
-            method: 'POST',
-            headers: getAuthHeaders(),
-            body: JSON.stringify({
-                filePath,
-                currentPage: pages.length,
-                totalPages: pages.length
-            })
-        }).catch(() => {});
+        saveProgress(pages.length);
 
         const skipped = nextIssue.list?.skipped ?? 0;
         toast(nextIssue.list
@@ -648,7 +605,7 @@ function ReaderContent() {
         // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
         router.replace(nextIssue.href);
     }
-  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders, isMarkedRead]);
+  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, saveProgress, isMarkedRead]);
 
   const prevPage = useCallback(() => {
     if (currentIndex > 0) {
@@ -685,11 +642,7 @@ function ReaderContent() {
       setIsMarkedRead(newStatus);
       syncedPageRef.current = currentIndex; // #270: Close mustn't overwrite the mark with the page on screen
       openedFinishedRef.current = newStatus; // nor the opening save still pending from the debounce (beta.061)
-      await fetch('/api/progress', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ filePath, currentPage: newStatus ? pages.length : 0, totalPages: pages.length })
-      });
+      await saveProgress(newStatus ? pages.length : 0);
       toast({ title: newStatus ? "Marked as Read" : "Marked as Unread" });
   };
 
@@ -925,7 +878,7 @@ function ReaderContent() {
                 className="text-white hover:bg-white/20 hidden sm:flex font-bold text-xs" 
                 onClick={handleMakeOffline} 
                 disabled={isCaching}
-                title="Download issue for offline reading"
+                title="Save this issue's pages on this device, to read on without a connection"
             >
                 {isCaching ? (
                     <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> {cacheProgress}%</>

@@ -572,19 +572,20 @@ function ReaderContent() {
   }, []);
 
   const triggerPageToast = useCallback(() => {
+      if (showUI) return; // the bottom bar says it
       setShowPageToast(true);
       if (hideToastTimeout.current) clearTimeout(hideToastTimeout.current);
       hideToastTimeout.current = setTimeout(() => setShowPageToast(false), 1500);
-  }, []);
+  }, [showUI]);
 
   const nextPage = useCallback(() => {
     const step = getStep();
     if (currentIndex < pages.length - step) {
         setCurrentIndex(prev => prev + step);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (currentIndex < pages.length - 1) {
         setCurrentIndex(pages.length - 1);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (!nextIssue) {
         // Turning past the last page finishes the issue, as moving on to the next one does. A 1-page
         // file can't be finished by reaching its last page - that's the page it opens at (beta.061).
@@ -605,22 +606,34 @@ function ReaderContent() {
         // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
         router.replace(nextIssue.href);
     }
-  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, saveProgress, isMarkedRead]);
+  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, triggerPageToast, saveProgress, isMarkedRead]);
 
   const prevPage = useCallback(() => {
     if (currentIndex > 0) {
         let step = (pageLayout === 'double') ? 2 : (pageLayout === 'double-no-cover' && currentIndex === 1) ? 1 : 2;
         if (pageLayout === 'single') step = 1;
         setCurrentIndex(prev => Math.max(0, prev - step));
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     }
-  }, [currentIndex, pageLayout, showUI, triggerPageToast]);
+  }, [currentIndex, pageLayout, triggerPageToast]);
 
   // Next and back, a panel at a time while guided view is on; otherwise exactly nextPage and prevPage.
-  const { view: guidedPage, hasNext: panelsAhead, hasPrev: panelsBehind, goForward, goBack } = useGuidedView({
+  const { view: guidedPage, panel, hasNext: panelsAhead, hasPrev: panelsBehind, goForward, goBack } = useGuidedView({
       on: guided, filePath, pages, currentIndex, readingMode: settings.readingMode, wholeFirst: settings.guidedWholeFirst,
-      pictures: naturalSizes, screen: viewport, nextPage, prevPage,
+      pictures: naturalSizes, screen: viewport, nextPage, prevPage, onStep: triggerPageToast,
   });
+
+  // The top bar's button and the G key. It says so in words: on a page without panels nothing else would change.
+  const toggleGuidedView = useCallback(() => {
+      if (settings.readingMode === 'webtoon') {
+          toast({ title: "Guided View isn't available in Webtoon mode" });
+          return;
+      }
+      setSettings(s => ({ ...s, guidedView: !guided }));
+      toast(guided
+          ? { title: "Guided View Off" }
+          : { title: "Guided View On", description: "One panel at a time. A page without clear panels is shown whole." });
+  }, [guided, settings.readingMode, toast]);
 
   // The canvas doesn't scroll in guided view: how far a zoomed page was scrolled would push every panel off centre.
   useEffect(() => {
@@ -745,13 +758,15 @@ function ReaderContent() {
       if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') goBack(); else goForward(); }
       if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') goForward(); else goBack(); }
       if (e.key === 'Escape') { if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
+      // With Ctrl or Cmd it's the browser's own (find the next match); held down, it's still one press.
+      if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) toggleGuidedView();
       if (guided) return; // guided view is the zoom
       if (e.key === '=' || e.key === '+') setZoomLevel(z => Math.min(z + 10, 300));
       if (e.key === '-') setZoomLevel(z => Math.max(z - 10, 50));
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [goForward, goBack, router, settings.readingMode, guided, isFullscreen, isJumping, handleReaderClose, settingsOpen, tagDialogOpen, pageManagerOpen]);
+  }, [goForward, goBack, router, settings.readingMode, guided, toggleGuidedView, isFullscreen, isJumping, handleReaderClose, settingsOpen, tagDialogOpen, pageManagerOpen]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
       if (!isZoomed) return;
@@ -847,7 +862,7 @@ function ReaderContent() {
 
       {/* TOP BAR */}
       <div 
-        className={`absolute top-0 left-0 w-full p-4 flex justify-between items-center bg-gradient-to-b from-black/90 to-transparent transition-all duration-300 z-50 ${uiVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'}`}
+        className={`absolute top-0 left-0 w-full p-4 flex flex-wrap md:flex-nowrap justify-between items-center bg-gradient-to-b from-black/90 to-transparent transition-all duration-300 z-50 ${uiVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'}`}
         onMouseEnter={() => setHoverTop(true)} 
         onMouseLeave={() => setHoverTop(false)}
       >
@@ -867,7 +882,8 @@ function ReaderContent() {
             )}
         </div>
         
-        <div className="flex flex-col items-center text-white text-center max-w-[50%] absolute left-1/2 -translate-x-1/2">
+        {/* On a phone a long title lay over the buttons and took their taps: there it has a line of its own (beta.068). */}
+        <div className="flex flex-col items-center text-white text-center pointer-events-none order-last w-full md:order-none md:w-auto md:max-w-[50%] md:absolute md:left-1/2 md:-translate-x-1/2">
           <span className="font-bold text-sm md:text-base truncate w-full tracking-tight">{seriesName}</span>
           <span className="opacity-70 text-xs truncate w-full">{issueName}</span>
         </div>
@@ -886,6 +902,19 @@ function ReaderContent() {
                     <><CloudDownload className="w-4 h-4 mr-2" /> Offline</>
                 )}
             </Button>
+            {settings.readingMode !== 'webtoon' && (
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    className={`text-white hover:bg-white/20 ${guided ? 'text-primary' : ''}`}
+                    onClick={toggleGuidedView}
+                    aria-label="Guided View"
+                    aria-pressed={guided}
+                    title="Guided View: one panel at a time (G)"
+                >
+                    <Focus className="w-5 h-5" />
+                </Button>
+            )}
             <Button
                 variant="ghost"
                 size="icon"
@@ -1035,9 +1064,15 @@ function ReaderContent() {
       {/* TRANSIENT PAGE INDICATOR */}
       {!uiVisible && settings.readingMode !== 'webtoon' && (
           <div className={`absolute bottom-6 right-6 z-40 bg-black/80 backdrop-blur-md text-white px-3 py-1.5 rounded-full text-xs font-bold tracking-widest uppercase transition-opacity duration-300 pointer-events-none ${showPageToast ? 'opacity-100' : 'opacity-0'}`}>
-              Page {currentIndex + 1} / {pages.length}
+              Page {currentIndex + 1} / {pages.length}{panel && ` · Panel ${panel.number} / ${panel.of}`}
           </div>
       )}
+
+      {/* The same, read out while guided view is on: what changed, so a step says only the panel. */}
+      <div aria-live="polite" className="sr-only" data-testid="reader-place">
+          <p aria-atomic="true">{guided && `Page ${currentIndex + 1} of ${pages.length}`}</p>
+          <p aria-atomic="true">{panel && `Panel ${panel.number} of ${panel.of}`}</p>
+      </div>
 
       {/* BOTTOM BAR / SCRUBBER */}
       {settings.readingMode !== 'webtoon' && (
@@ -1082,11 +1117,12 @@ function ReaderContent() {
                         </form>
                     ) : (
                         <span 
-                            className="text-white text-[11px] sm:text-xs font-bold opacity-80 uppercase tracking-widest cursor-pointer hover:text-primary hover:bg-white/10 px-3 py-1 rounded transition-colors z-20"
+                            className="text-white text-[11px] sm:text-xs font-bold opacity-80 uppercase tracking-widest whitespace-nowrap cursor-pointer hover:text-primary hover:bg-white/10 px-3 py-1 rounded transition-colors z-20"
                             onClick={() => { setIsJumping(true); setJumpInput((currentIndex + 1).toString()); }}
                             title="Click to jump to page"
                         >
                             Page {currentIndex + 1} <span className="text-white/50">of</span> {pages.length}
+                            {panel && <> <span className="text-white/50">·</span> Panel {panel.number} <span className="text-white/50">of</span> {panel.of}</>}
                         </span>
                     )}
 

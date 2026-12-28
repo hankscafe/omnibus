@@ -2,6 +2,7 @@
 // v1.4.12-beta.066: guided view in the reader. One panel at a time in reading order, a page turn past the
 // page's last one, and everything about pages (progress, finishing, the next issue, bookmarks) as it was.
 // Off, the reader asks for no panels and draws and turns pages as before.
+// beta.068: the top bar's button and the G key, "Panel 2 / 5", and the rest of the issue looked at ahead of time.
 import '@testing-library/jest-dom';
 import React from 'react';
 import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
@@ -106,6 +107,24 @@ afterEach(() => vi.unstubAllGlobals());
 const settle = async (ms: number) => {
     const until = Date.now() + ms;
     do await act(async () => { await new Promise(r => setTimeout(r, 25)); }); while (Date.now() < until);
+};
+/** Holds the timers of one length until they're released. Held, not timed: a busy machine can take longer than they do. */
+const holdTimers = (length: number) => {
+    const { setTimeout: start, clearTimeout: stop } = globalThis;
+    const held = new Map<unknown, () => void>();
+    vi.stubGlobal('setTimeout', (run: () => void, ms?: number) => {
+        if (ms !== length) return start(run, ms);
+        const id = { held: true };
+        held.set(id, run);
+        return id;
+    });
+    vi.stubGlobal('clearTimeout', (id: Parameters<typeof stop>[0]) => { if (!held.delete(id)) stop(id); });
+    const release = () => act(async () => {
+        const due = [...held.values()];
+        held.clear();
+        due.forEach(run => run());
+    });
+    return { held, release };
 };
 // The page the reader is on: the first of the two in a spread.
 const img = () => screen.getAllByAltText(/^Page \d+$/)[0] as HTMLImageElement;
@@ -515,26 +534,15 @@ describe('Guided view: asking for panels (beta.066)', () => {
         await open('Page 1 A');
         await settle(200);
         asked = [];
-        // The 100 ms a page has to stay on screen are held here, not timed: a busy machine can take longer than
-        // that over one step of the slider.
-        const { setTimeout: start, clearTimeout: stop } = globalThis;
-        const held = new Map<unknown, () => void>();
-        vi.stubGlobal('setTimeout', (run: () => void, ms?: number) => {
-            if (ms !== 100) return start(run, ms);
-            const id = { held: true };
-            held.set(id, run);
-            return id;
-        });
-        vi.stubGlobal('clearTimeout', (id: Parameters<typeof stop>[0]) => { if (!held.delete(id)) stop(id); });
+        const { release } = holdTimers(100); // how long a page has to stay on screen
         for (let i = 10; i <= 40; i++) {
             fireEvent.change(slider(), { target: { value: String(i) } });
             await settle(5); // a hand on the slider, not a jump
         }
         expect(asked).toEqual([]);
-        await act(async () => held.forEach(run => run()));
-        await waitFor(() => expect(asked).toHaveLength(5));
-        await settle(50);
-        expect(asked).toEqual(['p41.jpg', 'p42.jpg', 'p40.jpg', 'p43.jpg', 'p44.jpg'].map(p => `001.cbz ${p}`));
+        await release();
+        await waitFor(() => expect(asked.length).toBeGreaterThanOrEqual(5));
+        expect(asked.slice(0, 5)).toEqual(['p41.jpg', 'p42.jpg', 'p40.jpg', 'p43.jpg', 'p44.jpg'].map(p => `001.cbz ${p}`));
         await lands('Page 41 A');
     });
 
@@ -547,7 +555,7 @@ describe('Guided view: asking for panels (beta.066)', () => {
         const real = panelsOf[file('001.cbz')];
         panelsOf[file('001.cbz')] = Object.fromEntries(Object.keys(real).map(p => [p, answer]));
         await open('Page 1 whole (size unknown)');
-        await waitFor(() => expect(asked).toHaveLength(4));
+        await waitFor(() => expect(asked.length).toBeGreaterThanOrEqual(4));
         loadAs(1600, 2400);
         await lands('Page 1 whole');
         press('ArrowRight');
@@ -625,6 +633,297 @@ describe('Guided view: the switch (beta.066)', () => {
         toggle('Guided View');
         toggle('Guided View');
         await lands('Page 1 A');
+    });
+});
+
+describe('Guided view: the button and the G key (beta.068)', () => {
+    const button = () => screen.getByRole('button', { name: 'Guided View' });
+    const openOff = async () => {
+        saved = null;
+        render(<ReaderPage />);
+        await waitFor(() => expect(page()).toBe('Page 1'));
+        await settle(1);
+    };
+
+    it('turns on and off with the button in the top bar, says so, and is saved for the series', async () => {
+        await openOff();
+        expect(button()).toHaveAttribute('aria-pressed', 'false');
+        expect(button().className).not.toContain('text-primary');
+        fireEvent.click(button());
+        await lands('Page 1 A');
+        expect(button()).toHaveAttribute('aria-pressed', 'true');
+        expect(button().className).toContain('text-primary');
+        expect(nav.toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Guided View On' }));
+        await waitFor(() => expect(prefPosts.at(-1)).toMatchObject({ seriesId: 's-1', settings: { guidedView: true } }), { timeout: 3000 });
+        fireEvent.click(button());
+        await waitFor(() => expect(seen()).toBe('not guided'));
+        expect(button()).toHaveAttribute('aria-pressed', 'false');
+        expect(nav.toast).toHaveBeenLastCalledWith({ title: 'Guided View Off' });
+        expect(nav.toast).toHaveBeenCalledTimes(2);
+    });
+
+    it('turns on and off with G, small or capital', async () => {
+        await openOff();
+        press('g');
+        await lands('Page 1 A');
+        press('G');
+        await waitFor(() => expect(seen()).toBe('not guided'));
+        await settle(1);
+        press('g');
+        await lands('Page 1 A');
+    });
+
+    it("leaves the browser's own shortcuts alone, and a held key is one press", async () => {
+        await openOff();
+        for (const held of ['ctrlKey', 'metaKey', 'altKey', 'repeat']) fireEvent.keyDown(window, { key: 'g', [held]: true });
+        await settle(20);
+        expect(seen()).toBe('not guided');
+        expect(nav.toast).not.toHaveBeenCalled();
+    });
+
+    it('takes no G meant for a dialog or the page box', async () => {
+        await openOff();
+        await openSettings();
+        press('g');
+        await closeSettings();
+        fireEvent.click(screen.getByTitle('Click to jump to page'));
+        press('g', screen.getByDisplayValue('1'));
+        await settle(20);
+        expect(seen()).toBe('not guided');
+        expect(nav.toast).not.toHaveBeenCalled();
+    });
+
+    it('has no button in Webtoon mode, where G says why nothing happens and changes nothing', async () => {
+        saved = { readingMode: 'webtoon' };
+        render(<ReaderPage />);
+        await waitFor(() => expect(screen.getAllByAltText('Page')).toHaveLength(5));
+        await settle(1);
+        expect(screen.queryByRole('button', { name: 'Guided View' })).not.toBeInTheDocument();
+        press('g');
+        expect(nav.toast).toHaveBeenCalledTimes(1);
+        expect(nav.toast).toHaveBeenCalledWith({ title: "Guided View isn't available in Webtoon mode" });
+        await openSettings();
+        expect(screen.getByRole('switch', { name: 'Guided View' })).not.toBeChecked();
+    });
+
+    it('lets a tap on a button under the title through', async () => {
+        await openOff();
+        const title = screen.getByText('Batman').parentElement!;
+        expect(title.className.split(' ')).toEqual(expect.arrayContaining(['pointer-events-none', 'w-full', 'order-last', 'md:absolute']));
+        expect(title.className.split(' ')).not.toContain('absolute');
+    });
+});
+
+describe('Guided view: which panel (beta.068)', () => {
+    const pill = () => screen.getByText(/^Page \d+ \/ \d+/);
+    const bar = () => screen.getByTitle('Click to jump to page');
+    const readOut = () => [...screen.getByTestId('reader-place').children].map(p => p.textContent);
+
+    it('shows the page and the panel for a moment at every step, and only the page for one shown whole', async () => {
+        await open('Page 1 A');
+        await settle(200);
+        expect(pill()).toHaveTextContent(/^Page 1 \/ 5 · Panel 1 \/ 3$/);
+        expect(pill().className).toContain('opacity-0');
+        press('ArrowRight');
+        await lands('Page 1 B');
+        expect(pill()).toHaveTextContent(/^Page 1 \/ 5 · Panel 2 \/ 3$/);
+        expect(pill().className).toContain('opacity-100');
+        await waitFor(() => expect(pill().className).toContain('opacity-0'), { timeout: 3000 });
+        press('ArrowLeft'); // back is a step as well
+        await lands('Page 1 A');
+        expect(pill()).toHaveTextContent(/^Page 1 \/ 5 · Panel 1 \/ 3$/);
+        expect(pill().className).toContain('opacity-100');
+        for (const where of ['Page 1 B', 'Page 1 C', 'Page 2 whole']) { press('ArrowRight'); await lands(where); }
+        expect(pill()).toHaveTextContent(/^Page 2 \/ 5$/);
+    });
+
+    it('counts in the order the page is read', async () => {
+        isManga = true;
+        await open('Page 1 B');
+        expect(pill()).toHaveTextContent('Panel 1 / 3');
+        press('ArrowLeft');
+        await lands('Page 1 A');
+        expect(pill()).toHaveTextContent('Panel 2 / 3');
+    });
+
+    it("counts panels, not the whole page shown before them", async () => {
+        saved = { guidedView: true, guidedWholeFirst: true };
+        await open('Page 1 whole');
+        await settle(200);
+        expect(pill()).toHaveTextContent(/^Page 1 \/ 5$/);
+        press('ArrowRight');
+        await lands('Page 1 A');
+        expect(pill()).toHaveTextContent('Panel 1 / 3');
+        press('ArrowRight');
+        press('ArrowRight');
+        await lands('Page 1 C');
+        expect(pill()).toHaveTextContent('Panel 3 / 3');
+    });
+
+    it('is in the bottom bar, and nothing pops up over the page while the bars are open', async () => {
+        await open('Page 1 A');
+        expect(bar()).toHaveTextContent(/^Page 1 of 5 · Panel 1 of 3$/);
+        fireEvent.click(img());
+        await settle(1);
+        press('ArrowRight');
+        await lands('Page 1 B');
+        expect(bar()).toHaveTextContent(/^Page 1 of 5 · Panel 2 of 3$/);
+        fireEvent.click(img());
+        await waitFor(() => expect(pill().className).toContain('opacity-0'));
+    });
+
+    it('is read out: the page and the panel, each when it changes', async () => {
+        await open('Page 1 A');
+        await settle(200);
+        const place = screen.getByTestId('reader-place');
+        expect(place).toHaveAttribute('aria-live', 'polite');
+        expect(place.className).toBe('sr-only');
+        const [pageLine, panelLine] = place.children;
+        expect(readOut()).toEqual(['Page 1 of 5', 'Panel 1 of 3']);
+        const spoken: string[] = [];
+        const watch = new MutationObserver(changes => changes.forEach(c => spoken.push(c.target.textContent ?? '')));
+        watch.observe(place, { subtree: true, childList: true, characterData: true });
+        press('ArrowRight');
+        await lands('Page 1 B');
+        expect(spoken).toEqual(['Panel 2 of 3']);
+        press('ArrowRight');
+        await lands('Page 1 C');
+        press('ArrowRight');
+        await lands('Page 2 whole');
+        watch.disconnect();
+        expect(readOut()).toEqual(['Page 2 of 5', '']);
+        // The same two lines throughout: a screen reader follows the ones it knows.
+        expect([...place.children]).toEqual([pageLine, panelLine]);
+    });
+
+    it('says nothing more than the page with guided view off', async () => {
+        saved = null;
+        render(<ReaderPage />);
+        await waitFor(() => expect(page()).toBe('Page 1'));
+        await settle(1);
+        press('ArrowRight');
+        await waitFor(() => expect(pill().className).toContain('opacity-100'));
+        expect(pill()).toHaveTextContent(/^Page 2 \/ 5$/);
+        expect(bar()).toHaveTextContent(/^Page 2 of 5$/);
+        expect(readOut()).toEqual(['', '']);
+    });
+});
+
+describe('Guided view: the rest of the issue is looked at ahead of time (beta.068)', () => {
+    const REST = 250;
+    const issue = (name: string, count: number, answer: PagePanelsPayload = THREE) => {
+        const pages = Array.from({ length: count }, (_, i) => `p${i + 1}.jpg`);
+        pagesOf[file(name)] = pages;
+        panelsOf[file(name)] = Object.fromEntries(pages.map(p => [p, answer]));
+    };
+    const askedPages = () => asked.map(a => Number(a.match(/p(\d+)\.jpg$/)![1]));
+    /** Lets the rests pass until there are no more. */
+    const finish = async (rest: ReturnType<typeof holdTimers>) => {
+        for (let turns = 0; turns < 40; turns++) {
+            await settle(10);
+            if (rest.held.size === 0) return;
+            await rest.release();
+        }
+        throw new Error('it never ended');
+    };
+
+    it.each(['cbz', 'epub', 'zip'])('goes on from the page on screen, then from the start, one page and one rest at a time (%s)', async (type) => {
+        issue(`001.${type}`, 12);
+        nav.params = `${url(`001.${type}`)}&page=4`;
+        const rest = holdTimers(REST);
+        await open('Page 5 A');
+        await waitFor(() => expect(rest.held.size).toBe(1));
+        expect(askedPages()).toEqual([5, 6, 4, 7, 8]);
+        await settle(50);
+        expect(askedPages()).toHaveLength(5); // it's resting
+        await rest.release();
+        await waitFor(() => expect(askedPages()).toEqual([5, 6, 4, 7, 8, 9]));
+        await finish(rest);
+        expect(askedPages()).toEqual([5, 6, 4, 7, 8, 9, 10, 11, 12, 1, 2, 3]);
+        expect(mostAtOnce).toBe(1);
+
+        // Every page is ready now, with no connection too, and none is asked about twice.
+        panelsOf[file(`001.${type}`)] = {};
+        fireEvent.change(slider(), { target: { value: '11' } });
+        await lands('Page 12 A');
+        await finish(rest);
+        expect(asked).toHaveLength(12);
+    });
+
+    it.each(['cbr', 'rar', 'cb7'])('asks only for the pages nearby in a %s, where a page can take unpacking all those before it', async (type) => {
+        issue(`001.${type}`, 12);
+        nav.params = url(`001.${type}`);
+        const rest = holdTimers(REST);
+        await open('Page 1 A');
+        await waitFor(() => expect(asked).toHaveLength(4));
+        await settle(50);
+        expect(rest.held.size).toBe(0);
+        expect(askedPages()).toEqual([1, 2, 3, 4]);
+    });
+
+    it('leaves the pages around the last place alone once the reader has moved on, an answer still on its way', async () => {
+        issue('001.cbr', 12);
+        nav.params = url('001.cbr');
+        let answer: () => void = () => {};
+        panelsOf[file('001.cbr')]['p1.jpg'] = () => new Promise(r => { answer = () => r(ok(THREE)); });
+        await open('Page 1 whole (size unknown)');
+        await waitFor(() => expect(askedPages()).toEqual([1]));
+        fireEvent.change(slider(), { target: { value: '7' } });
+        await lands('Page 8 A');
+        await act(async () => { answer(); });
+        await waitFor(() => expect(asked.length).toBeGreaterThanOrEqual(6));
+        await settle(100);
+        expect(askedPages()).toEqual([1, 8, 9, 7, 10, 11]);
+    });
+
+    it('stops at a page without an answer, and goes on past it at the next page turn', async () => {
+        issue('001.cbz', 10);
+        panelsOf[file('001.cbz')]['p6.jpg'] = () => err(500);
+        const rest = holdTimers(REST);
+        await open('Page 1 A');
+        await finish(rest);
+        expect(askedPages()).toEqual([1, 2, 3, 4, 5, 6]);
+        fireEvent.change(slider(), { target: { value: '1' } });
+        await lands('Page 2 A');
+        await waitFor(() => expect(rest.held.size).toBe(1));
+        await finish(rest);
+        expect(askedPages()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        // Near it, it's asked about again: by now the engine may be able to say.
+        panelsOf[file('001.cbz')]['p6.jpg'] = TWO;
+        fireEvent.change(slider(), { target: { value: '5' } });
+        await lands('Page 6 D');
+        await finish(rest);
+        expect(askedPages()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 6]);
+    });
+
+    it('with the engine down, asks for the pages nearby and one more, not for the whole issue', async () => {
+        issue('001.cbz', 40);
+        const pages = panelsOf[file('001.cbz')];
+        for (const p of Object.keys(pages)) pages[p] = () => err(500);
+        const rest = holdTimers(REST);
+        await open('Page 1 whole (size unknown)');
+        await waitFor(() => expect(rest.held.size).toBe(1));
+        await finish(rest);
+        expect(askedPages()).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    it.each([
+        ['the reader closes', async (view: Awaited<ReturnType<typeof open>>) => { view.unmount(); }],
+        ['guided view is turned off', async () => { press('g'); await waitFor(() => expect(seen()).toBe('not guided')); }],
+        ['the next issue opens', async (view: Awaited<ReturnType<typeof open>>) => {
+            nav.params = url('002.cbz');
+            view.rerender(<ReaderPage />);
+            await lands('Page 1 D');
+        }],
+    ])('ends when %s', async (_what, leave) => {
+        issue('001.cbz', 12);
+        issue('002.cbz', 1, TWO);
+        const rest = holdTimers(REST);
+        const view = await open('Page 1 A');
+        await waitFor(() => expect(rest.held.size).toBe(1));
+        await leave(view);
+        await finish(rest);
+        expect(asked.filter(a => a.startsWith('001.cbz'))).toHaveLength(4);
     });
 });
 

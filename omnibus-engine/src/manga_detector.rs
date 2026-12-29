@@ -67,22 +67,46 @@ fn resolve_detector_lists(kv: Vec<(String, String)>) -> (Vec<String>, Vec<String
 /// The ComicInfo `Manga` tag and the library `isManga` flag are handled by the caller before this.
 /// AniList not answering is "unknown" (v1.4.12-beta.039): logged, and the title is left a comic for now.
 pub async fn detect_manga(client: &Client, db: &sqlx::AnyPool, name: &str, publisher: &str, year: i32, manga_pubs: &[String], western_pubs: &[String]) -> bool {
+    detect_manga_within(client, db, name, publisher, year, manga_pubs, western_pubs, None).await == Detected::Manga
+}
+
+/// What the waterfall says. Undecided: AniList didn't answer, or wasn't asked - a comic for now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Detected { Manga, Comic, Undecided }
+
+/// beta.071: how many titles one library scan asks AniList about. A scan asks before it adds any new series, and
+/// the questions are ANILIST_PACE_MS apart: the first scan of 1,000 untagged folders showed nothing for half an
+/// hour. The rest are comics for now; the verdict fill (manga-verdict-fill.ts) decides the matched ones in the
+/// background, and matching a series asks about it.
+pub(crate) const SCAN_ANILIST_ASKS: i64 = 100;
+
+/// Takes one question from what is left; false when none is (None: no limit).
+fn may_ask(asks: Option<&std::sync::atomic::AtomicI64>) -> bool {
+    asks.is_none_or(|left| left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0)
+}
+
+/// detect_manga, asking AniList at most `asks` times in all when given (None: always).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn detect_manga_within(client: &Client, db: &sqlx::AnyPool, name: &str, publisher: &str, year: i32, manga_pubs: &[String], western_pubs: &[String], asks: Option<&std::sync::atomic::AtomicI64>) -> Detected {
     let pub_lower = publisher.to_lowercase();
 
     // Step 1: known manga publisher.
     if manga_pubs.iter().any(|mp| pub_lower.contains(mp.as_str())) {
         log::info!("[Manga Engine] Identified via Publisher: {}", publisher);
-        return true;
+        return Detected::Manga;
     }
 
     // Step 2: known western publisher → not manga; skip the AniList call.
     if western_pubs.iter().any(|wp| pub_lower.contains(wp.as_str())) {
         log::info!("[Manga Engine] Bypassing AniList due to Western Publisher: {}", publisher);
-        return false;
+        return Detected::Comic;
     }
 
     if name.is_empty() {
-        return false;
+        return Detected::Comic;
+    }
+    if !may_ask(asks) {
+        return Detected::Undecided;
     }
 
     // Step 3: AniList GraphQL cross-reference - for a publisher of both comics and manga, a later English
@@ -91,12 +115,12 @@ pub async fn detect_manga(client: &Client, db: &sqlx::AnyPool, name: &str, publi
     match ask_anilist_with(client, db, anilist_pacer(), ANILIST_URL, name, year, later_edition_ok).await {
         AniListAnswer::Match { country } => {
             log::info!("[Manga Engine] Identified via AniList API Match for \"{}\" ({})", name, country);
-            true
+            Detected::Manga
         }
-        AniListAnswer::NoMatch => false,
+        AniListAnswer::NoMatch => Detected::Comic,
         AniListAnswer::Unknown(why) => {
             log::warn!("[Manga Engine] AniList didn't answer for \"{}\" ({}): left as a comic for now.", name, why);
-            false
+            Detected::Undecided
         }
     }
 }
@@ -528,6 +552,36 @@ mod tests {
         assert_eq!(ask_anilist(&client, db, &pacer, &url, "Berserk Deluxe Edition", 1990).await, AniListAnswer::Match { country: "JP".into() });
         assert_eq!(ask_anilist(&client, db, &pacer, &url, "Berserk", 2003).await, AniListAnswer::NoMatch, "the English edition's year still fails the window");
         assert_eq!(ask_anilist(&client, db, &pacer, &url, "!!!", 2003).await, AniListAnswer::NoMatch, "nothing to ask");
+    }
+
+    // beta.071: a library scan asks AniList about so many titles; the rest are undecided, not "comics". AniList is
+    // paused here, so a question that is asked is answered without the network.
+    #[tokio::test]
+    async fn a_scan_stops_asking_anilist_at_its_limit() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let db = crate::service_pause::tests::scratch_with_settings().await;
+        let end = now_ms() + 10 * MINUTE_MS;
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ($1, $2)"#).bind(ANILIST_PAUSE_KEY)
+            .bind(format!(r#"{{"blockedUntil":{end},"reason":"rate_limited","since":1,"strikes":1,"updatedAt":1}}"#)).execute(&db.pool).await.unwrap();
+        let client = reqwest::Client::new();
+        let (manga, western) = (vec!["viz".to_string()], vec!["dc comics".to_string()]);
+        let two = AtomicI64::new(2);
+        assert_eq!([may_ask(Some(&two)), may_ask(Some(&two)), may_ask(Some(&two)), may_ask(Some(&two)), may_ask(None)], [true, true, false, false, true]);
+        let asks = AtomicI64::new(1);
+        let detect = |name: &'static str, publisher: &'static str| detect_manga_within(&client, &db.pool, name, publisher, 2000, &manga, &western, Some(&asks));
+
+        // A publisher that says it, or no title at all, is no question.
+        assert_eq!(detect("Naruto", "VIZ Media").await, Detected::Manga);
+        assert_eq!(detect("Batman", "DC Comics").await, Detected::Comic);
+        assert_eq!(detect("", "Other").await, Detected::Comic);
+        assert_eq!(asks.load(Ordering::Relaxed), 1);
+        // The one question (no answer: undecided), then none.
+        assert_eq!(detect("Some Title", "Other").await, Detected::Undecided);
+        assert_eq!(asks.load(Ordering::Relaxed), 0);
+        assert_eq!(detect("Another Title", "Other").await, Detected::Undecided);
+        // Everyone else asks as before, and takes undecided for a comic.
+        assert!(!detect_manga(&client, &db.pool, "Some Title", "Other", 2000, &manga, &western).await);
+        assert!(detect_manga(&client, &db.pool, "Naruto", "VIZ Media", 2000, &manga, &western).await);
     }
 
     #[tokio::test]

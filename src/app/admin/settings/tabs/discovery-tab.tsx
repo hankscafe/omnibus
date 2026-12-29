@@ -110,7 +110,7 @@ export function DiscoveryTab({ s }: { s: SettingsBag }) {
                             <div className="flex items-center justify-between pt-3 border-t border-border">
                                 <div className="space-y-0.5 pr-4">
                                     <Label htmlFor="manga-metadata-toggle" className="text-foreground font-semibold">Manga details from MangaUpdates</Label>
-                                    <p className="text-[10px] text-muted-foreground">Links each manga series to its MangaUpdates entry in the background (one request a second) for its alternate titles, type, creators and English publishers. ComicVine or Metron stay the series&apos; source; comics are never looked up.</p>
+                                    <p className="text-[10px] text-muted-foreground">Links each manga series to its MangaUpdates entry in the background (one request a second) for its alternate titles, type, creators and English publishers. ComicVine or Metron stay the series&apos; source. A title that neither its publisher nor AniList places is searched there once too, to tell manga from comics. When off, nothing is asked in the background.</p>
                                 </div>
                                 <Switch
                                     id="manga-metadata-toggle"

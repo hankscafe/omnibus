@@ -382,6 +382,28 @@ mod scan_lock_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // beta.071: a scan that runs longer than its lock lasts keeps the lock fresh, so a second one of the same
+    // library isn't started beside it. The scan here ages its own lock past the ten minutes, then goes on.
+    #[tokio::test]
+    async fn a_long_scan_keeps_its_lock_fresh() {
+        let (db, base) = scan_db("long").await;
+        let scanning = db.clone();
+        let long_scan = async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "JobLock" SET "lockedAt" = {} - 660000"#, scanning.now_expr()))).execute(&scanning.pool).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            Ok(())
+        };
+        let first = { let db = db.clone(); tokio::spawn(async move { run_locked_scan_refreshing(&db, LOCK, "/comics", long_scan, std::time::Duration::from_millis(100)).await }) };
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let ran = Arc::new(AtomicBool::new(false));
+        assert_eq!(run_locked_scan(&db, LOCK, "/comics", flagging_scan(ran.clone())).await, ScanRun::Skipped);
+        assert!(!ran.load(Ordering::SeqCst), "the second scan never starts");
+        assert_eq!(first.await.unwrap(), ScanRun::Finished);
+        assert_eq!(locks(&db).await, 0, "and the lock is let go at the end");
+        assert!(SCAN_LOCK_REFRESH.as_secs() * 3 < 600, "refreshed well before the ten minutes are over");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // #283: a scan lock left by the previous engine process is cleared at start-up; other locks stay.
     #[tokio::test]
     async fn engine_start_clears_only_library_scan_locks() {
@@ -1751,16 +1773,29 @@ async fn clear_stale_scan_locks(db: &db::Db) -> u64 {
     }
 }
 
+/// How often a running scan says it still runs: well under the ten minutes its lock lasts (beta.071). The lock
+/// was written once, so any scan longer than that had a second one of the same library start beside it, and
+/// both added the same new series.
+const SCAN_LOCK_REFRESH: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Runs one library scan under its per-library JobLock and always lets go of the lock afterwards,
 /// a panic included (#278).
 async fn run_locked_scan<F>(db: &db::Db, lock_id: &str, library_path: &str, scan: F) -> ScanRun
 where
     F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    run_locked_scan_refreshing(db, lock_id, library_path, scan, SCAN_LOCK_REFRESH).await
+}
+
+async fn run_locked_scan_refreshing<F>(db: &db::Db, lock_id: &str, library_path: &str, scan: F, refresh: std::time::Duration) -> ScanRun
+where
+    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     // Concurrency lock (parity with the pristine Node JobLock): refuse to start a second scan of the
     // SAME library while one is active, so overlapping scheduled+manual triggers can't race two
     // inserts of the same issue. Per-library so different libraries still scan concurrently. A stale
-    // lock (>10 min, e.g. from an engine that died mid-scan) is atomically taken over.
+    // lock (>10 min, e.g. from an engine that died mid-scan) is atomically taken over; a running scan
+    // keeps its own fresh.
     match sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"INSERT INTO "JobLock" (id, "lockedAt") VALUES ($1, {now})
            ON CONFLICT (id) DO UPDATE SET "lockedAt" = {now}
@@ -1783,7 +1818,17 @@ where
     let start_time = std::time::Instant::now();
     // The scan runs as its own task, so a panic inside it (#278: a str slice cut inside "á") comes
     // back here as a JoinError instead of unwinding past the lock release below.
-    let outcome = match tokio::spawn(scan).await {
+    let mut running = tokio::spawn(scan);
+    let joined = loop {
+        tokio::select! {
+            joined = &mut running => break joined,
+            _ = tokio::time::sleep(refresh) => {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(r#"UPDATE "JobLock" SET "lockedAt" = {} WHERE id = $1"#, db.now_expr())))
+                    .bind(lock_id).execute(&db.pool).await;
+            }
+        }
+    };
+    let outcome = match joined {
         Ok(Ok(())) => ScanRun::Finished,
         Ok(Err(e)) => {
             log::error!("❌ Library scan failed: {:?}", e);

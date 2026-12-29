@@ -579,6 +579,9 @@ function ReaderContent() {
   }, [showUI]);
 
   const nextPage = useCallback(() => {
+    // beta.071: an issue still opening, or one that couldn't be opened, has no page to turn. It counted as
+    // past its last one, so the key (or a tap) marked the issue read.
+    if (pages.length === 0) return;
     const step = getStep();
     if (currentIndex < pages.length - step) {
         setCurrentIndex(prev => prev + step);
@@ -596,7 +599,10 @@ function ReaderContent() {
             saveProgress(pages.length);
         }
     } else {
-        // Force sync the current issue as 100% complete before moving on
+        // Force sync the current issue as 100% complete before moving on - and nothing after it writes the page
+        // on screen over that, as above (beta.071).
+        openedFinishedRef.current = true;
+        syncedPageRef.current = currentIndex;
         saveProgress(pages.length);
 
         const skipped = nextIssue.list?.skipped ?? 0;

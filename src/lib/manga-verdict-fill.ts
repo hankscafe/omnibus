@@ -9,6 +9,7 @@
 //      English edition only with its English publisher → MANGA with its type;
 //   3. else neither knows it → COMIC ("on neither AniList nor MangaUpdates"): Western comics from publishers on
 //      no list end here. An admin's mark corrects a miss.
+// With Settings → Discovery "Manga details from MangaUpdates" off, step 2 is skipped (beta.071): AniList decides.
 // Only the verdict is kept (AniList's terms forbid storing its data). Never an admin's row, never a library
 // series' flag (the existing library is reviewed by the admin, beta.047). The title, year and publisher come
 // from the library series with that id, or the Discover / For You item that showed it; a volume found in
@@ -21,7 +22,7 @@ import { Logger } from './logger';
 import { getErrorMessage } from './utils/error';
 import { askAniList } from './anilist-manga';
 import { getMangaUpdatesSeries, searchMangaUpdates } from './mangaupdates';
-import { confirmLink, pickMangaUpdatesHit } from './manga-link';
+import { confirmLink, mangaMetadataEnabled, pickMangaUpdatesHit } from './manga-link';
 import { mangaTypeFromCountry } from './manga-type';
 import { recordMangaVerdict, type MangaVerdictInput } from './manga-verdict';
 import { DEFAULT_MIXED_PUBLISHERS } from './utils/default-publishers';
@@ -79,13 +80,15 @@ async function factsByKey(keys: { metadataSource: string; volumeId: string }[]):
     return out;
 }
 
-/** What AniList, then MangaUpdates, say about one volume - or null when either didn't answer (try later). */
-export async function decideUnknown(facts: VerdictFacts, deps: VerdictFillDeps = {}): Promise<MangaVerdictInput | null> {
+/** What AniList, then MangaUpdates (unless it is turned off), say about one volume - or null when either didn't
+ *  answer (try later). */
+export async function decideUnknown(facts: VerdictFacts, deps: VerdictFillDeps = {}, askMangaUpdates = true): Promise<MangaVerdictInput | null> {
     const aniList = await (deps.aniList ?? askAniList)(facts.name, facts.year ?? 0, fetch, { laterEditionOk: !!facts.laterEditionOk });
     if (!aniList.ok) return null;
     if (aniList.match) {
         return { verdict: 'MANGA', source: 'ANILIST', mangaType: mangaTypeFromCountry(aniList.match.country), evidence: `AniList${aniList.match.id ? ` ${aniList.match.id}` : ''} (${aniList.match.country})` };
     }
+    if (!askMangaUpdates) return { verdict: 'COMIC', source: 'ANILIST', evidence: 'not on AniList (MangaUpdates is turned off)' };
     const found = await (deps.search ?? searchMangaUpdates)(facts.name);
     if (!found.ok) return null;
     const pick = pickMangaUpdatesHit(found.value, facts);
@@ -138,6 +141,7 @@ export async function runMangaVerdictFillChunk(deps: VerdictFillDeps = {}): Prom
         f.laterEditionOk = !!p && mixed.some(m => p.includes(m));
     }
 
+    const askMangaUpdates = await mangaMetadataEnabled();
     let decided = 0, asked = 0;
     for (const row of rows) {
         if (asked >= VERDICT_FILL_PER_CHUNK || used >= DAILY_CAP) break;
@@ -151,7 +155,7 @@ export async function runMangaVerdictFillChunk(deps: VerdictFillDeps = {}): Prom
         used++;
         let answer: MangaVerdictInput | null;
         try {
-            answer = await decideUnknown(f, deps);
+            answer = await decideUnknown(f, deps, askMangaUpdates);
         } catch (e) {
             Logger.log(`[Manga Verdict] Couldn't decide ${f.name}: ${getErrorMessage(e)}`, 'warn');
             answer = null;

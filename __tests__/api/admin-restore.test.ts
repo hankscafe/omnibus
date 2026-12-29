@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
         downloadClient: { upsert: vi.fn() },
         series: { upsert: vi.fn() },
         issue: { upsert: vi.fn() },
-        attachedVolume: { upsert: vi.fn() },
+        attachedVolume: { upsert: vi.fn(), findMany: vi.fn(async (): Promise<{ id: string }[]> => []) },
         mangaVerdict: { upsert: vi.fn() },
         seriesFollow: { upsert: vi.fn() },
     },
@@ -156,6 +156,39 @@ describe('Backup restore: the folders it brings back', () => {
         });
 
         expect((await res.json()).warnings).toEqual([expect.stringMatching(/^1 series folder points outside/)]);
+    });
+
+    // beta.071: backups made before v1.4.12 have the issues of attached volumes, not the volumes. The issue's link is a
+    // real foreign key: the first one failed the whole restore on a fresh server.
+    describe('issues of attached volumes', () => {
+        const issues = [
+            { id: 'i1', number: '1', filePath: null, attachedVolumeId: 'gone' },
+            { id: 'i2', number: '2', filePath: null, attachedVolumeId: 'here' },
+            { id: 'i3', number: '3', filePath: null, attachedVolumeId: null },
+            { id: 'i4', number: '4', filePath: null },
+        ];
+        const links = () => Object.fromEntries(mocks.tx.issue.upsert.mock.calls.map(([a]) => [a.where.id, a.create.attachedVolumeId]));
+
+        it("restores one whose volume is nowhere without it, and says so", async () => {
+            mocks.tx.issue.upsert.mockClear();
+            mocks.tx.attachedVolume.findMany.mockResolvedValueOnce([{ id: 'here' }]);
+            const res = await restore({ issues });
+            expect(res.status).toBe(200);
+            expect(mocks.tx.attachedVolume.findMany).toHaveBeenLastCalledWith({ where: { id: { in: ['gone', 'here'] } }, select: { id: true } });
+            expect(links()).toEqual({ i1: null, i2: 'here', i3: null, i4: undefined });
+            expect(mocks.tx.issue.upsert.mock.calls[0][0].update).toMatchObject({ attachedVolumeId: null });
+            expect((await res.json()).warnings).toEqual([expect.stringMatching(/^1 issue belongs to an attached annual volume or collected edition that isn't in this backup .*It is restored in the series itself/)]);
+        });
+
+        it("asks after the backup's own volumes are in, and keeps every link when they are", async () => {
+            mocks.tx.issue.upsert.mockClear();
+            const restored: string[] = [];
+            mocks.tx.attachedVolume.upsert.mockImplementation(async (a: { create: { id: string } }) => { restored.push(a.create.id); });
+            mocks.tx.attachedVolume.findMany.mockImplementationOnce(async () => restored.map(id => ({ id })));
+            const res = await restore({ attachedVolumes: [{ id: 'gone' }, { id: 'here' }], issues });
+            expect(links()).toEqual({ i1: 'gone', i2: 'here', i3: null, i4: undefined });
+            expect((await res.json()).warnings).toEqual([]);
+        });
     });
 
     it('counts nothing when the backup has no libraries to compare with', async () => {

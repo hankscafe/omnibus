@@ -449,6 +449,7 @@ pub(crate) fn find_annual_token(s: &str) -> Option<(usize, usize)> {
 /// "Annual N"-shaped `<Number>`, or the filename token — the FILENAME is consulted for the flag
 /// even when ComicInfo supplies the number, because Mylar-style names carry the token while their
 /// ComicInfo often doesn't.
+#[cfg(test)]
 fn issue_descriptor_for_file(
     info: Option<&ScanComicInfo>,
     file_name: &str,
@@ -465,6 +466,18 @@ fn descriptor_for_file(
     series_hint: Option<&str>,
     manga: bool,
 ) -> (String, bool) {
+    let (number, annual) = stated_descriptor_for_file(info, file_name, series_hint, manga);
+    (number.unwrap_or_else(|| "1".to_string()), annual)
+}
+
+/// beta.071: the same, None when neither the ComicInfo nor the file's name has a number - filed as #1, which is
+/// a guess an answer about "the same issue" must not rest on.
+fn stated_descriptor_for_file(
+    info: Option<&ScanComicInfo>,
+    file_name: &str,
+    series_hint: Option<&str>,
+    manga: bool,
+) -> (Option<String>, bool) {
     let format_annual = info
         .and_then(|i| i.format.as_deref())
         .map(|f| find_annual_token(f).is_some())
@@ -483,15 +496,15 @@ fn descriptor_for_file(
                 } else {
                     rest.to_string()
                 };
-                return (n, true);
+                return (Some(n), true);
             }
         }
         if let Some(caps) = comicinfo_number_re().captures(num) {
-            return (format!("{}{}", &caps[1], &caps[2]), format_annual || filename_annual);
+            return (Some(format!("{}{}", &caps[1], &caps[2])), format_annual || filename_annual);
         }
-        return (num.to_string(), format_annual || filename_annual);
+        return (Some(num.to_string()), format_annual || filename_annual);
     }
-    let (number, filename_annual) = descriptor_from_filename(file_name, series_hint, manga);
+    let (number, filename_annual) = stated_descriptor_from_filename(file_name, series_hint, manga);
     (number, filename_annual || format_annual)
 }
 
@@ -1293,7 +1306,7 @@ fn derive_meta(info: &ScanComicInfo) -> DerivedMeta {
 
 /// Offline evidence for a single orphan. As in the scanner, embedded volume ids take
 /// precedence over the folder sidecar. Issue ids alone do not identify a volume.
-pub(crate) fn orphan_evidence(file: &Path) -> (Vec<(&'static str, String)>, String, bool) {
+pub(crate) fn orphan_evidence(file: &Path) -> OrphanEvidence {
     let info = parse_comic_info(file);
     let mut volumes = Vec::new();
     if let Some(meta) = info.as_ref().map(derive_meta) {
@@ -1304,10 +1317,25 @@ pub(crate) fn orphan_evidence(file: &Path) -> (Vec<(&'static str, String)>, Stri
         volumes.extend(file.parent().and_then(read_series_json).and_then(|sj| sj.comicid)
             .map(|id| ("COMICVINE", id.to_string())));
     }
-    let filename = file.file_name().unwrap_or_default().to_string_lossy();
-    let hint = info.as_ref().and_then(|i| i.series.as_deref());
-    let (number, annual) = issue_descriptor_for_file(info.as_ref(), &filename, hint);
-    (volumes, number, annual)
+    OrphanEvidence { volumes, info, file_name: file.file_name().unwrap_or_default().to_string_lossy().to_string() }
+}
+
+pub(crate) struct OrphanEvidence {
+    /// The volumes the file names, each with its provider.
+    pub(crate) volumes: Vec<(&'static str, String)>,
+    info: Option<ScanComicInfo>,
+    file_name: String,
+}
+
+impl OrphanEvidence {
+    /// The file's number in the series that owns it, and whether it is an annual: read as a scan reads that
+    /// series' files, with its name and its manga flag (beta.071 - a title's own digits were taken for the
+    /// number, and a manga volume for its first chapter). None: the file names no number.
+    pub(crate) fn number(&self, owner: &str, manga: bool) -> (Option<String>, bool) {
+        let tagged = self.info.as_ref().and_then(|i| i.series.as_deref());
+        let hint = [Some(owner), tagged].into_iter().flatten().find(|name| strip_series_prefix(&self.file_name, name).is_some());
+        stated_descriptor_for_file(self.info.as_ref(), &self.file_name, hint, manga)
+    }
 }
 
 /// Offline sanity for embedded issue ids (issue #194 (c2)): within one folder, the same provider
@@ -1539,6 +1567,12 @@ pub(crate) fn issue_descriptor_from_filename(file_name: &str, series_hint: Optio
 /// chapter. Without it, every rule is today's. Parity twin: issue-parser.ts describeIssueFromFilename
 /// (with `{ manga: true }`), checked against the same table (tests/fixtures/manga_issue_parity.json).
 fn descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: bool) -> (String, bool) {
+    let (number, annual) = stated_descriptor_from_filename(file_name, series_hint, manga);
+    (number.unwrap_or_else(|| "1".to_string()), annual)
+}
+
+/// The same rules, None when the name has no number (beta.071).
+fn stated_descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: bool) -> (Option<String>, bool) {
     // Issue #200: "#½" must parse as "#0.5" instead of falling through every digit rule to the
     // "1" default. Normalized once here (idempotent through the recursive hint call below).
     let normalized = crate::metadata::normalize_fraction_numbers(file_name);
@@ -1556,9 +1590,9 @@ fn descriptor_from_filename(file_name: &str, series_hint: Option<&str>, manga: b
         if let Some(rest) = strip_series_prefix(file_name, series) {
             if rest != file_name {
                 if rest.bytes().any(|b| b.is_ascii_digit()) || find_annual_token(&rest).is_some() {
-                    return descriptor_from_filename(&rest, None, manga);
+                    return stated_descriptor_from_filename(&rest, None, manga);
                 }
-                return ("1".to_string(), false);
+                return (None, false);
             }
         }
     }
@@ -1652,7 +1686,7 @@ fn manga_number(clean: &str) -> Option<String> {
     }
 }
 
-fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (String, bool) {
+fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Option<String>, bool) {
     static RE_BRACKET: OnceLock<Regex> = OnceLock::new();
     static RE_CROSSREF: OnceLock<Regex> = OnceLock::new();
     static RE_CROSSREF_KEEP: OnceLock<Regex> = OnceLock::new();
@@ -1733,7 +1767,7 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
     let clean = if let Some((start, end)) = find_annual_token(&clean) {
         is_annual = true;
         if let Some(caps) = re_annual_adj.captures(&clean[end..]) {
-            return (strip_leading_zeros(&caps[1]), true);
+            return (Some(strip_leading_zeros(&caps[1])), true);
         }
         format!("{} {}", &clean[..start], &clean[end..])
     } else {
@@ -1742,7 +1776,7 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
 
     // 4. HIGHEST PRIORITY: explicit negative marker.
     if let Some(caps) = re_negative.captures(&clean) {
-        return (format!("-{}", strip_leading_zeros(&caps[1])), is_annual);
+        return (Some(format!("-{}", strip_leading_zeros(&caps[1]))), is_annual);
     }
 
     // 5. Explicit issue marker (#, "issue", "chapter"). The "issue"/"ch" tokens must not be glued
@@ -1758,11 +1792,11 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
         if !starts_with_hash && m0.start() > 0 && bytes[m0.start() - 1].is_ascii_alphabetic() {
             continue;
         }
-        return (strip_leading_zeros(&caps[1]), is_annual);
+        return (Some(strip_leading_zeros(&caps[1])), is_annual);
     }
     if manga {
         if let Some(number) = manga_number(&clean) {
-            return (number, is_annual);
+            return (Some(number), is_annual);
         }
     }
 
@@ -1830,7 +1864,7 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
         if caps[1].parse::<f64>().is_ok_and(|value| (1900.0..=2099.0).contains(&value)) {
             continue;
         }
-        return (strip_leading_zeros(&caps[1]), is_annual);
+        return (Some(strip_leading_zeros(&caps[1])), is_annual);
     }
 
     // 7. SECONDARY PRIORITY: bare numbers — scan in REVERSE and skip 4-digit years. Negative signs
@@ -1852,14 +1886,14 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str, manga: bool) -> (Str
                 continue; // looks like a year, not an issue number
             }
         }
-        return (stripped, is_annual);
+        return (Some(stripped), is_annual);
     }
 
     // 8. TERTIARY PRIORITY: the volume number.
     if let Some(v) = volume_num {
-        return (v, is_annual);
+        return (Some(v), is_annual);
     }
-    ("1".to_string(), is_annual)
+    (None, is_annual)
 }
 
 fn trailing_year_re() -> &'static Regex {
@@ -2497,8 +2531,12 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         year: i32,
         publisher: String,
         is_manga: bool,
+        /// AniList hasn't said: a comic for now (beta.071).
+        undecided: bool,
     }
 
+    // beta.071: the AniList questions this scan may still ask.
+    let anilist_asks = Arc::new(std::sync::atomic::AtomicI64::new(crate::manga_detector::SCAN_ANILIST_ASKS));
     // Publisher lists are read-only and shared across all folder tasks.
     let manga_pubs = Arc::new(manga_pubs);
     let western_pubs = Arc::new(western_pubs);
@@ -2511,6 +2549,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         let pool = db.pool.clone();
         let manga_pubs = manga_pubs.clone();
         let western_pubs = western_pubs.clone();
+        let anilist_asks = anilist_asks.clone();
         folder_parse_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
 
@@ -2533,22 +2572,27 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             // the sequential insert loop below — otherwise the AniList HTTP call (10s timeout, 3rd tier)
             // serialized across every unknown-publisher folder during a large first scan.
             let comicinfo_manga = first_info.map(derive_meta).map(|d| d.is_manga).unwrap_or(false);
-            let is_manga = if comicinfo_manga || lib_is_manga {
-                true
+            use crate::manga_detector::Detected;
+            let detected = if comicinfo_manga || lib_is_manga {
+                Detected::Manga
             } else {
-                crate::manga_detector::detect_manga(&client, &pool, &clean_name, &publisher, year, &manga_pubs, &western_pubs).await
+                crate::manga_detector::detect_manga_within(&client, &pool, &clean_name, &publisher, year, &manga_pubs, &western_pubs, Some(&anilist_asks)).await
             };
 
-            ParsedFolder { folder_path, files, infos, sj, clean_name, year, publisher, is_manga }
+            ParsedFolder { folder_path, files, infos, sj, clean_name, year, publisher, is_manga: detected == Detected::Manga, undecided: detected == Detected::Undecided }
         });
     }
     let mut parsed_folders: Vec<ParsedFolder> = Vec::new();
     while let Some(res) = folder_parse_set.join_next().await {
         if let Ok(t) = res { parsed_folders.push(t); }
     }
+    let undecided_count = parsed_folders.iter().filter(|p| p.undecided).count();
+    if undecided_count > 0 {
+        log::info!("[Manga Engine] {} new series are comics for now: AniList didn't answer, or this scan had asked its {} questions. Those with a provider match are asked about in the background, the others when they are matched.", undecided_count, crate::manga_detector::SCAN_ANILIST_ASKS);
+    }
 
     for pf in parsed_folders {
-        let ParsedFolder { folder_path, files, infos, sj, clean_name, year, publisher, is_manga } = pf;
+        let ParsedFolder { folder_path, files, infos, sj, clean_name, year, publisher, is_manga, undecided } = pf;
 
         log::debug!("[Scanner Debug] Indexing new folder ({} archives): {}", files.len(), folder_path);
 
@@ -2866,6 +2910,10 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 series_inserted += 1;
                 issues_inserted += folder_issue_count;
                 log::info!("[Scan] Found and indexed new series: {} with {} issues.", clean_name, folder_issue_count);
+                if undecided && match_state == "MATCHED" {
+                    let unknown = crate::manga_verdict::Classified { verdict: "UNKNOWN", source: "ANILIST".into() };
+                    crate::manga_verdict::keep_verdict(&db, &metadata_source, &series_meta_id, &unknown, "AniList didn't answer, or wasn't asked, during a library scan").await;
+                }
             }
             Err(e) => {
                 log::error!("[Scanner Debug] Commit failed for folder {} — its series/issues will index on the next scan: {:?}", folder_path, e);
@@ -5321,6 +5369,57 @@ mod tests {
         assert!(ids.iter().all(|id| id.as_deref() != Some("4242")), "one id under #21 and #22 is the #194 mistag: neither row trusts it: {ids:?}");
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // beta.071: a title AniList didn't answer for (it is paused here) comes in as a comic, and one with a
+    // provider match is kept as undecided for the background job. A Western publisher's is decided.
+    #[tokio::test]
+    async fn a_scan_keeps_the_titles_anilist_did_not_decide() {
+        use std::io::Write as _;
+        let (base, db) = manga_scan_fixture("undecided", false).await;
+        sqlx::query(r#"CREATE TABLE "MangaVerdict" (id TEXT PRIMARY KEY, "metadataSource" TEXT NOT NULL, "volumeId" TEXT NOT NULL, verdict TEXT NOT NULL, source TEXT NOT NULL, "mangaType" TEXT, evidence TEXT, "checkedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE("metadataSource", "volumeId"))"#)
+            .execute(&db.pool).await.unwrap();
+        let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 600_000;
+        sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('lookup_pause_anilist', $1)"#)
+            .bind(format!(r#"{{"blockedUntil":{end},"reason":"rate_limited","since":1,"strikes":1,"updatedAt":1}}"#)).execute(&db.pool).await.unwrap();
+        for (name, publisher, tag) in [
+            ("Unplaced", "Nobody Knows Press", "<ComicVineVolumeId>71</ComicVineVolumeId>"),
+            ("Swamp Thing", "DC Comics", "<ComicVineVolumeId>72</ComicVineVolumeId>"),
+            ("Untagged", "Nobody Knows Press", ""),
+        ] {
+            let dir = base.join(publisher).join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut zw = zip::ZipWriter::new(File::create(dir.join(format!("{name} 001.cbz"))).unwrap());
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(format!("<ComicInfo><Series>{name}</Series><Publisher>{publisher}</Publisher>{tag}</ComicInfo>").as_bytes()).unwrap();
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+        }
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+        let series: Vec<(String, i64)> = sqlx::query_as(r#"SELECT name, CAST("isManga" AS INTEGER) FROM "Series" ORDER BY name"#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(series, [("Swamp Thing".to_string(), 0), ("Unplaced".to_string(), 0), ("Untagged".to_string(), 0)]);
+        let kept: Vec<(String, String, String, String)> = sqlx::query_as(r#"SELECT "metadataSource", "volumeId", verdict, source FROM "MangaVerdict""#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(kept, [("COMICVINE".to_string(), "71".to_string(), "UNKNOWN".to_string(), "ANILIST".to_string())]);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // beta.071: a number the file doesn't name is no number - the scan's #1 is only where it is filed.
+    #[test]
+    fn a_file_without_a_number_says_so() {
+        let stated = |info: Option<&ScanComicInfo>, f: &str, hint: Option<&str>, manga: bool| stated_descriptor_for_file(info, f, hint, manga);
+        assert_eq!(stated(None, "Nova.cbz", None, false), (None, false));
+        assert_eq!(stated(None, "Nova.cbz", Some("Nova"), false), (None, false));
+        assert_eq!(stated(None, "Nova (2013).cbz", Some("Nova"), false), (None, false));
+        assert_eq!(stated(None, "Kaiju No. 8 (2020).cbz", Some("Kaiju No. 8"), true), (None, false));
+        assert_eq!(stated(None, "Superman 2021 Annual.cbz", None, false), (None, true));
+        assert_eq!(stated(None, "Nova 001.cbz", None, false), (Some("1".to_string()), false));
+        assert_eq!(stated(None, "Nova Vol. 1.cbz", None, false), (Some("1".to_string()), false));
+        assert_eq!(stated(Some(&ScanComicInfo { number: Some("1".into()), ..Default::default() }), "Nova.cbz", None, false), (Some("1".to_string()), false));
+        // Filed as before.
+        assert_eq!(descriptor_for_file(None, "Nova.cbz", None, false), ("1".to_string(), false));
+        assert_eq!(descriptor_for_file(None, "Superman 2021 Annual.cbz", None, false), ("1".to_string(), true));
     }
 
     // beta.037: a new folder of chapter files in a manga library used to collapse onto #1 (a bare "c"

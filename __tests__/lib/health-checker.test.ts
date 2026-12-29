@@ -462,6 +462,12 @@ describe('System Health & Diagnostics', () => {
             expect(result.status).toBe('DEGRADED');
         });
 
+        it('leaves out a request held for a paused service: it is tried again on its own (beta.070)', async () => {
+            routeRequestsByStatus({});
+            await runSystemHealthCheck();
+            expect(mocks.findManyRequests).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ status: 'STALLED', heldFor: null, retryCount: { gte: 3 } }) }));
+        });
+
         it('does NOT flag AWAITING_RELEASE items — reports them as informational ok', async () => {
             routeRequestsByStatus({ AWAITING_RELEASE: [{ id: 'r2', activeDownloadName: 'The Dogsitter #1' }] });
             const result = await runSystemHealthCheck();

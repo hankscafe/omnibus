@@ -15,6 +15,7 @@ import { issueNumberOf } from '@/lib/request-dedupe';
 import { laneLabel } from '@/lib/request-lane';
 import { requestIsManga } from '@/lib/request-manga';
 import { getErrorMessage } from '@/lib/utils/error';
+import { COMIC_EXT_REGEX } from '@/lib/utils/formats';
 
 const MAX_RETRIES = 3;
 
@@ -47,6 +48,18 @@ async function laneSearchName(seriesName: string, req: RequeueableRequest, numbe
     return lane.isAnnual ? `${seriesName} Annual #${number}` : `${seriesName} #${number}`;
 }
 
+/** Request.failedLinks with these added: the links and release titles a later search skips. A direct download is
+ *  named "<release title>.cbz", so the name goes in without its extension too (beta.070): with it, it never was the
+ *  title the search compares, and GetComics' same release came back. */
+export function blockedReleases(failedLinks: string | null | undefined, ...entries: (string | null | undefined)[]): string {
+    let failed: string[] = [];
+    try { failed = JSON.parse(failedLinks || '[]'); } catch { /* start a fresh list */ }
+    for (const entry of entries.flatMap(e => [e, e && !e.startsWith('http') ? e.replace(COMIC_EXT_REGEX, '') : null])) {
+        if (entry && !failed.includes(entry)) failed.push(entry);
+    }
+    return JSON.stringify(failed);
+}
+
 export async function requeueWithNextRelease(
     req: RequeueableRequest,
     blocked: { title?: string | null },
@@ -63,13 +76,6 @@ export async function requeueWithNextRelease(
         return 'stalled';
     }
 
-    let failed: string[] = [];
-    try { failed = JSON.parse(req.failedLinks || '[]'); } catch { /* start a fresh list */ }
-    // Block BOTH the specific hash/url and the exact release title.
-    for (const entry of [req.downloadLink, blocked.title]) {
-        if (entry && !failed.includes(entry)) failed.push(entry);
-    }
-
     // An admin's ask is a fresh start (as Retry is), not one more failed try.
     const retryCount = opts.byAdmin ? 0 : (req.retryCount || 0) + 1;
     await prisma.request.update({
@@ -78,7 +84,8 @@ export async function requeueWithNextRelease(
             status: 'PENDING',
             downloadLink: null,
             retryCount,
-            failedLinks: JSON.stringify(failed),
+            // Block BOTH the specific hash/url and the exact release title.
+            failedLinks: blockedReleases(req.failedLinks, req.downloadLink, blocked.title),
         } as any,
     });
     Logger.log(opts.byAdmin

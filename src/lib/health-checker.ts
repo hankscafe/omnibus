@@ -349,7 +349,8 @@ export async function runSystemHealthCheck() {
     const flagStalled = config.flag_stalled_requests !== 'false'; // default ON
     if (flagStalled) {
         const stalledReqs = await prisma.request.findMany({
-            where: { status: 'STALLED', retryCount: { gte: 3 }, ...notSnoozed },
+            // beta.070: not one held for a paused service - it is tried again on its own.
+            where: { status: 'STALLED', heldFor: null, retryCount: { gte: 3 }, ...notSnoozed },
             select: { id: true, activeDownloadName: true }
         });
         if (stalledReqs.length > 0) {

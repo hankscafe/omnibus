@@ -98,7 +98,7 @@ async function searchAgain(ids: string[], admin: { id?: string }) {
   const reviewed = await prisma.request.findMany({
     where: { id: { in: ids }, status: 'NEEDS_REVIEW' },
     select: {
-      id: true, retryCount: true, failedLinks: true, downloadLink: true, volumeId: true, activeDownloadName: true,
+      id: true, retryCount: true, failedLinks: true, downloadLink: true, volumeId: true, metadataSource: true, activeDownloadName: true,
       issueNumber: true, isAnnual: true, attachedVolumeId: true,
     },
   });

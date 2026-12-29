@@ -1,7 +1,7 @@
 // src/lib/hosters/vikingfile.ts
 import axios from 'axios';
-import * as cheerio from 'cheerio';
 import { Logger } from '../logger';
+import { pageLinks } from './page-links';
 import { getErrorMessage } from '@/lib/utils/error';
 
 export async function resolveVikingfile(url: string, account?: any) {
@@ -15,26 +15,25 @@ export async function resolveVikingfile(url: string, account?: any) {
             timeout: 15000
         });
 
-        const $ = cheerio.load(res.data);
         let directUrl: string | null = null;
-        const anchors = $('a');
+        const anchors = pageLinks(res.data);
         
         Logger.log(`[VikingFile Debug] HTML fetched. Evaluating ${anchors.length} anchor tags...`, 'debug');
 
         // Search for typical download links
-        anchors.each((_, el) => {
-            const href = $(el).attr('href');
-            const text = $(el).text().toLowerCase();
+        for (const link of anchors) {
+            const href = link.href;
+            const text = link.text.toLowerCase();
 
             if (href && href.startsWith('http')) {
                 // VikingFile often uses direct file extensions or prominent download buttons
                 if (href.match(/\.(cbz|cbr|zip|rar)$/i) || text.includes('download')) {
                     directUrl = href;
                     Logger.log(`[VikingFile Debug] Match found! Tag text: "${text}", Href: ${href.substring(0, 50)}...`, 'debug');
-                    return false; // Break loop
+                    break;
                 }
             }
-        });
+        }
 
         if (directUrl) {
             return { success: true, directUrl };

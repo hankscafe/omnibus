@@ -149,6 +149,12 @@ export async function safeRelocateFolder(srcDir: string, destDir: string, librar
     // Same location (case-insensitive) — nothing to do.
     if (path.normalize(srcDir).toLowerCase() === path.normalize(destDir).toLowerCase()) return { conflicts };
 
+    // A folder can't go into itself. Said before anything moves: with the destination already there, the
+    // merge below moved entry after entry and only failed at the one that holds it.
+    if (path.normalize(destDir).toLowerCase().startsWith((path.normalize(srcDir).replace(/[\\/]+$/, '') + path.sep).toLowerCase())) {
+        throw new Error(`"${destDir}" is inside "${srcDir}", so the folder can't be moved there. Nothing was moved.`);
+    }
+
     // Fast path: nothing at the destination → a plain, non-destructive move. The moved folder kept
     // its source mode, so normalize it (and the parent we may have just created) per UMASK (#199).
     if (!(await fs.pathExists(destDir))) {

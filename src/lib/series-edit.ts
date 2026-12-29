@@ -18,6 +18,7 @@ import { comicInfoDefaultsUpdateFragment } from '@/lib/utils/comicinfo-fields';
 import { seriesFolderSegments } from '@/lib/utils/naming';
 import { BOOK_TYPES } from '@/lib/book-type';
 import { isInsideLibraryRoot } from '@/lib/utils/paths';
+import { sharedFolder, sharedFolderReason } from '@/lib/series-folder';
 import { mangaVerdictKey, setAdminMangaVerdict } from '@/lib/manga-verdict';
 
 type LibraryRow = { id: string; path: string; isDefault: boolean; isManga: boolean };
@@ -43,7 +44,8 @@ function seriesLibrary<L extends LibraryRow>(
 }
 
 export interface SeriesEditOptions {
-    /** The bulk action: the manga flag it sends is the admin's even when it is already the stored one. */
+    /** A save for the manga flag alone (the bulk action, Manga check): the flag is the admin's even when it is
+     *  already the stored one - and then nothing but that is written. */
     claimMangaFlag?: boolean;
 }
 
@@ -96,6 +98,18 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
     const parsedYear = sentYear ?? existingRecord?.year ?? new Date().getFullYear();
     const cleanName = sentName ?? existingRecord?.name ?? "Unknown Series";
 
+    // beta.069: the bulk action or "Keep" on a series already of that kind writes the claim alone - decided
+    // before anything looks at the folder. It used to come after the move, so a folder that doesn't follow
+    // the naming pattern was renamed and its files' ComicInfo rewritten all the same.
+    if (existingRecord && opts.claimMangaFlag && parsedIsManga === !!existingRecord.isManga) {
+        const claims = existingRecord.isMangaSource !== 'ADMIN';
+        if (claims) {
+            await prisma.series.update({ where: { id: existingRecord.id }, data: { isMangaSource: 'ADMIN' } });
+            await setAdminMangaVerdict(mangaVerdictKey(existingRecord.metadataSource, existingRecord.metadataId), parsedIsManga);
+        }
+        return NextResponse.json({ success: true, newPath: currentPath.replace(/\\/g, '/'), changed: claims });
+    }
+
     const libraries = await prisma.library.findMany();
     const targetLib = seriesLibrary(libraries, existingRecord, currentPath, parsedIsManga);
     if (!targetLib) return NextResponse.json({ error: "No libraries configured in Settings." }, { status: 400 });
@@ -123,7 +137,15 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
     const newPath = path.join(libraryRoot, ...folderParts).replace(/\\/g, '/');
     let activePath = currentPath.replace(/\\/g, '/');
 
-    if (activePath.toLowerCase() !== newPath.toLowerCase()) {
+    // beta.069: a folder that isn't this series' alone (a library's main folder, a publisher's with other
+    // series in it) stays where it is, and so does the series' library. The rest is saved.
+    const shared = activePath.toLowerCase() !== newPath.toLowerCase()
+        ? await sharedFolder(activePath, libraries.map(l => l.path), existingRecord ? [existingRecord.id] : [])
+        : null;
+    if (shared) Logger.log(`[Library Update] "${activePath}" stays where it is: ${sharedFolderReason(shared)}.`, 'warn');
+    const libraryId = shared && existingRecord ? existingRecord.libraryId : targetLib.id;
+
+    if (!shared && activePath.toLowerCase() !== newPath.toLowerCase()) {
         if (fs.existsSync(activePath)) {
             // Merge into the destination without overwriting — NEVER delete a pre-existing target folder
             // (fs.move with overwrite:true wipes it wholesale). Conflicting files are left in place.
@@ -158,11 +180,8 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
         (parsedMangaType !== null && existingRecord.mangaTypeSource !== 'ADMIN'));
     // beta.043: the manga flag becomes the admin's (Series.isMangaSource = ADMIN, never replaced by
     // detection or library placement) when this save changes it - the dialogs always send it, so a save
-    // that leaves it alone claims nothing. The bulk Manga / Comic action claims it even when it is already
-    // the stored value (opts.claimMangaFlag): the admin picked it for these series.
-    const mangaFlagClaimed = isManga !== undefined && !!existingRecord && (
-        parsedIsManga !== existingRecord.isManga ||
-        (!!opts.claimMangaFlag && existingRecord.isMangaSource !== 'ADMIN'));
+    // that leaves it alone claims nothing. (opts.claimMangaFlag on an unchanged flag was answered above.)
+    const mangaFlagClaimed = isManga !== undefined && !!existingRecord && parsedIsManga !== existingRecord.isManga;
 
     if (existingRecord) {
         narrativeChanged =
@@ -183,16 +202,9 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
             bookTypeChanged ||
             mangaTypeChanged ||
             (parsedCvId !== null && parsedCvId.toString() !== existingRecord.metadataId) ||
-            targetLib.id !== existingRecord.libraryId;
+            libraryId !== existingRecord.libraryId;
         const pathChanged = currentPath.replace(/\\/g, '/').toLowerCase() !== activePath.toLowerCase();
         anyChange = narrativeChanged || identityChanged || pathChanged;
-    }
-
-    if (existingRecord && !anyChange && mangaFlagClaimed) {
-        // The bulk action on a series already of that kind: only the claim is written - no move, no embed.
-        await prisma.series.update({ where: { id: existingRecord.id }, data: { isMangaSource: 'ADMIN' } });
-        await setAdminMangaVerdict(mangaVerdictKey(existingRecord.metadataSource, existingRecord.metadataId), parsedIsManga);
-        return NextResponse.json({ success: true, newPath: activePath, changed: true });
     }
 
     if (existingRecord && !anyChange) {
@@ -220,7 +232,7 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
                 cvId: parsedCvId !== null && isCv ? parsedCvId : existingRecord.cvId,
                 metronId: parsedCvId !== null && isMetron ? parsedCvId : existingRecord.metronId,
                 metadataSource: existingRecord.metadataSource || 'COMICVINE',
-                libraryId: targetLib.id,
+                libraryId,
                 status: status || existingRecord.status,
                 ...(bookTypeChanged ? { bookType: parsedBookType, bookTypeSource: parsedBookType ? 'ADMIN' : null } : {}),
                 ...(mangaTypeChanged ? { mangaType: parsedMangaType, mangaTypeSource: parsedMangaType ? 'ADMIN' : null } : {}),
@@ -312,6 +324,9 @@ export async function applySeriesEdit(body: SeriesEditBody, userId: string, opts
         newPath: activePath
     }, userId);
 
-    return NextResponse.json({ success: true, newPath: activePath, changed: true });
+    return NextResponse.json({
+        success: true, newPath: activePath, changed: true,
+        ...(shared ? { folderKept: `The folder stayed where it is: ${sharedFolderReason(shared)}.` } : {}),
+    });
 
 }

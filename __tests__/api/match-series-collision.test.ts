@@ -22,7 +22,7 @@ vi.mock('@/lib/db', () => ({
     prisma: {
         library: { findMany: mocks.findManyLibraries },
         systemSetting: { findMany: mocks.findManySettings, findUnique: mocks.findUniqueSetting },
-        series: { findUnique: mocks.findUniqueSeries, findFirst: mocks.findFirstSeries, create: mocks.createSeries, update: mocks.updateSeries, delete: mocks.deleteSeries },
+        series: { findUnique: mocks.findUniqueSeries, findFirst: mocks.findFirstSeries, findMany: vi.fn(async () => []), create: mocks.createSeries, update: mocks.updateSeries, delete: mocks.deleteSeries },
         issue: { findMany: mocks.findManyIssues, updateMany: mocks.updateManyIssues, findFirst: mocks.findFirstIssue, create: mocks.createIssue, update: mocks.updateIssue },
         request: { findMany: mocks.findManyRequests, updateMany: mocks.updateManyRequests },
     }
@@ -114,6 +114,21 @@ describe('match-series — folder collision guard', () => {
         const taken = await POST(createReq(tpbMatch({ collision: { mode: 'rename', folderName: 'Saga (2012)' } })));
         expect(taken.status).toBe(409);
         expect(mocks.updateSeries).not.toHaveBeenCalled();
+    });
+
+    // beta.069: a comic loose in a library's main folder is filed under that folder, and the match moved the
+    // whole library into the series' new folder. The same for the awaiting-match folder itself.
+    it.each(['/comics', '/unmatched/', '/comics/Image/..'])('never moves %s for a match, and says what to do instead', async (oldFolderPath) => {
+        mocks.findFirstSeries.mockResolvedValue({ id: 's_unm', folderPath: oldFolderPath, libraryId: null, isManga: false });
+        const res = await POST(createReq(tpbMatch({ oldFolderPath })));
+        const body = await res.json();
+
+        expect(res.status).toBe(409);
+        expect(body.collision).toBeUndefined();
+        expect(body.error).toMatch(/can't be moved for this match: it's a library's main folder\. Put the comic in a folder of its own/);
+        expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+        expect(mocks.updateSeries).not.toHaveBeenCalled();
+        expect(mocks.createSeries).not.toHaveBeenCalled();
     });
 
     it('rejects a custom folder name it cannot use', async () => {

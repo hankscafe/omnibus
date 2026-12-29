@@ -41,6 +41,7 @@ export async function POST(request: Request) {
     const isManga = action === 'apply' ? !series.isManga : series.isManga;
     const res = await applySeriesEdit({ currentPath: series.folderPath, isManga }, userId, { claimMangaFlag: true });
     if (!res.ok) return res;
+    const { folderKept } = await res.json().catch(() => ({})) as { folderKept?: string };
     await AuditLogger.log('MANGA_CHECK', { seriesName: series.name, action, isManga }, userId);
-    return NextResponse.json({ success: true, isManga });
+    return NextResponse.json({ success: true, isManga, ...(folderKept ? { folderKept } : {}) });
 }

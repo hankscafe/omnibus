@@ -49,6 +49,8 @@ const mocks = vi.hoisted(() => ({
     // unique-path.test.ts) - the name is free by default.
     resolveUniquePathSync: vi.fn(),
     createSeries: vi.fn(),
+    // beta.069: every series' folder, for whether one holds others.
+    findManySeries: vi.fn().mockResolvedValue([]),
     cachedCvGet: vi.fn(),
     metronSeriesDetails: vi.fn(),
 }));
@@ -59,7 +61,7 @@ vi.mock('@/lib/db', () => ({
         request: { findUnique: mocks.findUniqueRequest, update: mocks.updateRequest, updateMany: mocks.updateManyRequest, findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(0) },
         systemSetting: { findMany: mocks.findManySettings, findUnique: vi.fn().mockResolvedValue(null) },
         library: { findMany: mocks.findManyLibraries },
-        series: { findFirst: mocks.findFirstSeries, upsert: mocks.upsertSeries, update: mocks.updateSeries, create: mocks.createSeries },
+        series: { findFirst: mocks.findFirstSeries, findMany: mocks.findManySeries, upsert: mocks.upsertSeries, update: mocks.updateSeries, create: mocks.createSeries },
         issue: { create: mocks.createIssue, findFirst: vi.fn(), update: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
         downloadClient: { findFirst: mocks.findFirstClient },
         attachedVolume: { findMany: vi.fn().mockResolvedValue([]) },
@@ -775,6 +777,24 @@ describe('File System: Importer Engine', () => {
             await Importer.importRequest('req_1');
 
             expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(path.join(OLD));
+        });
+
+        // beta.069: a comic loose in a publisher's folder has that folder as its own; the move took the
+        // publisher's other series along. The download is filed in the pattern's folder instead.
+        it("never moves a folder with other series in it: the download goes to the pattern's folder", async () => {
+            request();
+            mocks.findManySeries.mockResolvedValueOnce([
+                { id: 'series_1', name: 'Batman', folderPath: OLD },
+                { id: 'series_2', name: 'Superman', folderPath: `${OLD}/Superman (2018)` },
+            ]);
+            vi.mocked(fs.existsSync).mockImplementation(() => true);
+            vi.mocked(fs.move).mockClear();
+            vi.mocked(fs.copy).mockClear();
+
+            await Importer.importRequest('req_1');
+
+            expect(vi.mocked(fs.move).mock.calls.some((c: any[]) => String(c[0]) === OLD)).toBe(false);
+            expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(IDEAL);
         });
     });
 

@@ -18,6 +18,7 @@ import { STOP_WORDS } from '@/lib/utils/search-terms';
 import { COMIC_EXTENSIONS, COMIC_EXT_REGEX, IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { sanitizeFilename as sanitize } from '@/lib/utils/sanitize';
 import { WATCHED_DIR, isInsideLibraryRoot } from '@/lib/utils/paths';
+import { sharedFolder, sharedFolderReason } from '@/lib/series-folder';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { deleteUsenetSource } from '@/lib/utils/usenet-cleanup';
 import { issueFileName, issuePaddingFromSetting, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
@@ -1036,7 +1037,16 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     let destFolder = "";
     // A stored folder that isn't strictly inside a library (a library root itself, or a folder
     // elsewhere on disk) is never this series' to move - the download goes to the pattern's folder.
-    const storedFolderIsOurs = isInsideLibraryRoot(series?.folderPath, libraries.map(l => l.path));
+    // beta.069: nor is one with other series' folders in it (a publisher's, for a comic loose in it).
+    const libraryRoots = libraries.map(l => l.path);
+    let storedFolderIsOurs = isInsideLibraryRoot(series?.folderPath, libraryRoots);
+    if (series?.folderPath && storedFolderIsOurs && series.folderPath !== idealDestFolder && fs.existsSync(series.folderPath)) {
+        const shared = await sharedFolder(series.folderPath, libraryRoots, [series.id]);
+        if (shared) {
+            Logger.log(`[Importer] "${series.folderPath}" stays where it is: ${sharedFolderReason(shared)}. ${series.name} is filed in ${idealDestFolder}.`, 'warn');
+            storedFolderIsOurs = false;
+        }
+    }
     if (series?.folderPath && series.folderPath.trim() !== "" && storedFolderIsOurs) {
         if (series.folderPath !== idealDestFolder && fs.existsSync(series.folderPath)) {
             try {

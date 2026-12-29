@@ -28,6 +28,11 @@ describe('/api/admin/manga-check', () => {
         expect(mocks.apply).toHaveBeenCalledWith({ currentPath: '/comics/Naruto', isManga: true }, 'admin1', { claimMangaFlag: true });
     });
 
+    it('passes on why the folder stayed where it is (beta.069)', async () => {
+        mocks.apply.mockResolvedValue(new Response(JSON.stringify({ success: true, folderKept: 'The folder stayed where it is: x.' }), { status: 200 }));
+        expect(await (await post({ seriesId: 's1', action: 'apply' })).json()).toEqual({ success: true, isManga: true, folderKept: 'The folder stayed where it is: x.' });
+    });
+
     it('keeps the flag as it is, as the admin\'s', async () => {
         expect(await (await post({ seriesId: 's1', action: 'keep' })).json()).toEqual({ success: true, isManga: false });
         expect(mocks.apply).toHaveBeenCalledWith({ currentPath: '/comics/Naruto', isManga: false }, 'admin1', { claimMangaFlag: true });

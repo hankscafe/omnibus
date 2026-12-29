@@ -19,6 +19,7 @@ import { closeRequestsFulfilledBySeries } from '@/lib/request-fulfilment';
 import { COMIC_EXTENSIONS } from '@/lib/utils/formats';
 import { sanitizeFilename } from '@/lib/utils/sanitize';
 import { UNMATCHED_DIR, CONFIG_DIR, isPathWithinRoots, serverPathProblem } from '@/lib/utils/paths';
+import { sharedFolder, sharedFolderReason } from '@/lib/series-folder';
 import { safeRelocateFolder, moveFileSafe, ensureLibraryDir } from '@/lib/utils/safe-fs';
 import { comicInfoDefaultsUpdateFragment } from '@/lib/utils/comicinfo-fields';
 import { countArchivePages } from '@/lib/utils/archive-pages';
@@ -370,6 +371,18 @@ export async function POST(request: Request) {
                 suggestedFolderName, volumeName: realName, volumeYear: realYear || null,
             },
         } satisfies MatchSeriesFailure, { status: 409 });
+    }
+
+    // beta.069: a folder that isn't one series' alone (a library's main folder, a publisher's with other series
+    // in it - a loose comic there is filed under it) would take everything in it along. Nothing is written.
+    if (!isFile && !samePlace(oldFolderPath, newFolderPath)) {
+        const shared = await sharedFolder(oldFolderPath, [...libraries.map(l => l.path), unmatchedDir], excludeIds);
+        if (shared) {
+            Logger.log(`[Match Series] Not moving "${oldFolderPath}" for "${realName}": ${sharedFolderReason(shared)}.`, 'warn');
+            return NextResponse.json({
+                error: `"${oldFolderPath}" can't be moved for this match: ${sharedFolderReason(shared)}. Put the comic in a folder of its own, or in the awaiting-match folder, scan again and match it there.`,
+            } satisfies MatchSeriesFailure, { status: 409 });
+        }
     }
 
     const pubDir = path.dirname(newFolderPath);

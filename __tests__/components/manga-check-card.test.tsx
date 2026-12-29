@@ -35,6 +35,17 @@ describe('MangaCheckCard', () => {
         await waitFor(() => expect(screen.queryByText(/Naruto \(2003\)/)).toBeNull());
     });
 
+    it("says so when the series' folder stayed where it is (beta.069)", async () => {
+        const list = global.fetch as unknown as (url: string, init?: RequestInit) => Promise<unknown>;
+        global.fetch = vi.fn(async (url: string, init?: RequestInit) => init
+            ? { ok: true, json: async () => ({ success: true, folderKept: "The folder stayed where it is: it's a library's main folder." }) }
+            : list(url)) as never;
+        render(<MangaCheckCard />);
+        fireEvent.click(screen.getByText('Check my library'));
+        fireEvent.click(await screen.findByText('Make it manga'));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'Naruto is now manga', description: "The folder stayed where it is: it's a library's main folder." }));
+    });
+
     it('keeps it as it is on "Keep"', async () => {
         render(<MangaCheckCard />);
         fireEvent.click(screen.getByText('Check my library'));

@@ -14,6 +14,7 @@ import { applySeriesEdit } from '@/lib/series-edit';
 import { LibraryScanner } from '@/lib/library-scanner';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
 import { isInsideLibraryRoot } from '@/lib/utils/paths';
+import { otherSeriesFolders, sharedFolderAmong, sharedFolderReason } from '@/lib/series-folder';
 
 export async function GET(request: Request) {
   try {
@@ -432,6 +433,7 @@ export async function POST(request: Request) {
             const rows = await prisma.series.findMany({ where: { id: { in: seriesIds } }, select: { id: true, name: true, folderPath: true } });
             let saved = 0;
             const failed: string[] = [];
+            const notMoved: string[] = [];
             for (const row of rows) {
                 try {
                     if (!row.folderPath?.trim()) {
@@ -441,17 +443,21 @@ export async function POST(request: Request) {
                         continue;
                     }
                     const res = await applySeriesEdit({ currentPath: row.folderPath, isManga }, userId, { claimMangaFlag: true });
-                    if (res.ok) saved++; else failed.push(row.name);
+                    if (res.ok) {
+                        saved++;
+                        // beta.069: saved, but its folder isn't its own to move (a library's main folder, a publisher's).
+                        if ((await res.json().catch(() => ({}))).folderKept) notMoved.push(row.name);
+                    } else failed.push(row.name);
                 } catch (e) {
                     failed.push(row.name);
                     Logger.log(`[Library] Bulk ${isManga ? 'Manga' : 'Comic'} couldn't save ${row.name}: ${getErrorMessage(e)}`, 'warn');
                 }
             }
-            await AuditLogger.log('BULK_UPDATE_MANGA', { isManga, seriesCount: seriesIds.length, saved, failed: failed.length }, userId);
+            await AuditLogger.log('BULK_UPDATE_MANGA', { isManga, seriesCount: seriesIds.length, saved, failed: failed.length, notMoved: notMoved.length }, userId);
             if (failed.length && !saved) {
                 return NextResponse.json({ error: `None of the ${failed.length} series could be saved: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '…' : ''}.` }, { status: 500 });
             }
-            return NextResponse.json({ success: true, saved, failed });
+            return NextResponse.json({ success: true, saved, failed, notMoved });
         }
 
         if (action === 'bulk-status') {
@@ -497,12 +503,20 @@ export async function DELETE(request: Request) {
 
         if (deleteFiles) {
             // Only a folder strictly inside a library is removed - never a library root, never a
-            // folder elsewhere on disk, whatever the series row holds.
+            // folder elsewhere on disk, whatever the series row holds. beta.069: nor one that holds
+            // the folder of a series that isn't being deleted (a publisher's, for a comic loose in it).
             const libraryRoots = (await prisma.library.findMany()).map(l => l.path);
+            const others = await otherSeriesFolders(seriesIds);
             for (const series of seriesToDelete) {
                 if (!series.folderPath || !fs.existsSync(series.folderPath)) continue;
                 if (!isInsideLibraryRoot(series.folderPath, libraryRoots)) {
                     Logger.log(`[Library Series API] Not deleting "${series.folderPath}" for series ${series.id}: it isn't a folder inside a library.`, 'warn');
+                    refusedPaths.push(series.folderPath);
+                    continue;
+                }
+                const shared = sharedFolderAmong(series.folderPath, libraryRoots, others);
+                if (shared) {
+                    Logger.log(`[Library Series API] Not deleting "${series.folderPath}" for series ${series.id}: ${sharedFolderReason(shared)}.`, 'warn');
                     refusedPaths.push(series.folderPath);
                     continue;
                 }
@@ -521,7 +535,7 @@ export async function DELETE(request: Request) {
             refusedPaths
         }, userId);
 
-        return NextResponse.json({ success: true });
+        return NextResponse.json({ success: true, keptFolders: refusedPaths });
     } catch (error: unknown) {
         Logger.log(`[Library Series API] Delete Error: ${getErrorMessage(error)}`, 'error');
         return NextResponse.json({ error: "Deletion failed" }, { status: 500 });

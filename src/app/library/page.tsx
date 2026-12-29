@@ -735,7 +735,8 @@ function LibraryContent() {
         })
       });
       if (res.ok) {
-        toastRef.current({ title: "Success!", description: "Series info updated." });
+        const saved = await res.json().catch(() => ({})) as { folderKept?: string };
+        toastRef.current({ title: "Success!", description: ["Series info updated.", saved.folderKept].filter(Boolean).join(' ') });
         setEditing(null);
         setPage(1);
         loadLibraryData(1, false, false);
@@ -796,9 +797,15 @@ function LibraryContent() {
       try {
           const res = await fetch('/api/library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seriesIds: Array.from(selectedSeries), action, status }) });
           if (res.ok) {
-              // beta.043: bulk Manga / Comic saves each series like the dialog; say which couldn't be.
-              const done = await res.json().catch(() => ({})) as { failed?: string[] };
-              toastRef.current({ title: "Bulk Update Complete", ...(done.failed?.length ? { description: `${done.failed.length} couldn't be saved: ${done.failed.slice(0, 3).join(', ')}${done.failed.length > 3 ? '…' : ''}` } : {}) }); 
+              // beta.043: bulk Manga / Comic saves each series like the dialog; say which couldn't be, and
+              // (beta.069) which stayed in a folder that isn't theirs alone.
+              const done = await res.json().catch(() => ({})) as { failed?: string[]; notMoved?: string[] };
+              const named = (names: string[]) => `${names.slice(0, 3).join(', ')}${names.length > 3 ? '…' : ''}`;
+              const notes = [
+                  done.failed?.length ? `${done.failed.length} couldn't be saved: ${named(done.failed)}.` : '',
+                  done.notMoved?.length ? `Saved, but not moved, as the folder holds more than that series: ${named(done.notMoved)}.` : '',
+              ].filter(Boolean).join(' ');
+              toastRef.current({ title: "Bulk Update Complete", ...(notes ? { description: notes } : {}) }); 
               if (action === 'bulk-remove-list') fetchCollections();
               setPage(1);
               loadLibraryData(1, false, false); 
@@ -882,7 +889,8 @@ function LibraryContent() {
       try {
           const res = await fetch('/api/library/series', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seriesIds: Array.from(selectedSeries), deleteFiles: bulkDeleteFiles }) });
           if (!res.ok) throw new Error("Failed to delete selected series.");
-          toastRef.current({ title: "Series Deleted", description: `Successfully removed ${selectedSeries.size} series.` });
+          const { keptFolders } = await res.json().catch(() => ({})) as { keptFolders?: string[] };
+          toastRef.current({ title: "Series Deleted", description: `Successfully removed ${selectedSeries.size} series.${keptFolders?.length ? ` ${keptFolders.length === 1 ? "One folder was" : `${keptFolders.length} folders were`} left on disk, holding more than the deleted series: ${keptFolders.slice(0, 3).join(', ')}${keptFolders.length > 3 ? '…' : ''}` : ''}` });
           setSeries(prev => prev.filter(s => !selectedSeries.has(s.id)));
           setSelectedSeries(new Set()); setIsSelectionMode(false); setBulkDeleteModalOpen(false);
       } catch (e) { toastRef.current({ title: "Delete Failed", description: getErrorMessage(e), variant: "destructive" }); } finally { setIsBulkProcessing(false); }

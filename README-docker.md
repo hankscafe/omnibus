@@ -70,6 +70,8 @@ omnibus/
 * Keep `comics/` and `downloads/` inside the one `data/` folder so Omnibus moves files instantly instead of copying them.
 * Comics already somewhere else? Point the data mount (step 3) at the folder that holds them instead — e.g. `/mnt/media:/data` when your comics are in `/mnt/media/comics`.
 * On Linux, the web container runs as user ID 1000, which must be able to write to `config/` and `data/`. Create the folders as your regular user rather than with `sudo`: a folder Docker creates for you is owned by root, and the web app can't create its database there. (`sudo chown -R 1000:1000 config data` fixes that.)
+* To use a different account, set both `PUID` and `PGID` in your `.env` for both services (for example, `PUID=99` and `PGID=100` on Unraid). The engine defaults to root. Neither image changes ownership of `/config` or `/data`.
+* **Existing installs:** Stop both services before changing IDs. The SQLite database normally belongs to UID 1000 and engine-created files to root. Give the new account write access to both folders and their contents before restarting. For dedicated folders, run `sudo chown -R 99:100 config data` once, substituting your IDs and paths. For shared libraries, grant access through groups or ACLs instead.
 
 ### Step 2 — Make a secret
 
@@ -104,6 +106,9 @@ services:
       omnibus-engine:
         condition: service_started
     environment:
+      # Optional: set both IDs in .env for the web and engine services.
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
       # CHANGE ME: your timezone (the same value in the engine below)
       - TZ=America/New_York
 
@@ -174,6 +179,9 @@ services:
     container_name: omnibus-engine
     restart: unless-stopped
     environment:
+      # Optional: set both IDs in .env for the web and engine services.
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
       # CHANGE ME: the same timezone as the web app
       - TZ=America/New_York
 

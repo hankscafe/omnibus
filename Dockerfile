@@ -90,7 +90,8 @@ COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/node_modules/prisma ./node_modules/prisma
 COPY --from=builder --chown=node:node /app/node_modules/@prisma ./node_modules/@prisma
 
-USER node
+# Start as root only long enough to prepare image-owned writable paths and drop to PUID:PGID.
+USER root
 EXPOSE 3000
 ENV PORT=3000
 

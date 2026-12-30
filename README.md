@@ -113,7 +113,9 @@ omnibus/
 * Keep `config/` on a disk in the server itself, **not a network share** — the SQLite database can be corrupted over SMB/NFS. `data/` can live on a NAS share.
 * Keep `comics/` and `downloads/` inside the one `data/` folder so Omnibus moves files instantly instead of copying them.
 * Comics already somewhere else? Point the data mount (step 3) at the folder that holds them instead — e.g. `/mnt/media:/data` when your comics are in `/mnt/media/comics`.
-* The web image defaults to UID/GID `1000:1000`; the engine defaults to root for compatibility. Set the same optional `PUID` and `PGID` values on both services to choose another identity. The images do not change ownership on `/config` or `/data`: make sure the chosen IDs can write to those host folders using ownership, groups, or ACLs. For SQLite, both services need write access to `/config`.
+* On Linux, the web container runs as user ID 1000, which must be able to write to `config/` and `data/`. Create the folders as your regular user rather than with `sudo`: a folder Docker creates for you is owned by root, and the web app can't create its database there. (`sudo chown -R 1000:1000 config data` fixes that.)
+* To use a different account, set both `PUID` and `PGID` in your `.env` for both services (for example, `PUID=99` and `PGID=100` on Unraid). The engine defaults to root. Neither image changes ownership of `/config` or `/data`.
+* **Existing installs:** Stop both services before changing IDs. The SQLite database normally belongs to UID 1000 and engine-created files to root. Give the new account write access to both folders and their contents before restarting. For dedicated folders, run `sudo chown -R 99:100 config data` once, substituting your IDs and paths. For shared libraries, grant access through groups or ACLs instead.
 
 ### Step 2 — Make a secret
 
@@ -412,7 +414,7 @@ With the folder layout from [step 1](#step-1--make-the-folders):
 The download finished, but Omnibus couldn't move it into your library. Open **Admin → Logs** and look for lines starting with `[Importer]` from around the time it finished:
 
 * **"No Library Path found for this import"** — no library folder is set. Add `/data/comics` under **Admin → Settings → Library & Files → Root Library Folders**.
-* **"Permission denied"** — Omnibus isn't allowed to write to the folder. For an existing library, set `PUID` and `PGID` to the numeric IDs that already have write access. Check permissions on the config directory too. On Unraid with `user: "99:100"` (see [Running on Unraid](#running-on-unraid)), it's `chown -R 99:100` on your data folder instead.
+* **"Permission denied"** — For the default Linux setup, run `sudo chown -R 1000:1000 config data` on the dedicated host folders. If you set `PUID` and `PGID`, use those IDs instead (for example, `99:100` on Unraid). For shared folders, check group permissions or ACLs.
 * **"Source file not found … Check Path Mappings!"** (torrent / usenet) — your download client saved the file somewhere Omnibus can't see. Mount the downloads folder at the same path in both containers, or map it with the client's **Settings** button under **Admin → Settings → Downloads**.
 
 The **System Health** card on the Admin Dashboard checks the first two for you.

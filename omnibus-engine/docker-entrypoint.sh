@@ -20,7 +20,14 @@ for identity in "$PUID" "$PGID"; do
 done
 
 if [ "$(id -u)" -eq 0 ] && [ "$(id -u):$(id -g)" != "$PUID:$PGID" ]; then
-    exec gosu "$PUID:$PGID" "$@"
+    # Keep Docker group_add memberships, excluding the root group.
+    groups=
+    for gid in $(id -G); do
+        [ "$gid" = 0 ] || groups="${groups:+$groups,}$gid"
+    done
+    group_opt=--clear-groups
+    if [ -n "$groups" ]; then group_opt="--groups=$groups"; fi
+    exec setpriv --reuid="$PUID" --regid="$PGID" "$group_opt" -- "$@"
 fi
 
 if [ "$(id -u)" != "$PUID" ] || [ "$(id -g)" != "$PGID" ]; then

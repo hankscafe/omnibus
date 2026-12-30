@@ -31,15 +31,25 @@ for identity in "$PUID" "$PGID"; do
 done
 
 if [ "$(id -u)" -eq 0 ] && [ "$(id -u):$(id -g)" != "$PUID:$PGID" ]; then
-    # These are image-owned paths that Prisma/Next may write during startup. Never chown /config,
-    # /data, or any other mount: bind-mount ownership must be prepared on the host.
-    for path in /app/prisma /app/node_modules/.prisma /app/.next/cache /home/node; do
-        if [ -e "$path" ]; then chown -R "$PUID:$PGID" "$path"; fi
-    done
-    chown "$PUID:$PGID" /app/node_modules
-    chown "$PUID:$PGID" /app/.next
+    if [ "$PUID:$PGID" != "1000:1000" ]; then
+        # These are image-owned paths that Prisma/Next may write during startup. Never chown /config,
+        # /data, or any other mount: bind-mount ownership must be prepared on the host.
+        for path in /app/prisma /app/node_modules/.prisma /app/.next/cache /home/node; do
+            if [ -e "$path" ]; then chown -R "$PUID:$PGID" "$path"; fi
+        done
+        chown "$PUID:$PGID" /app/node_modules
+        chown "$PUID:$PGID" /app/.next
+    fi
+    export HOME=/home/node
     export PUID PGID
-    exec gosu "$PUID:$PGID" /bin/sh "$0" "$@"
+    # Keep Docker group_add memberships, excluding the root group.
+    groups=
+    for gid in $(id -G); do
+        [ "$gid" = 0 ] || groups="${groups:+$groups,}$gid"
+    done
+    group_opt=--clear-groups
+    if [ -n "$groups" ]; then group_opt="--groups=$groups"; fi
+    exec setpriv --reuid="$PUID" --regid="$PGID" "$group_opt" -- /bin/sh "$0" "$@"
 fi
 
 if [ "$(id -u)" != "$PUID" ] || [ "$(id -g)" != "$PGID" ]; then

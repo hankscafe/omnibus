@@ -32,7 +32,7 @@ FROM debian:bookworm-slim
 # unar corrupts some RAR 2.0 streams) and `unar` (format-agnostic fallback, handles genuine 7z .cb7).
 RUN sed -i 's/Components: main/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libstdc++6 unar unrar gosu \
+        ca-certificates libstdc++6 unar unrar \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

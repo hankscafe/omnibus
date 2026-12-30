@@ -1,5 +1,15 @@
 # Upgrading Omnibus
 
+## Before upgrading to images with PUID and PGID support
+
+Omnibus now honors `PUID` and `PGID` settings that older images ignored. Check your Compose file and
+`.env` before upgrading. Remove both settings to keep the defaults (web `1000:1000`, engine root).
+To switch accounts, stop both services and give the new IDs write access to the existing config
+and data folders, including the SQLite database and files created by the engine, before restarting.
+
+If you use `cap_drop: [ALL]`, set `user: "1000:1000"` on the web service to start it directly as
+the default user. Without those capabilities the entrypoint cannot switch from root.
+
 ## Updating an existing install
 
 Pull the new images and recreate the containers. Your database, settings, and library carry over,

@@ -1733,7 +1733,7 @@ function SeriesContent() {
               </div>
 
               {/* --- UNMATCHED FILES WARNING & RESOLUTION --- */}
-              {isAdmin && unmatchedIssues.length > 0 && (
+              {isAdmin && seriesInfo.matchState !== 'IGNORED' && unmatchedIssues.length > 0 && (
                   <div className="space-y-4 mb-8 bg-orange-50/50 dark:bg-orange-950/20 border border-orange-200 dark:border-orange-900/50 rounded-xl p-4 sm:p-6 animate-in fade-in">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div className="flex items-center gap-3 text-orange-600 dark:text-orange-400">

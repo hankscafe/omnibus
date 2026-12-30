@@ -31,7 +31,7 @@ vi.mock('@/lib/manga-verdict', () => ({
 
 vi.mock('@/lib/db', () => ({
     prisma: {
-        series: { findFirst: mocks.seriesFindFirst, update: mocks.seriesUpdate, upsert: mocks.seriesUpsert },
+        series: { findFirst: mocks.seriesFindFirst, findMany: vi.fn(async () => []), update: mocks.seriesUpdate, upsert: mocks.seriesUpsert },
         library: { findMany: mocks.libraryFindMany },
         systemSetting: { findMany: mocks.settingFindMany, findUnique: mocks.settingFindUnique },
         issue: { findMany: mocks.issueFindMany },

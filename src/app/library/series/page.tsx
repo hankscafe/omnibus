@@ -1001,7 +1001,7 @@ function SeriesContent() {
           });
           if (!res.ok) throw new Error("Failed to save info.");
           const data = await res.json();
-          toast({ title: "Info Updated!" });
+          toast({ title: "Info Updated!", ...(data.folderKept ? { description: data.folderKept } : {}) });
           window.location.href = `/library/series?path=${encodeURIComponent(data.newPath)}`;
       } catch (e) {
           toast({ title: "Update Failed", description: getErrorMessage(e), variant: "destructive" });
@@ -1024,7 +1024,8 @@ function SeriesContent() {
           
           if (!res.ok) throw new Error("Failed to delete series");
           
-          toast({ title: "Series Deleted", description: "The series has been removed from your library." });
+          const { keptFolders } = await res.json().catch(() => ({})) as { keptFolders?: string[] };
+          toast({ title: "Series Deleted", description: `The series has been removed from your library.${keptFolders?.length ? ` Its files are still on disk: ${keptFolders[0]} holds more than this series.` : ''}` });
           
           setIsDeleting(false);
           setDeleteModalOpen(false);

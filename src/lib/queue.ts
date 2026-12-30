@@ -27,6 +27,7 @@ import { processPageSweepChunk } from '@/lib/pages/page-sweep';
 import { SCHEDULE_SEED_KEY, newScheduleSeed, scheduleOffsetMs } from '@/lib/schedule-jitter';
 import { SCHEDULE_KEYS, scheduleValue } from '@/lib/schedule-defaults';
 import { comicInfoWritesEnabled } from '@/lib/comicinfo-writes';
+import { afterRateLimit, searchLater } from '@/lib/search-later';
 
 // beta.057: how many times in a row a search waits out GetComics' rate limit (at most an hour each) before
 // the request is parked NOT_FOUND as before.
@@ -409,16 +410,9 @@ export function initWorker() {
                                 // in Redis; Retry and Cancel find it by its requestId. After MAX_SEARCH_DEFERRALS
                                 // such waits in a row it is parked NOT_FOUND as before.
                                 const deferrals = (Number(job.data.searchDeferrals) || 0) + 1;
-                                const delay = Math.max(60_000, resultData.retry_at - Date.now()) + Math.floor(Math.random() * 60_000);
-                                const again = aboutUntil(Date.now() + delay);
-                                const waiting = await writeUnlessClosed(requestId, {
-                                    status: 'PENDING',
-                                    statusNote: `GetComics is rate limiting searches and no other source had it, so it is searched again ${again}.`,
-                                });
-                                if (waiting) {
-                                    await omnibusQueue.add('SEARCH_AND_DOWNLOAD', { ...job.data, searchDeferrals: deferrals }, {
-                                        jobId: `SEARCH_${requestId}_after_${Date.now()}`, delay, priority: job.opts?.priority ?? JOB_PRIORITY.BACKGROUND,
-                                    });
+                                const { delay, again } = afterRateLimit(resultData.retry_at);
+                                const statusNote = `GetComics is rate limiting searches and no other source had it, so it is searched again ${again}.`;
+                                if (await searchLater(omnibusQueue, requestId, { ...job.data, searchDeferrals: deferrals }, { delay, statusNote, priority: job.opts?.priority ?? JOB_PRIORITY.BACKGROUND })) {
                                     Logger.log(`[BullMQ] GetComics is rate limiting searches; searching for ${name} again ${again} (wait ${deferrals} of ${MAX_SEARCH_DEFERRALS}).`, 'info');
                                 }
                             } else {

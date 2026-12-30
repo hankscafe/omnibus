@@ -19,6 +19,20 @@ afterEach(async () => {
 });
 
 describe('safeRelocateFolder', () => {
+    // beta.069: with the destination already there it moved entry after entry, and failed at the one holding it.
+    it.each([true, false])('refuses to move a folder into itself before moving anything (destination there: %s)', async (there) => {
+        const dest = path.join(root, 'lib', 'Marvel', 'Loose');
+        await fs.outputFile(path.join(root, 'lib', 'DC', 'Batman.cbz'), 'b');
+        await fs.outputFile(path.join(root, 'lib', 'Loose.cbz'), 'l');
+        if (there) await fs.ensureDir(dest);
+
+        await expect(safeRelocateFolder(path.join(root, 'lib'), dest, root)).rejects.toThrow(/Nothing was moved/);
+
+        expect(await fs.pathExists(path.join(root, 'lib', 'DC', 'Batman.cbz'))).toBe(true);
+        expect(await fs.pathExists(path.join(root, 'lib', 'Loose.cbz'))).toBe(true);
+        expect(await fs.pathExists(dest)).toBe(there);
+    });
+
     it('merges into an existing target WITHOUT overwriting or deleting its files', async () => {
         const src = path.join(root, 'src');
         const dest = path.join(root, 'dest');

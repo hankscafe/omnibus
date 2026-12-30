@@ -1,7 +1,7 @@
 // src/lib/hosters/mediafire.ts
 import axios from 'axios';
-import * as cheerio from 'cheerio';
 import { Logger } from '../logger';
+import { pageLinks } from './page-links';
 import { getErrorMessage } from '@/lib/utils/error';
 
 export async function resolveMediaFire(url: string, account?: any) {
@@ -15,11 +15,9 @@ export async function resolveMediaFire(url: string, account?: any) {
             timeout: 15000
         });
 
-        Logger.log(`[MediaFire Debug] HTML fetched successfully. Parsing with Cheerio...`, 'debug');
-        const $ = cheerio.load(res.data);
-        
+        Logger.log(`[MediaFire Debug] HTML fetched successfully. Reading its links...`, 'debug');
         // MediaFire's direct download link is usually wrapped in an anchor tag with the id 'downloadButton'
-        const directUrl = $('#downloadButton').attr('href');
+        const directUrl = pageLinks(res.data).find(link => link.id === 'downloadButton')?.href;
 
         if (directUrl && directUrl.startsWith('http')) {
             Logger.log(`[MediaFire Debug] Found direct URL: ${directUrl.substring(0, 50)}...`, 'debug');

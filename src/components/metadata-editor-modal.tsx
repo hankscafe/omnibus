@@ -48,6 +48,8 @@ export interface MetadataSaveResult {
   changed?: boolean
   /** A series save: the series' folder afterwards. */
   newPath?: string
+  /** A series save that would have moved the folder: why it stayed (it isn't this series' alone). */
+  folderKept?: string
   /** An unlock. */
   unlocked?: boolean
   /** An issue save: the fields it changed. */
@@ -299,7 +301,7 @@ export default function MetadataEditorModal({ open, onOpenChange, mode, series, 
       } else {
         toast({
           title: "Metadata saved",
-          description: writeToFile ? "Changes saved and queued to write into ComicInfo.xml." : "Changes saved in Omnibus (files left untouched).",
+          description: [writeToFile ? "Changes saved and queued to write into ComicInfo.xml." : "Changes saved in Omnibus (files left untouched).", result?.folderKept].filter(Boolean).join(' '),
         })
       }
       onOpenChange(false)

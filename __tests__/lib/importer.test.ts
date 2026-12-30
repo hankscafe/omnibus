@@ -11,7 +11,8 @@ import { pinPlatform } from '../helpers/platform';
 
 // 1. Hoist the mocks
 const mocks = vi.hoisted(() => ({
-    findUniqueRequest: vi.fn(),
+    // Where a request stands when an import reads it again (beta.070); a reset goes back to this.
+    findUniqueRequest: vi.fn(async (): Promise<any> => ({ status: 'DOWNLOADING' })),
     findManySettings: vi.fn(),
     findManyLibraries: vi.fn(),
     findFirstSeries: vi.fn(),
@@ -49,6 +50,8 @@ const mocks = vi.hoisted(() => ({
     // unique-path.test.ts) - the name is free by default.
     resolveUniquePathSync: vi.fn(),
     createSeries: vi.fn(),
+    // beta.069: every series' folder, for whether one holds others.
+    findManySeries: vi.fn().mockResolvedValue([]),
     cachedCvGet: vi.fn(),
     metronSeriesDetails: vi.fn(),
 }));
@@ -59,7 +62,7 @@ vi.mock('@/lib/db', () => ({
         request: { findUnique: mocks.findUniqueRequest, update: mocks.updateRequest, updateMany: mocks.updateManyRequest, findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(0) },
         systemSetting: { findMany: mocks.findManySettings, findUnique: vi.fn().mockResolvedValue(null) },
         library: { findMany: mocks.findManyLibraries },
-        series: { findFirst: mocks.findFirstSeries, upsert: mocks.upsertSeries, update: mocks.updateSeries, create: mocks.createSeries },
+        series: { findFirst: mocks.findFirstSeries, findMany: mocks.findManySeries, upsert: mocks.upsertSeries, update: mocks.updateSeries, create: mocks.createSeries },
         issue: { create: mocks.createIssue, findFirst: vi.fn(), update: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
         downloadClient: { findFirst: mocks.findFirstClient },
         attachedVolume: { findMany: vi.fn().mockResolvedValue([]) },
@@ -128,7 +131,7 @@ vi.mock('@/lib/utils/archive-pages', async (importOriginal) => ({
     ...(await importOriginal<typeof import('@/lib/utils/archive-pages')>()),
     readZipEntryNames: mocks.readZipEntryNames,
 }));
-vi.mock('@/lib/requeue', () => ({ requeueWithNextRelease: mocks.requeue }));
+vi.mock('@/lib/requeue', async (original) => ({ ...await original<typeof import('@/lib/requeue')>(), requeueWithNextRelease: mocks.requeue }));
 vi.mock('@/lib/utils/stored-folder', () => ({ storedFolderProblem: mocks.storedFolderProblem, storedFolderWriteProblem: mocks.storedFolderWriteProblem }));
 vi.mock('@/lib/utils/unique-path', async (importOriginal) => ({
     ...(await importOriginal<typeof import('@/lib/utils/unique-path')>()),
@@ -776,6 +779,24 @@ describe('File System: Importer Engine', () => {
 
             expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(path.join(OLD));
         });
+
+        // beta.069: a comic loose in a publisher's folder has that folder as its own; the move took the
+        // publisher's other series along. The download is filed in the pattern's folder instead.
+        it("never moves a folder with other series in it: the download goes to the pattern's folder", async () => {
+            request();
+            mocks.findManySeries.mockResolvedValueOnce([
+                { id: 'series_1', name: 'Batman', folderPath: OLD },
+                { id: 'series_2', name: 'Superman', folderPath: `${OLD}/Superman (2018)` },
+            ]);
+            vi.mocked(fs.existsSync).mockImplementation(() => true);
+            vi.mocked(fs.move).mockClear();
+            vi.mocked(fs.copy).mockClear();
+
+            await Importer.importRequest('req_1');
+
+            expect(vi.mocked(fs.move).mock.calls.some((c: any[]) => String(c[0]) === OLD)).toBe(false);
+            expect(String(vi.mocked(fs.copy).mock.calls.at(-1)?.[1])).toContain(IDEAL);
+        });
     });
 
     // The naming cleanup (#244): a download is named by the same rules as every other path - padded
@@ -969,6 +990,68 @@ describe('File System: Importer Engine', () => {
             expect(out.alerts).toContain('import_needs_review');
             expect(out.alerts).not.toContain('comic_available');
             expect(out.logged('warn', /#5.*#3/)).toBe(true);
+        });
+
+        // beta.070: "Link to request" and an upload import for a request that isn't Downloading.
+        describe("the request an import is for, not Downloading", () => {
+            const picked = { sourcePathOverride: '/downloads/Bellatrix 003.cbz' };
+            const at = (status: string) => mocks.findUniqueRequest.mockImplementation(async () => ({ status }));
+            afterEach(() => { mocks.findUniqueRequest.mockReset(); });
+
+            it.each(['NOT_FOUND', 'STALLED', 'MANUAL_DDL', 'NEEDS_REVIEW', 'UNRELEASED'])('closes it from %s, with the ones downloading on its link', async (status) => {
+                at(status);
+                await onLink([{ id: 'req_2', issueNumber: '3', activeDownloadName: 'Bellatrix #3' }]);
+                const out = await download({ status, activeDownloadName: 'Bellatrix #3', issueNumber: '3', downloadLink: LINK }, {}, picked);
+                expect(out.result).toBe(true);
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'COMPLETED' }), req_2: expect.objectContaining({ status: 'COMPLETED' }) });
+            });
+
+            it('leaves it closed when it was closed while the file was imported', async () => {
+                at('CANCELLED');
+                const out = await download({ status: 'NOT_FOUND', activeDownloadName: 'Bellatrix #3', issueNumber: '3', downloadLink: LINK }, {}, picked);
+                expect(out.result).toBe(true);
+                expect(out.closed).toEqual({});
+            });
+
+            it('settles one that is Downloading on the link once, not twice', async () => {
+                await onLink([{ id: 'req_1', issueNumber: '3', activeDownloadName: 'Bellatrix #3' }]);
+                const out = await download({ activeDownloadName: 'Bellatrix 005.cbz', issueNumber: '3', downloadLink: LINK });
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+                expect(out.alerts.filter(a => a === 'import_needs_review')).toHaveLength(1);
+            });
+
+            it('still leaves it for a person when the file is another issue', async () => {
+                at('NOT_FOUND');
+                const out = await download({ status: 'NOT_FOUND', activeDownloadName: 'Bellatrix #3', issueNumber: '3', downloadLink: LINK }, {}, { sourcePathOverride: '/downloads/Bellatrix 005.cbz' });
+                expect(out.closed).toEqual({ req_1: expect.objectContaining({ status: 'NEEDS_REVIEW' }) });
+            });
+        });
+
+        // beta.070: the wrong series' file. The import starts the retry count over, so the retry job took a
+        // request parked here for one with three tries left, and downloaded the same file every few minutes.
+        describe("a download of another series", () => {
+            const wrong = async (req: Record<string, unknown> = {}, opts?: { sourcePathOverride?: string }) => {
+                const { prisma } = await import('@/lib/db');
+                (prisma.issue.findMany as any).mockResolvedValue([{ id: 'iss_3', seriesId: 'series_1', number: '3', isAnnual: false, filePath: null, attachedVolumeId: null }]);
+                return download({ activeDownloadName: 'Saga 061 (2022).cbz', issueNumber: '3', downloadLink: LINK, failedLinks: '["older"]', ...req }, {}, opts);
+            };
+
+            // It stops before it reads the ComicInfo it was given: that answer isn't the next test's.
+            afterEach(() => { mocks.parseComicInfo.mockReset().mockResolvedValue({}); });
+
+            it('is out of tries at once, with one alert, and a later search skips the release', async () => {
+                const out = await wrong();
+                expect(out.result).toBe(false);
+                expect(out.closed.req_1).toMatchObject({ status: 'STALLED', retryCount: 3, statusNote: expect.stringMatching(/doesn't match Bellatrix/) });
+                expect(JSON.parse((out.closed.req_1 as any).failedLinks)).toEqual(['older', LINK, 'Saga 061 (2022).cbz', 'Saga 061 (2022)']);
+                expect(out.alerts).toEqual(['download_failed']);
+            });
+
+            it("doesn't block the request's own link for a file a person picked", async () => {
+                const out = await wrong({ activeDownloadName: 'Request 3' }, { sourcePathOverride: '/downloads/Saga 061 (2022).cbz' });
+                expect(out.closed.req_1).toMatchObject({ status: 'STALLED', retryCount: 3 });
+                expect(out.closed.req_1).not.toHaveProperty('failedLinks');
+            });
         });
 
         it('closes each request on a shared link by its own number', async () => {

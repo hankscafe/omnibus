@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { ok, err, stubFetchRouter, stubImmediateTimers } from '../../helpers/fetch';
+import { autoScan } from '../../helpers/smart-match-scan';
 
 const toast = vi.fn();
 vi.mock('@/components/ui/use-toast', () => ({ useToast: () => ({ toast }) }));
@@ -284,7 +285,7 @@ describe('Smart Matcher — Auto-Scan covers', () => {
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero 001');
 
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
 
         await waitFor(() => expect(coverCalls).toHaveLength(1));
         expect(scanSearches).toHaveLength(1);
@@ -298,7 +299,7 @@ describe('Smart Matcher — Auto-Scan covers', () => {
     it("names the loose file's issue and the series' count, without a title", async () => {
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero 001');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
         await waitFor(() => expect(screen.getByTestId('matched-issue').textContent).toBe('Issue #1 of 5'));
     });
 
@@ -313,7 +314,7 @@ describe('Smart Matcher — Auto-Scan covers', () => {
         ]);
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero (2026)');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
         await screen.findByText('5 Issues');
         expect(screen.getByText('Score: 1.10')).toBeTruthy();
         expect(screen.queryByTestId('matched-issue')).toBeNull();
@@ -540,7 +541,7 @@ describe('Smart Matcher — Start Auto-Scan error handling (review of #231)', ()
 
         render(<SmartMatchPage />);
         await screen.findByText('Conan & Dragonero 001');
-        fireEvent.click(screen.getByRole('button', { name: /Start Auto-Scan/ }));
+        await autoScan(toast);
 
         await screen.findByText('Search failed. Rate limit hit?');
         expect(screen.queryByText('No confident match found.')).toBeNull();

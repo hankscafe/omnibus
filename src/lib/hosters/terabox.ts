@@ -1,7 +1,7 @@
 // src/lib/hosters/terabox.ts
 import axios from 'axios';
-import * as cheerio from 'cheerio';
 import { Logger } from '../logger';
+import { pageLinks } from './page-links';
 import { getErrorMessage } from '@/lib/utils/error';
 
 export async function resolveTerabox(url: string, account?: any) {
@@ -15,22 +15,20 @@ export async function resolveTerabox(url: string, account?: any) {
             timeout: 15000
         });
 
-        const $ = cheerio.load(res.data);
         let directUrl: string | null = null;
-        const anchors = $('a');
+        const anchors = pageLinks(res.data);
         
         Logger.log(`[Terabox Debug] HTML fetched. Evaluating ${anchors.length} anchor tags...`, 'debug');
 
         // Terabox heavily relies on JavaScript, so standard scraping rarely works.
         // We'll look for any obvious fallback links, but typically this requires an API key/cookie.
-        anchors.each((_, el) => {
-            const href = $(el).attr('href');
+        for (const { href } of anchors) {
             if (href && href.match(/\.(cbz|cbr|zip|rar)$/i)) {
                 directUrl = href;
                 Logger.log(`[Terabox Debug] Direct link found bypassing JS! Href: ${href.substring(0, 50)}...`, 'debug');
-                return false;
+                break;
             }
-        });
+        }
 
         if (directUrl) {
             return { success: true, directUrl };

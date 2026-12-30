@@ -55,6 +55,19 @@ describe('Request Management: status labels', () => {
     });
 });
 
+// beta.070: a request held for a paused service is tried again on its own, whatever its tries.
+describe('Request Management: out of tries', () => {
+    it.each([
+        { heldFor: null, asks: true },
+        { heldFor: 'pixeldrain', asks: false },
+    ])('asks for an admin when nothing tries it again (held for: $heldFor)', async ({ heldFor, asks }) => {
+        stubFetchRouter([['/api/admin/requests', () => ok([{ ...row('r1', 'STALLED', 'Saga #61'), retryCount: 3, heldFor }])]]);
+        await act(async () => { render(<AdminRequestManagement />); });
+        expect(screen.getAllByText('Saga #61').length).toBeGreaterThan(0);
+        expect(screen.queryAllByText(/Admin Intervention Required|Intervention/i).length > 0).toBe(asks);
+    });
+});
+
 describe('Request Management: status filter (#263)', () => {
     let fetchMock: ReturnType<typeof stubFetchRouter>;
 

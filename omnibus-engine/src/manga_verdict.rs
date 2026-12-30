@@ -137,6 +137,8 @@ pub(crate) async fn keep_verdict(db: &crate::db::Db, source: &str, volume_id: &s
     let kept_by = match classified.source.as_str() {
         "PUBLISHER" | "CONCEPT" | "WESTERN" => classified.source.as_str(),
         "NONE" => "DISCOVER",
+        // beta.071: a scan's title AniList didn't answer for, or wasn't asked about.
+        "ANILIST" if classified.verdict == "UNKNOWN" => "ANILIST",
         _ => return,
     };
     if volume_id.is_empty() || volume_id == "0" {
@@ -294,6 +296,9 @@ pub(crate) mod tests {
         // Only the sync's own decisions are kept: never ADMIN, SERIES or a kept verdict echoed back, never id "0".
         keep_verdict(&db, "COMICVINE", "30", &Classified { verdict: "MANGA", source: "SERIES".into() }, "x").await;
         keep_verdict(&db, "COMICVINE", "31", &Classified { verdict: "MANGA", source: "ANILIST".into() }, "x").await;
+        // beta.071: a scan's undecided title is kept as AniList's, so the fill job asks about it whatever Discover hides.
+        keep_verdict(&db, "COMICVINE", "32", &Classified { verdict: "UNKNOWN", source: "ANILIST".into() }, "not asked").await;
+        assert_eq!(verdict_row(&db, "COMICVINE", "32").await, Some(("UNKNOWN".into(), "ANILIST".into(), "not asked".into())));
         keep_verdict(&db, "COMICVINE", "0", &manga, "x").await;
         assert_eq!(verdict_row(&db, "COMICVINE", "30").await, None);
         assert_eq!(verdict_row(&db, "COMICVINE", "31").await, None);

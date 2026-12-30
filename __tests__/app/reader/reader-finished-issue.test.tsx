@@ -82,6 +82,27 @@ describe('Reader: opening a finished issue', () => {
         expect(writes).toEqual([5]);
     });
 
+    // beta.071: with no pages yet, the next-page key counted as turning past the last one.
+    it.each([
+        { what: 'while the issue opens', pages: () => new Promise<never>(() => {}) },
+        { what: "when the issue couldn't be opened", pages: () => Promise.resolve(ok({ error: 'Not found' })) },
+    ])('the next-page key marks nothing read $what', async ({ pages }) => {
+        stubFetchRouter([
+            ['/api/reader/pages', () => pages() as never],
+            ['/api/progress/bookmarks', () => ok({ bookmarks: [] })],
+            ['/api/progress', (_u, init) => {
+                if (init?.method === 'POST') { writes.push(JSON.parse(init.body).currentPage); return ok({ success: true }); }
+                return ok({ currentPage: 0, isCompleted: false, issueId: 'i1' });
+            }],
+        ]);
+        render(<ReaderPage />);
+        await wait(700);
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        await wait(300);
+        expect(writes).toEqual([]);
+    });
+
     it('a new issue still gets its first save on open, as before (Continue Reading lists it)', async () => {
         progressGet = { currentPage: 0, isCompleted: false, issueId: 'i1' };
         await opened();

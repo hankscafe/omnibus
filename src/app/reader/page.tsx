@@ -2,16 +2,17 @@
 
 import { mangaDirection } from '@/lib/manga-type';
 import { zoomedPageSize, spreadGapPx, type PageSize } from '@/lib/reader-zoom';
+import { useGuidedView } from '@/hooks/use-guided-view';
+import { useSavedPages } from '@/hooks/use-saved-pages';
 import { useState, useEffect, useCallback, useRef, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import localforage from "localforage"
 import {
   ChevronLeft, ChevronRight, X, Loader2, Maximize, Minimize, BookOpen,
   Settings as SettingsIcon, SkipBack, SkipForward, CheckCircle2,
   Paintbrush, LayoutTemplate, MonitorPlay, Zap, ZoomIn, ZoomOut, Search, AlignHorizontalSpaceAround,
-  Sun, Bookmark, CloudDownload, Scissors, Flag, Tag, Plus
+  Sun, Bookmark, CloudDownload, Scissors, Flag, Tag, Plus, Focus
 } from "lucide-react"
 import { useSession } from "next-auth/react"
 import PageManagerModal from "@/components/page-manager-modal"
@@ -145,8 +146,8 @@ function ReaderContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, issueId, pendingTagCount, pendingTags, toast]);
 
-  // PWA Offline Caching State
-  const [pageUrls, setPageUrls] = useState<Record<string, string>>({});
+  // The Offline button: pages saved on this device are drawn from it (use-saved-pages.ts).
+  const { savedUrls, savePages } = useSavedPages(filePath, pages);
   const [isCaching, setIsCaching] = useState(false);
   const [cacheProgress, setCacheProgress] = useState(0);
 
@@ -184,6 +185,7 @@ function ReaderContent() {
   const pinchRef = useRef({ active: false, startDist: 0, startZoom: 100 });
   const multiTouchRef = useRef(false);
   const zoomRef = useRef(100);
+  const guidedRef = useRef(false); // guided view's twin of zoomRef: a pinch zooms nothing while it's on
 
   // Transient Page Indicator State
   const [showPageToast, setShowPageToast] = useState(false);
@@ -203,8 +205,18 @@ function ReaderContent() {
       spreadGap: 'none',
       brightness: 100,
       contrast: 100,
-      cropMargins: false
+      cropMargins: false,
+      guidedView: false,
+      guidedWholeFirst: false
   });
+
+  // Guided view (beta.066) shows one panel at a time (use-guided-view.ts). While it's on, pages show singly,
+  // zoom is off, and pages come with their margins: the panels were found on the page as it is in the file.
+  // Those settings keep what was chosen, and are back when it's turned off. A webtoon has no page turns.
+  const guided = settings.guidedView && settings.readingMode !== 'webtoon';
+  const pageLayout = guided ? 'single' : settings.pageLayout;
+  const cropMargins = guided ? false : settings.cropMargins;
+  const isZoomed = !guided && zoomLevel !== 100;
 
   // Where "next" goes: the series' next issue, or (#270) the list's next entry - `list` names the list
   // for the button and the toast, `skipped` the entries passed over that aren't in the library.
@@ -237,6 +249,28 @@ function ReaderContent() {
     return { 'Content-Type': 'application/json' };
   }, []);
 
+  // Every progress save goes through here. Saved pages can be read without a connection, but a save made then
+  // doesn't get through: the newest one is sent again once the browser is back online (beta.067). Before, your
+  // place stayed where the connection went until the next page turn.
+  const lastSaveRef = useRef<{ body: string, lost: boolean } | null>(null);
+  const sendProgress = useCallback(async (body: string) => {
+    const save = { body, lost: false };
+    lastSaveRef.current = save;
+    try {
+        const res = await fetch('/api/progress', { method: 'POST', headers: getAuthHeaders(), body });
+        save.lost = !res.ok;
+    } catch {
+        save.lost = true;
+    }
+  }, [getAuthHeaders]);
+  const saveProgress = useCallback((currentPage: number) =>
+    sendProgress(JSON.stringify({ filePath, currentPage, totalPages: pages.length })), [sendProgress, filePath, pages.length]);
+  useEffect(() => {
+    const sendAgain = () => { if (lastSaveRef.current?.lost) sendProgress(lastSaveRef.current.body); };
+    window.addEventListener('online', sendAgain);
+    return () => window.removeEventListener('online', sendAgain);
+  }, [sendProgress]);
+
   // Flag/unflag the page on screen (by entry NAME — the unit the Page Manager works in).
   const toggleFlagCurrentPage = () => {
     const name = pages[currentIndex];
@@ -256,12 +290,8 @@ function ReaderContent() {
   const flushProgress = useCallback(async () => {
     if (!isReadyToSync || !filePath || pages.length === 0 || syncedPageRef.current === currentIndex) return;
     syncedPageRef.current = currentIndex;
-    await fetch('/api/progress', {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ filePath, currentPage: currentIndex, totalPages: pages.length })
-    }).catch(() => {});
-  }, [isReadyToSync, filePath, pages.length, currentIndex, getAuthHeaders]);
+    await saveProgress(currentIndex);
+  }, [isReadyToSync, filePath, pages.length, currentIndex, saveProgress]);
 
   // Close intercept: pending tags save silently first (#199 round 2 — additive and non-destructive,
   // so no review step needed; a failed save toasts but never traps the user in the reader), then the
@@ -311,6 +341,7 @@ function ReaderContent() {
     setIsReadyToSync(false);
     setPrefsLoaded(false);
     setPages([]);
+    setNaturalSizes({}); // page names repeat from issue to issue
     setFlaggedPages(new Set());
     setPendingTags(emptyPendingTags());
     setIssueId(null);
@@ -422,15 +453,11 @@ function ReaderContent() {
         // writing the page now would unfinish it (beta.061).
         if (openedFinishedRef.current && currentIndex === syncedPageRef.current) return;
         syncedPageRef.current = currentIndex;
-        fetch('/api/progress', {
-            method: 'POST',
-            headers: getAuthHeaders(),
-            body: JSON.stringify({ filePath, currentPage: currentIndex, totalPages: pages.length })
-        });
+        saveProgress(currentIndex);
     }, 1500);
 
     return () => clearTimeout(timer);
-  }, [currentIndex, pages.length, filePath, loading, isReadyToSync, getAuthHeaders]);
+  }, [currentIndex, pages.length, loading, isReadyToSync, saveProgress]);
 
   // Persist reader settings per series (debounced). Gated on prefsLoaded so the defaults/merge on
   // first load don't overwrite the user's saved prefs before they've been fetched.
@@ -447,91 +474,46 @@ function ReaderContent() {
   }, [settings, prefsLoaded, seriesId, getAuthHeaders]);
 
   const getStep = useCallback(() => {
-    if (settings.pageLayout === 'single' || settings.readingMode === 'webtoon') return 1;
-    if (settings.pageLayout === 'double') return 2;
-    if (settings.pageLayout === 'double-no-cover') return currentIndex === 0 ? 1 : 2;
+    if (pageLayout === 'single' || settings.readingMode === 'webtoon') return 1;
+    if (pageLayout === 'double') return 2;
+    if (pageLayout === 'double-no-cover') return currentIndex === 0 ? 1 : 2;
     return 1;
-  }, [settings.pageLayout, settings.readingMode, currentIndex]);
+  }, [pageLayout, settings.readingMode, currentIndex]);
 
-  // PWA Offline Caching & Local URL resolution
-  const loadCachedPage = useCallback(async (pageName: string) => {
-    if (!pageName || pageUrls[pageName]) return;
-    const cacheKey = `omnibus_cache_${filePath}_${pageName}`;
-    try {
-        const cachedBlob = await localforage.getItem<Blob>(cacheKey);
-        if (cachedBlob) {
-            setPageUrls(prev => ({ ...prev, [pageName]: URL.createObjectURL(cachedBlob) }));
-        }
-    } catch (e) {}
-  }, [filePath, pageUrls]);
+  // Where a page's picture comes from: this device when it's saved there, otherwise the server.
+  const livePageUrl = (pageName: string) =>
+    `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${cropMargins}`;
+  const getPageUrl = (pageName: string) => (pageName ? savedUrls[pageName] ?? livePageUrl(pageName) : "");
 
-  const getPageUrl = useCallback((pageName: string) => {
-    if (!pageName) return "";
-    if (pageUrls[pageName]) return pageUrls[pageName];
-    // Dynamic fallback to the API route with cropping setting
-    return `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}`;
-  }, [pageUrls, filePath, settings.cropMargins]);
-
+  // The next three turns' pages are loaded and decoded ahead, so a turn is instant.
+  const ahead: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+      const next = currentIndex + getStep() * i;
+      ahead.push(...pages.slice(next, next + (pageLayout.includes('double') ? 2 : 1)).map(getPageUrl));
+  }
+  const preload = ahead.join('\n');
   useEffect(() => {
-      if (!pages.length || !filePath) return;
-      
-      const preloadImage = (index: number) => {
-          if (index >= pages.length) return;
-          const pageName = pages[index];
-          
-          loadCachedPage(pageName).then(() => {
-              // Preload into browser memory whether cached or live; decode ahead so the page swap is instant.
-              const img = new Image();
-              img.src = getPageUrl(pageName);
-              if ('decode' in img) img.decode().catch(() => {});
-          });
-      };
-
-      const step = getStep();
-      for (let i = 1; i <= 3; i++) {
-          preloadImage(currentIndex + (step * i));
-          if (settings.pageLayout.includes('double')) preloadImage(currentIndex + (step * i) + 1);
+      if (!preload) return;
+      for (const url of preload.split('\n')) {
+          const img = new Image();
+          img.src = url;
+          if ('decode' in img) img.decode().catch(() => {});
       }
-  }, [currentIndex, pages, filePath, getStep, settings.pageLayout, loadCachedPage, getPageUrl]);
+  }, [preload]);
 
   // Clear the page-load error overlay whenever the page changes or the pages reload.
   useEffect(() => { setPageLoadError(false); }, [currentIndex, pages]);
-
-  // Cleanup object URLs on unmount
-  useEffect(() => {
-      return () => {
-          Object.values(pageUrls).forEach(url => {
-              if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-          });
-      };
-  }, [pageUrls]);
 
   const handleMakeOffline = async () => {
       if (isCaching || !filePath || pages.length === 0) return;
       setIsCaching(true);
       setCacheProgress(0);
-      let downloaded = 0;
-      
-      for (const pageName of pages) {
-          const cacheKey = `omnibus_cache_${filePath}_${pageName}`;
-          try {
-              const exists = await localforage.getItem(cacheKey);
-              if (!exists) {
-                  const res = await fetch(`/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}`);
-                  if (res.ok) {
-                      const blob = await res.blob();
-                      await localforage.setItem(cacheKey, blob);
-                  }
-              }
-          } catch (e) {
-              console.error("Failed to cache page", pageName, e);
-          }
-          downloaded++;
-          setCacheProgress(Math.round((downloaded / pages.length) * 100));
-      }
-      
+      const missing = await savePages(livePageUrl, setCacheProgress);
       setIsCaching(false);
-      toast({ title: "Available Offline", description: "Issue has been fully downloaded to your device." });
+      // Opening an issue still asks the server for its page list, so what this gives is reading on in the open one.
+      toast(missing === 0
+          ? { title: "Saved on This Device", description: `Every page of ${issueName} is saved. Keep it open and you can read on without a connection.` }
+          : { title: "Not Every Page Was Saved", description: `${missing} of ${pages.length} pages of ${issueName} couldn't be saved. Press Offline again to try those.`, variant: "destructive" });
   };
 
   // The route is /api/progress/bookmarks; from v1.0.7-beta.004 until beta.011 the reader called
@@ -590,19 +572,23 @@ function ReaderContent() {
   }, []);
 
   const triggerPageToast = useCallback(() => {
+      if (showUI) return; // the bottom bar says it
       setShowPageToast(true);
       if (hideToastTimeout.current) clearTimeout(hideToastTimeout.current);
       hideToastTimeout.current = setTimeout(() => setShowPageToast(false), 1500);
-  }, []);
+  }, [showUI]);
 
   const nextPage = useCallback(() => {
+    // beta.071: an issue still opening, or one that couldn't be opened, has no page to turn. It counted as
+    // past its last one, so the key (or a tap) marked the issue read.
+    if (pages.length === 0) return;
     const step = getStep();
     if (currentIndex < pages.length - step) {
         setCurrentIndex(prev => prev + step);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (currentIndex < pages.length - 1) {
         setCurrentIndex(pages.length - 1);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (!nextIssue) {
         // Turning past the last page finishes the issue, as moving on to the next one does. A 1-page
         // file can't be finished by reaching its last page - that's the page it opens at (beta.061).
@@ -610,23 +596,14 @@ function ReaderContent() {
             setIsMarkedRead(true);
             openedFinishedRef.current = true;
             syncedPageRef.current = currentIndex; // Close mustn't overwrite the finish with the page on screen
-            fetch('/api/progress', {
-                method: 'POST',
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ filePath, currentPage: pages.length, totalPages: pages.length })
-            }).catch(() => {});
+            saveProgress(pages.length);
         }
     } else {
-        // Force sync the current issue as 100% complete before moving on
-        fetch('/api/progress', {
-            method: 'POST',
-            headers: getAuthHeaders(),
-            body: JSON.stringify({
-                filePath,
-                currentPage: pages.length,
-                totalPages: pages.length
-            })
-        }).catch(() => {});
+        // Force sync the current issue as 100% complete before moving on - and nothing after it writes the page
+        // on screen over that, as above (beta.071).
+        openedFinishedRef.current = true;
+        syncedPageRef.current = currentIndex;
+        saveProgress(pages.length);
 
         const skipped = nextIssue.list?.skipped ?? 0;
         toast(nextIssue.list
@@ -635,16 +612,39 @@ function ReaderContent() {
         // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
         router.replace(nextIssue.href);
     }
-  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders, isMarkedRead]);
+  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, triggerPageToast, saveProgress, isMarkedRead]);
 
   const prevPage = useCallback(() => {
     if (currentIndex > 0) {
-        let step = (settings.pageLayout === 'double') ? 2 : (settings.pageLayout === 'double-no-cover' && currentIndex === 1) ? 1 : 2;
-        if (settings.pageLayout === 'single') step = 1;
+        let step = (pageLayout === 'double') ? 2 : (pageLayout === 'double-no-cover' && currentIndex === 1) ? 1 : 2;
+        if (pageLayout === 'single') step = 1;
         setCurrentIndex(prev => Math.max(0, prev - step));
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     }
-  }, [currentIndex, settings.pageLayout, showUI, triggerPageToast]);
+  }, [currentIndex, pageLayout, triggerPageToast]);
+
+  // Next and back, a panel at a time while guided view is on; otherwise exactly nextPage and prevPage.
+  const { view: guidedPage, panel, hasNext: panelsAhead, hasPrev: panelsBehind, goForward, goBack } = useGuidedView({
+      on: guided, filePath, pages, currentIndex, readingMode: settings.readingMode, wholeFirst: settings.guidedWholeFirst,
+      pictures: naturalSizes, screen: viewport, nextPage, prevPage, onStep: triggerPageToast,
+  });
+
+  // The top bar's button and the G key. It says so in words: on a page without panels nothing else would change.
+  const toggleGuidedView = useCallback(() => {
+      if (settings.readingMode === 'webtoon') {
+          toast({ title: "Guided View isn't available in Webtoon mode" });
+          return;
+      }
+      setSettings(s => ({ ...s, guidedView: !guided }));
+      toast(guided
+          ? { title: "Guided View Off" }
+          : { title: "Guided View On", description: "One panel at a time. A page without clear panels is shown whole." });
+  }, [guided, settings.readingMode, toast]);
+
+  // The canvas doesn't scroll in guided view: how far a zoomed page was scrolled would push every panel off centre.
+  useEffect(() => {
+      if (guided && scrollRef.current) { scrollRef.current.scrollLeft = 0; scrollRef.current.scrollTop = 0; }
+  }, [guided]);
 
   const handlePageJump = (e: React.FormEvent) => {
       e.preventDefault();
@@ -661,11 +661,7 @@ function ReaderContent() {
       setIsMarkedRead(newStatus);
       syncedPageRef.current = currentIndex; // #270: Close mustn't overwrite the mark with the page on screen
       openedFinishedRef.current = newStatus; // nor the opening save still pending from the debounce (beta.061)
-      await fetch('/api/progress', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ filePath, currentPage: newStatus ? pages.length : 0, totalPages: pages.length })
-      });
+      await saveProgress(newStatus ? pages.length : 0);
       toast({ title: newStatus ? "Marked as Read" : "Marked as Unread" });
   };
 
@@ -685,16 +681,16 @@ function ReaderContent() {
 
   const handleTouchEnd = () => {
       if (multiTouchRef.current) return; // a pinch just ended — don't treat it as a swipe
-      if (zoomLevel !== 100 || settings.readingMode === 'webtoon') return;
+      if (isZoomed || settings.readingMode === 'webtoon') return;
 
       const deltaX = touchEndX.current - touchStartX.current;
       const deltaY = touchEndY.current - touchStartY.current;
 
       if (Math.abs(deltaX) > 50 && Math.abs(deltaX) > Math.abs(deltaY) * 1.5) {
           if (deltaX > 0) {
-              if (settings.readingMode === 'rtl') nextPage(); else prevPage();
+              if (settings.readingMode === 'rtl') goForward(); else goBack();
           } else {
-              if (settings.readingMode === 'rtl') prevPage(); else nextPage();
+              if (settings.readingMode === 'rtl') goBack(); else goForward();
           }
       }
   };
@@ -708,6 +704,7 @@ function ReaderContent() {
 
   // Keep a ref copy of the zoom level so the native pinch listener reads the latest value without re-binding.
   useEffect(() => { zoomRef.current = zoomLevel; }, [zoomLevel]);
+  useEffect(() => { guidedRef.current = guided; }, [guided]);
 
   // Two-finger pinch-to-zoom on touch devices. Uses native non-passive listeners so preventDefault can
   // stop the container scrolling/native-gesturing mid-pinch (the app disables browser pinch globally via
@@ -727,6 +724,7 @@ function ReaderContent() {
       const onMove = (e: TouchEvent) => {
           if (pinchRef.current.active && e.touches.length === 2) {
               e.preventDefault();
+              if (guidedRef.current) return;
               const ratio = distance(e.touches) / pinchRef.current.startDist;
               setZoomLevel(Math.min(300, Math.max(50, Math.round(pinchRef.current.startZoom * ratio))));
           }
@@ -750,8 +748,8 @@ function ReaderContent() {
       };
   }, [loading, settings.readingMode]);
 
-  const handleLeftClick = (e: React.MouseEvent) => { e.stopPropagation(); if (settings.readingMode === 'rtl') nextPage(); else prevPage(); };
-  const handleRightClick = (e: React.MouseEvent) => { e.stopPropagation(); if (settings.readingMode === 'rtl') prevPage(); else nextPage(); };
+  const handleLeftClick = (e: React.MouseEvent) => { e.stopPropagation(); if (settings.readingMode === 'rtl') goForward(); else goBack(); };
+  const handleRightClick = (e: React.MouseEvent) => { e.stopPropagation(); if (settings.readingMode === 'rtl') goBack(); else goForward(); };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -760,18 +758,24 @@ function ReaderContent() {
       // defaultPrevented as well: Radix uses the Escape first and marks it, and a real key press lets
       // React close the dialog before this listener runs - by then "is one open" already says no.
       if (isJumping || e.defaultPrevented || settingsOpen || tagDialogOpen || pageManagerOpen) return;
-      if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') prevPage(); else nextPage(); }
-      if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') nextPage(); else prevPage(); }
+      // An arrow also moves the page slider while that has the focus (it does once it's been dragged): the
+      // page would turn twice, or turn when only the panel should.
+      if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && e.target instanceof HTMLInputElement && e.target.type === 'range') e.preventDefault();
+      if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') goBack(); else goForward(); }
+      if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') goForward(); else goBack(); }
       if (e.key === 'Escape') { if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
+      // With Ctrl or Cmd it's the browser's own (find the next match); held down, it's still one press.
+      if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) toggleGuidedView();
+      if (guided) return; // guided view is the zoom
       if (e.key === '=' || e.key === '+') setZoomLevel(z => Math.min(z + 10, 300));
       if (e.key === '-') setZoomLevel(z => Math.max(z - 10, 50));
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, isJumping, handleReaderClose, settingsOpen, tagDialogOpen, pageManagerOpen]);
+  }, [goForward, goBack, router, settings.readingMode, guided, toggleGuidedView, isFullscreen, isJumping, handleReaderClose, settingsOpen, tagDialogOpen, pageManagerOpen]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
-      if (zoomLevel === 100) return;
+      if (!isZoomed) return;
       setIsDragging(true);
       setDragDistance(0);
       if (scrollRef.current) {
@@ -792,7 +796,7 @@ function ReaderContent() {
   const handleMouseUp = () => setIsDragging(false);
 
   const handleClickCanvas = () => {
-      if (zoomLevel !== 100 && dragDistance > 5) return;
+      if (isZoomed && dragDistance > 5) return;
       setShowUI(!showUI);
   };
 
@@ -803,8 +807,7 @@ function ReaderContent() {
   const hideCursor = isIdle && !uiVisible;
   const currentBg = settings.backgroundColor === 'white' ? 'bg-[#f0f0f0]' : settings.backgroundColor === 'grey' ? 'bg-[#1e1e1e]' : 'bg-black';
 
-  const isZoomed = zoomLevel !== 100;
-  const isDouble = settings.pageLayout === 'double' || (settings.pageLayout === 'double-no-cover' && currentIndex !== 0);
+  const isDouble = pageLayout === 'double' || (pageLayout === 'double-no-cover' && currentIndex !== 0);
   
   const baseImgClass = `shadow-2xl ${settings.animateTransitions === 'true' ? 'transition-all duration-300' : ''}`;
   let fitClass = '';
@@ -812,6 +815,8 @@ function ReaderContent() {
   if (settings.scaleType === 'fit-height') fitClass = isDouble ? ' h-full max-w-[50%] object-contain' : ' h-full max-w-full object-contain';
   if (settings.scaleType === 'fit-width') fitClass = ' w-full h-auto object-contain';
   if (settings.scaleType === 'original') fitClass = ' w-auto h-auto max-w-none max-h-none';
+  // Guided view: the whole page on screen until its size is known, then a size and place of its own (below).
+  if (guided) fitClass = guidedPage ? ' object-contain' : ' w-full h-full object-contain';
 
   // beta.060: zoomed, a page is its size at 100% times the zoom, both sides by the same factor, with no
   // max-width/max-height or flex shrink left to squeeze one side (reader-zoom.ts). A page whose size
@@ -822,12 +827,14 @@ function ReaderContent() {
       return zoomedPageSize(natural, viewport, settings.scaleType, isDouble, zoomLevel, spreadGapPx(settings.spreadGap));
   };
   const imgClassFor = (page: string | undefined) => baseImgClass + (zoomedSize(page) ? '' : fitClass);
+  const px = (n: number) => `${Math.round(n * 100) / 100}px`; // a hundredth of a pixel: no float noise
   const imgStyleFor = (page: string | undefined): React.CSSProperties => {
-      const size = zoomedSize(page);
-      const px = (n: number) => `${Math.round(n * 100) / 100}px`; // a hundredth of a pixel: no float noise
+      const size = guidedPage?.page ?? zoomedSize(page);
       const style: React.CSSProperties = size
           ? { width: px(size.w), height: px(size.h), maxWidth: 'none', maxHeight: 'none', flexShrink: 0 }
           : {};
+      // Guided view: the page is centred on the screen, then moved so its panel is.
+      if (guidedPage) style.transform = `translate(${px(guidedPage.dx)}, ${px(guidedPage.dy)})`;
       // CSS image filters for Brightness/Contrast
       if (settings.brightness !== 100 || settings.contrast !== 100) {
           style.filter = `brightness(${settings.brightness}%) contrast(${settings.contrast}%)`;
@@ -840,10 +847,20 @@ function ReaderContent() {
       setNaturalSizes(prev => (prev[page]?.w === w && prev[page]?.h === h ? prev : { ...prev, [page]: { w, h } }));
   };
 
+  // Guided view: what isn't the panel is dimmed with the background's colour - the shadow of a box where the
+  // panel is. For a whole page that box is the screen, so nothing is dimmed and the next step closes in.
+  const lit = guidedPage && (guidedPage.panel ?? viewport);
+  const dim = settings.backgroundColor === 'white' ? 'rgba(240, 240, 240, 0.85)' : settings.backgroundColor === 'grey' ? 'rgba(30, 30, 30, 0.85)' : 'rgba(0, 0, 0, 0.85)';
+  const nextLabel = panelsAhead ? 'Next panel' : 'Next page';
+  const backLabel = panelsBehind ? 'Previous panel' : 'Previous page';
+
   const gapClass = settings.spreadGap === 'small' ? 'gap-2' : settings.spreadGap === 'large' ? 'gap-8' : 'gap-0';
 
   return (
-    <div className={`relative h-screen w-screen ${currentBg} overflow-hidden flex flex-col items-center justify-center select-none ${hideCursor ? 'cursor-none' : ''}`}>
+    <div className={`relative h-screen w-screen ${currentBg} overflow-hidden flex flex-col items-center justify-center select-none ${hideCursor ? 'cursor-none' : ''}`}
+      // On a phone h-screen runs on under the browser's own bars, and a panel in its middle would be cut off by them.
+      style={guided ? { height: '100dvh' } : undefined}
+    >
       
       {/* TRIGGER ZONES */}
       <div className="absolute top-0 left-0 w-full h-20 z-40" onMouseEnter={() => setHoverTop(true)} onMouseLeave={() => setHoverTop(false)} />
@@ -851,7 +868,7 @@ function ReaderContent() {
 
       {/* TOP BAR */}
       <div 
-        className={`absolute top-0 left-0 w-full p-4 flex justify-between items-center bg-gradient-to-b from-black/90 to-transparent transition-all duration-300 z-50 ${uiVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'}`}
+        className={`absolute top-0 left-0 w-full p-4 flex flex-wrap md:flex-nowrap justify-between items-center bg-gradient-to-b from-black/90 to-transparent transition-all duration-300 z-50 ${uiVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'}`}
         onMouseEnter={() => setHoverTop(true)} 
         onMouseLeave={() => setHoverTop(false)}
       >
@@ -861,7 +878,7 @@ function ReaderContent() {
             </Button>
             
             {/* Zoom Controls */}
-            {settings.readingMode !== 'webtoon' && (
+            {settings.readingMode !== 'webtoon' && !guided && (
                 <div className="hidden md:flex items-center bg-white/10 rounded-md border border-white/20 p-0.5 ml-4">
                     <Button variant="ghost" size="icon" aria-label="Zoom out" className="h-8 w-8 text-white hover:bg-white/20" onClick={() => setZoomLevel(z => Math.max(z - 10, 50))}><ZoomOut className="w-4 h-4" /></Button>
                     <span className="text-white text-xs font-mono w-12 text-center">{zoomLevel}%</span>
@@ -871,7 +888,8 @@ function ReaderContent() {
             )}
         </div>
         
-        <div className="flex flex-col items-center text-white text-center max-w-[50%] absolute left-1/2 -translate-x-1/2">
+        {/* On a phone a long title lay over the buttons and took their taps: there it has a line of its own (beta.068). */}
+        <div className="flex flex-col items-center text-white text-center pointer-events-none order-last w-full md:order-none md:w-auto md:max-w-[50%] md:absolute md:left-1/2 md:-translate-x-1/2">
           <span className="font-bold text-sm md:text-base truncate w-full tracking-tight">{seriesName}</span>
           <span className="opacity-70 text-xs truncate w-full">{issueName}</span>
         </div>
@@ -882,7 +900,7 @@ function ReaderContent() {
                 className="text-white hover:bg-white/20 hidden sm:flex font-bold text-xs" 
                 onClick={handleMakeOffline} 
                 disabled={isCaching}
-                title="Download issue for offline reading"
+                title="Save this issue's pages on this device, to read on without a connection"
             >
                 {isCaching ? (
                     <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> {cacheProgress}%</>
@@ -890,6 +908,19 @@ function ReaderContent() {
                     <><CloudDownload className="w-4 h-4 mr-2" /> Offline</>
                 )}
             </Button>
+            {settings.readingMode !== 'webtoon' && (
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    className={`text-white hover:bg-white/20 ${guided ? 'text-primary' : ''}`}
+                    onClick={toggleGuidedView}
+                    aria-label="Guided View"
+                    aria-pressed={guided}
+                    title="Guided View: one panel at a time (G)"
+                >
+                    <Focus className="w-5 h-5" />
+                </Button>
+            )}
             <Button
                 variant="ghost"
                 size="icon"
@@ -1005,11 +1036,22 @@ function ReaderContent() {
                   )}
               </div>
               
+              {/* GUIDED VIEW: everything but the panel, dimmed */}
+              {lit && (
+                  <div
+                      key={`lit-${currentIndex}`}
+                      aria-hidden="true"
+                      data-testid="panel-light"
+                      className={`absolute inset-0 m-auto z-10 pointer-events-none ${settings.animateTransitions === 'true' ? 'transition-all duration-300' : ''}`}
+                      style={{ width: px(lit.w), height: px(lit.h), boxShadow: `0 0 0 200vmax ${dim}` }}
+                  />
+              )}
+
               {/* HOVER CLICK ZONES (Disabled when zooming to not interfere with panning) */}
               {!isZoomed && (
                   <>
-                      <button type="button" aria-label={settings.readingMode === 'rtl' ? "Next page" : "Previous page"} className={`absolute inset-y-0 left-0 w-[25%] z-20 bg-transparent border-0 p-0 ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`} onClick={handleLeftClick} title={settings.readingMode === 'rtl' ? "Next" : "Previous"} />
-                      <button type="button" aria-label={settings.readingMode === 'rtl' ? "Previous page" : "Next page"} className={`absolute inset-y-0 right-0 w-[25%] z-20 bg-transparent border-0 p-0 ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`} onClick={handleRightClick} title={settings.readingMode === 'rtl' ? "Previous" : "Next"} />
+                      <button type="button" aria-label={settings.readingMode === 'rtl' ? nextLabel : backLabel} className={`absolute inset-y-0 left-0 w-[25%] z-20 bg-transparent border-0 p-0 ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`} onClick={handleLeftClick} title={settings.readingMode === 'rtl' ? "Next" : "Previous"} />
+                      <button type="button" aria-label={settings.readingMode === 'rtl' ? backLabel : nextLabel} className={`absolute inset-y-0 right-0 w-[25%] z-20 bg-transparent border-0 p-0 ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`} onClick={handleRightClick} title={settings.readingMode === 'rtl' ? "Previous" : "Next"} />
                   </>
               )}
 
@@ -1028,9 +1070,15 @@ function ReaderContent() {
       {/* TRANSIENT PAGE INDICATOR */}
       {!uiVisible && settings.readingMode !== 'webtoon' && (
           <div className={`absolute bottom-6 right-6 z-40 bg-black/80 backdrop-blur-md text-white px-3 py-1.5 rounded-full text-xs font-bold tracking-widest uppercase transition-opacity duration-300 pointer-events-none ${showPageToast ? 'opacity-100' : 'opacity-0'}`}>
-              Page {currentIndex + 1} / {pages.length}
+              Page {currentIndex + 1} / {pages.length}{panel && ` · Panel ${panel.number} / ${panel.of}`}
           </div>
       )}
+
+      {/* The same, read out while guided view is on: what changed, so a step says only the panel. */}
+      <div aria-live="polite" className="sr-only" data-testid="reader-place">
+          <p aria-atomic="true">{guided && `Page ${currentIndex + 1} of ${pages.length}`}</p>
+          <p aria-atomic="true">{panel && `Panel ${panel.number} of ${panel.of}`}</p>
+      </div>
 
       {/* BOTTOM BAR / SCRUBBER */}
       {settings.readingMode !== 'webtoon' && (
@@ -1042,7 +1090,7 @@ function ReaderContent() {
             <div className="flex justify-between items-center gap-2 md:gap-4 max-w-5xl mx-auto w-full pb-2 md:pb-0">
                 <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0 hidden sm:flex" onClick={() => setCurrentIndex(0)} disabled={currentIndex === 0}><SkipBack className="w-5 h-5" /></Button>
                 
-                <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0" onClick={prevPage} disabled={currentIndex === 0}>
+                <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0" onClick={goBack} disabled={currentIndex === 0 && !panelsBehind}>
                     {settings.readingMode === 'rtl' ? <ChevronRight className="w-8 h-8" /> : <ChevronLeft className="w-8 h-8" />}
                 </Button>
                 
@@ -1075,11 +1123,12 @@ function ReaderContent() {
                         </form>
                     ) : (
                         <span 
-                            className="text-white text-[11px] sm:text-xs font-bold opacity-80 uppercase tracking-widest cursor-pointer hover:text-primary hover:bg-white/10 px-3 py-1 rounded transition-colors z-20"
+                            className="text-white text-[11px] sm:text-xs font-bold opacity-80 uppercase tracking-widest whitespace-nowrap cursor-pointer hover:text-primary hover:bg-white/10 px-3 py-1 rounded transition-colors z-20"
                             onClick={() => { setIsJumping(true); setJumpInput((currentIndex + 1).toString()); }}
                             title="Click to jump to page"
                         >
                             Page {currentIndex + 1} <span className="text-white/50">of</span> {pages.length}
+                            {panel && <> <span className="text-white/50">·</span> Panel {panel.number} <span className="text-white/50">of</span> {panel.of}</>}
                         </span>
                     )}
 
@@ -1098,7 +1147,7 @@ function ReaderContent() {
                     <Button variant="default" className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold shadow-lg shrink-0 gap-2 text-xs sm:text-sm border-0" onClick={nextPage} title={`Next: ${nextIssue.name}`}>{nextIssue.list ? 'Next in List' : 'Next Issue'} <BookOpen className="w-4 h-4 hidden sm:block" /></Button>
                 ) : (
                     <>
-                        <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0" onClick={nextPage} disabled={currentIndex >= pages.length - 1}>
+                        <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0" onClick={goForward} disabled={currentIndex >= pages.length - 1 && !panelsAhead}>
                              {settings.readingMode === 'rtl' ? <ChevronLeft className="w-8 h-8" /> : <ChevronRight className="w-8 h-8" />}
                         </Button>
                         <Button variant="ghost" size="icon" className="text-white hover:bg-white/20 shrink-0 hidden sm:flex" onClick={() => setCurrentIndex(pages.length - 1)} disabled={currentIndex >= pages.length - 1}><SkipForward className="w-5 h-5" /></Button>
@@ -1133,7 +1182,7 @@ function ReaderContent() {
                                           <SelectItem value="webtoon" className="focus:bg-primary/10 focus:text-primary">Webtoon</SelectItem>
                                       </SelectContent>
                                   </Select>
-                                  <Select value={settings.pageLayout} onValueChange={(v) => setSettings(s => ({...s, pageLayout: v}))} disabled={settings.readingMode === 'webtoon'}>
+                                  <Select value={settings.pageLayout} onValueChange={(v) => setSettings(s => ({...s, pageLayout: v}))} disabled={settings.readingMode === 'webtoon' || guided}>
                                       <SelectTrigger className="h-10 text-xs sm:text-sm border-border bg-background"><SelectValue /></SelectTrigger>
                                       <SelectContent className="bg-popover border-border">
                                           <SelectItem value="single" className="focus:bg-primary/10 focus:text-primary">Single Page</SelectItem>
@@ -1145,12 +1194,37 @@ function ReaderContent() {
                           </div>
                       </div>
 
+                      {/* Guided View (beta.066) */}
+                      <div className="grid grid-cols-[30px_1fr] items-center gap-3">
+                          <Focus className="w-5 h-5 text-muted-foreground justify-self-center" />
+                          <div className="grid gap-1.5">
+                              <div className="flex items-center justify-between">
+                                  <Label className="text-[10px] sm:text-xs uppercase tracking-wider text-muted-foreground font-bold cursor-pointer" htmlFor="guided-view-toggle">Guided View</Label>
+                                  <Switch id="guided-view-toggle" checked={settings.guidedView} onCheckedChange={(v) => setSettings(s => ({...s, guidedView: v}))} disabled={settings.readingMode === 'webtoon'} />
+                              </div>
+                              <p className="text-[10px] text-muted-foreground">
+                                  {settings.readingMode === 'webtoon'
+                                      ? "Not available in Webtoon mode."
+                                      : "Zooms in on one panel at a time, in reading order. A page without clear panels is shown whole."}
+                              </p>
+                              {guided && (
+                                  <>
+                                      <div className="flex items-center justify-between">
+                                          <Label className="text-[10px] sm:text-xs uppercase tracking-wider text-muted-foreground font-bold cursor-pointer" htmlFor="guided-whole-first-toggle">Show the Whole Page First</Label>
+                                          <Switch id="guided-whole-first-toggle" checked={settings.guidedWholeFirst} onCheckedChange={(v) => setSettings(s => ({...s, guidedWholeFirst: v}))} />
+                                      </div>
+                                      <p className="text-[10px] text-muted-foreground">While Guided View is on, pages show one at a time, and zoom, Scale Type and Auto-Crop are off.</p>
+                                  </>
+                              )}
+                          </div>
+                      </div>
+
                       {/* Manga Spread Gutter Setup */}
                       <div className="grid grid-cols-[30px_1fr] items-center gap-3">
                           <AlignHorizontalSpaceAround className="w-5 h-5 text-muted-foreground justify-self-center" />
                           <div className="grid gap-1.5">
                               <Label className="text-[10px] sm:text-xs uppercase tracking-wider text-muted-foreground font-bold">2-Page Spread Gutter</Label>
-                              <Select value={settings.spreadGap} onValueChange={(v) => setSettings(s => ({...s, spreadGap: v}))} disabled={settings.pageLayout === 'single' || settings.readingMode === 'webtoon'}>
+                              <Select value={settings.spreadGap} onValueChange={(v) => setSettings(s => ({...s, spreadGap: v}))} disabled={pageLayout === 'single' || settings.readingMode === 'webtoon'}>
                                   <SelectTrigger className="h-10 text-xs sm:text-sm border-border bg-background"><SelectValue /></SelectTrigger>
                                   <SelectContent className="bg-popover border-border">
                                       <SelectItem value="none" className="focus:bg-primary/10 focus:text-primary">Seamless (No Gap)</SelectItem>
@@ -1165,7 +1239,7 @@ function ReaderContent() {
                           <MonitorPlay className="w-5 h-5 text-muted-foreground justify-self-center" />
                           <div className="grid gap-1.5">
                               <Label className="text-[10px] sm:text-xs uppercase tracking-wider text-muted-foreground font-bold">Scale Type</Label>
-                              <Select value={settings.scaleType} onValueChange={(v) => setSettings(s => ({...s, scaleType: v}))} disabled={settings.readingMode === 'webtoon'}>
+                              <Select value={settings.scaleType} onValueChange={(v) => setSettings(s => ({...s, scaleType: v}))} disabled={settings.readingMode === 'webtoon' || guided}>
                                   <SelectTrigger className="h-10 text-xs sm:text-sm border-border bg-background"><SelectValue /></SelectTrigger>
                                   <SelectContent className="bg-popover border-border">
                                       <SelectItem value="screen" className="focus:bg-primary/10 focus:text-primary">Screen (Fit Best)</SelectItem>
@@ -1182,7 +1256,7 @@ function ReaderContent() {
                           <div className="grid gap-1.5">
                               <div className="flex items-center justify-between">
                                   <Label className="text-[10px] sm:text-xs uppercase tracking-wider text-muted-foreground font-bold cursor-pointer" htmlFor="auto-crop-toggle">Auto-Crop Margins</Label>
-                                  <Switch id="auto-crop-toggle" checked={settings.cropMargins} onCheckedChange={(v) => setSettings(s => ({...s, cropMargins: v}))} />
+                                  <Switch id="auto-crop-toggle" checked={settings.cropMargins} onCheckedChange={(v) => setSettings(s => ({...s, cropMargins: v}))} disabled={guided} />
                               </div>
                               <p className="text-[10px] text-muted-foreground">Automatically removes solid white or black borders from pages to maximize screen space.</p>
                           </div>

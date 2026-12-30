@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
     requestFindMany: vi.fn(),
     requestUpdate: vi.fn(),
     requestUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    requestCount: vi.fn().mockResolvedValue(0),
+    settleDuplicateOnLink: vi.fn(async (_link: string, _id: string): Promise<{ action: string }> => ({ action: 'download' })),
     systemSettingFindUnique: vi.fn(),
     systemSettingFindMany: vi.fn(),
     jobLockFindUnique: vi.fn(),
@@ -24,7 +26,7 @@ const mocks = vi.hoisted(() => ({
 // 2. Mock dependencies safely
 vi.mock('@/lib/db', () => ({
     prisma: {
-        request: { findMany: mocks.requestFindMany, update: mocks.requestUpdate, updateMany: mocks.requestUpdateMany },
+        request: { findMany: mocks.requestFindMany, update: mocks.requestUpdate, updateMany: mocks.requestUpdateMany, count: mocks.requestCount },
         systemSetting: { findUnique: mocks.systemSettingFindUnique, findMany: mocks.systemSettingFindMany },
         jobLock: { findUnique: mocks.jobLockFindUnique, create: mocks.jobLockCreate, updateMany: mocks.jobLockUpdateMany },
         jobLog: { create: mocks.jobLogCreate },
@@ -35,6 +37,7 @@ vi.mock('@/lib/db', () => ({
 
 // The 60s tick now runs the stuck-job heal first (issue #183); stub it so these download-checker
 // suites stay deterministic (job-heal has its own unit suite).
+vi.mock('@/lib/request-dedupe', () => ({ settleDuplicateOnLink: mocks.settleDuplicateOnLink }));
 vi.mock('@/lib/job-heal', () => ({ healStuckJobs: vi.fn().mockResolvedValue(0) }));
 
 vi.mock('@/lib/download-clients', () => ({
@@ -209,8 +212,9 @@ describe('Cron Logic: Automated Download Checker', () => {
         const deadLink = 'http://getcomics/batch-pack.cbz';
 
         mocks.requestFindMany.mockImplementation(async (args) => {
-            // The terminal-dead-lead query (STALLED, retryCount >= 3) — return one dead lead.
-            if (args.where.status === 'STALLED' && args.where.retryCount?.gte === 3) {
+            // The terminal-dead-lead query (STALLED, retryCount >= 3) — return one dead lead. Not one held for a
+            // paused service: that one is tried again (beta.070).
+            if (args.where.status === 'STALLED' && args.where.heldFor === null && args.where.retryCount?.gte === 3) {
                 return [{ downloadLink: deadLink }];
             }
             // The retryable-stalled query (retryCount < 3) and any DOWNLOADING query — nothing here.
@@ -262,7 +266,7 @@ describe('Cron Logic: Automated Download Checker', () => {
         const pastDate = new Date(Date.now() - 10 * 60 * 1000);
         mocks.requestFindMany.mockImplementation(async (args) => {
             if (args.where.directDownloadAt) throw new Error('database is locked');
-            if (args.where.status === 'STALLED' && args.where.retryCount?.lt === 3) return [{
+            if (args.where.status === 'STALLED' && args.where.OR) return [{
                 id: 'req_stalled_2', status: 'STALLED', retryCount: 0, updatedAt: pastDate,
                 downloadLink: 'http://getcomics/file2.cbz', activeDownloadName: 'Batman 02'
             }];
@@ -288,7 +292,9 @@ describe('Cron Logic: Automated Download Checker', () => {
             downloadLink: 'https://getcomics.org/dls/' + id, activeDownloadName: 'Saga ' + id, heldFor: 'getcomics_main', ...extra,
         });
         const tick = async (rows: any[], settings: { key: string; value: string }[] = []) => {
-            mocks.requestFindMany.mockImplementation(async (args: any) => args.where.status === 'STALLED' ? rows : []);
+            // The rows the retry query asks for: under three tries, or held (beta.070).
+            const asked = (r: any, w: any) => !w.OR || w.OR.some((o: any) => o.retryCount ? r.retryCount < o.retryCount.lt : o.heldFor?.not === null && r.heldFor !== null);
+            mocks.requestFindMany.mockImplementation(async (args: any) => args.where.status === 'STALLED' && args.where.OR ? rows.filter(r => asked(r, args.where)) : []);
             mocks.systemSettingFindUnique.mockImplementation(async (args: any) => args.where.key === 'download_retry_delay' ? { value: '5' } : null);
             mocks.systemSettingFindMany.mockResolvedValue([{ key: 'download_path', value: '/downloads' }, ...settings]);
             mocks.getAllActiveDownloads.mockResolvedValue([]);
@@ -321,6 +327,65 @@ describe('Cron Logic: Automated Download Checker', () => {
             await tick([held('new', 1), held('old', 50), held('mid', 20), held('pd', 5, { heldFor: 'pixeldrain', downloadLink: 'https://pixeldrain.com/u/pd' })]);
             const tried = mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3]);
             expect(tried).toEqual(['old', 'mid', 'pd']);
+        });
+
+        it('tries one held on its last try again too, and not one that is out of tries (beta.070)', async () => {
+            await tick([held('last', 10, { retryCount: 3 }), held('dead', 10, { retryCount: 3, heldFor: null })]);
+            expect(mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3])).toEqual(['last']);
+        });
+
+        // beta.070: several requests held on one link (a pack, one issue two people asked for).
+        describe('one link, one download', () => {
+            const link = 'https://getcomics.org/dls/pack';
+            beforeEach(() => {
+                mocks.requestCount.mockReset().mockResolvedValue(0);
+                mocks.settleDuplicateOnLink.mockReset().mockResolvedValue({ action: 'download' });
+            });
+
+            it('downloads it for the one held longest; the others wait, and a later tick asks again', async () => {
+                let finish!: (ok: boolean) => void;
+                mocks.downloadDirectFile.mockReturnValue(new Promise<boolean>(r => { finish = r; }));
+                const rows = [held('new', 1, { downloadLink: link }), held('old', 50, { downloadLink: link })];
+                await tick(rows);
+                expect(mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3])).toEqual(['old']);
+                expect(mocks.requestUpdate.mock.calls.map((c: any[]) => c[0].where.id)).toEqual(['old']);
+                await tick([rows[0]]);
+                expect(mocks.downloadDirectFile).toHaveBeenCalledTimes(1);
+
+                finish(false);
+                await new Promise(r => setTimeout(r, 0));
+                await tick([rows[0]]);
+                expect(mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3])).toEqual(['old', 'new']);
+            });
+
+            it("waits for a download of it that something else started, spending none of the minute's two", async () => {
+                mocks.requestCount.mockImplementation(async (args: any) => args.where.downloadLink === link ? 1 : 0);
+                await tick([held('waits', 90, { downloadLink: link }), held('b', 50), held('c', 20)]);
+                expect(mocks.requestCount).toHaveBeenCalledWith({ where: { downloadLink: link, id: { not: 'waits' }, status: 'DOWNLOADING', directDownloadAt: { not: null } } });
+                expect(mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3])).toEqual(['b', 'c']);
+                expect(mocks.requestUpdate.mock.calls.map((c: any[]) => c[0].where.id)).not.toContain('waits');
+            });
+
+            it('waits with a pack that is already in the watched folder', async () => {
+                mocks.settleDuplicateOnLink.mockResolvedValue({ action: 'join' });
+                await tick([held('a', 10, { downloadLink: link })]);
+                expect(mocks.settleDuplicateOnLink).toHaveBeenCalledWith(link, 'a');
+                expect(mocks.requestUpdate).toHaveBeenCalledWith({ where: { id: 'a' }, data: { status: 'IMPORTING', progress: 100 } });
+                expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+            });
+
+            it('downloads nothing for one whose link another request finished with', async () => {
+                mocks.settleDuplicateOnLink.mockResolvedValue({ action: 'settle' });
+                await tick([held('a', 10, { downloadLink: link })]);
+                expect(mocks.requestUpdate).not.toHaveBeenCalled();
+                expect(mocks.downloadDirectFile).not.toHaveBeenCalled();
+            });
+
+            it('downloads it for requests that only wait at Downloading on the link', async () => {
+                mocks.settleDuplicateOnLink.mockResolvedValue({ action: 'park' });
+                await tick([held('a', 10, { downloadLink: link })]);
+                expect(mocks.downloadDirectFile.mock.calls.map((c: any[]) => c[3])).toEqual(['a']);
+            });
         });
 
         it('leaves the ordinary retry of a request that is not held as it was', async () => {

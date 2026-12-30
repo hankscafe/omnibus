@@ -347,7 +347,12 @@ export default function AdminPage() {
     toast({ title: "Retrying...", description: "Attempting to restart download." });
     try {
         const res = await fetch('/api/request/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
-        if (res.ok) fetchRequests();
+        if (res.ok) {
+            // beta.070: what Retry did when it isn't a download starting now (a search put off, an import run again).
+            const data: { message?: string } = await res.json().catch(() => ({}));
+            if (data.message) toast({ title: "Retry", description: data.message });
+            fetchRequests();
+        }
         else toast({ title: "Retry Failed", variant: "destructive" });
     } catch (e) { toast({ title: "Error", variant: "destructive" }); }
   }
@@ -956,7 +961,7 @@ const mappedRequests = requests.map(req => {
                       )}
 
                       {pendingRequests.map((req) => {
-                        const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3);
+                        const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3) && !req.heldFor;
                         const isSelected = selectedQueueItems.has(req.id);
                         // beta.035: held for a paused service - it waits and is tried again on its own.
                         const isPaused = req.status === 'STALLED' && !!req.heldFor;

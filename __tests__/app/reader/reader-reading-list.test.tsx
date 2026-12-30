@@ -133,6 +133,18 @@ describe('Reader: next issue from a Reading List (#270)', () => {
         fireEvent.click(await screen.findByRole('button', { name: /Next Issue/ }));
         expect(nav.replace).toHaveBeenCalledWith(readerHref(CRISIS_2, '/comics/Crisis'));
     });
+
+    // beta.071: moving on finishes the issue; the save of the page on screen, still waiting, wrote over that.
+    it('leaves the issue you move on from finished while the next one opens', async () => {
+        open(fromList());
+        await atLastPage();
+        await screen.findByRole('button', { name: /Next in List/ });
+        await act(async () => { await new Promise(r => setTimeout(r, 700)); }); // saving has started, its save waits
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+        await waitFor(() => expect(nav.replace).toHaveBeenCalledTimes(1));
+        await act(async () => { await new Promise(r => setTimeout(r, 1900)); });
+        expect(events.filter(e => e.startsWith('progress:')).at(-1)).toBe('progress:3');
+    });
 });
 
 describe('Reader: closing saves the page you are on (#270)', () => {

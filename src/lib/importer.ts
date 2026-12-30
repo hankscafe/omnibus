@@ -18,6 +18,7 @@ import { STOP_WORDS } from '@/lib/utils/search-terms';
 import { COMIC_EXTENSIONS, COMIC_EXT_REGEX, IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { sanitizeFilename as sanitize } from '@/lib/utils/sanitize';
 import { WATCHED_DIR, isInsideLibraryRoot } from '@/lib/utils/paths';
+import { sharedFolder, sharedFolderReason } from '@/lib/series-folder';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { deleteUsenetSource } from '@/lib/utils/usenet-cleanup';
 import { issueFileName, issuePaddingFromSetting, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
@@ -27,7 +28,8 @@ import { readZipEntryNames } from '@/lib/utils/archive-pages';
 import { fixMagicNumberSync, signatureComicExt, SIGNATURE_BYTES } from '@/lib/utils/archive-signature';
 import { resolveUniquePathSync } from '@/lib/utils/unique-path';
 import { storedFolderProblem, storedFolderWriteProblem } from '@/lib/utils/stored-folder';
-import { requeueWithNextRelease } from '@/lib/requeue';
+import { blockedReleases, requeueWithNextRelease } from '@/lib/requeue';
+import { CLOSED_REQUEST_STATUSES } from '@/lib/request-guard';
 import { dropPendingHandoff, newImportBatchId, recordImportHandoff, recordPendingHandoff, rekeyPendingHandoff, watchedRelativePath } from '@/lib/import-handoff';
 import { getErrorMessage, errorCode } from '@/lib/utils/error';
 
@@ -923,7 +925,14 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
                 Logger.log(`[Importer] Aborting import: "${req.activeDownloadName}" does not match requested series "${series.name}" (series words missing and issue #${parsedIssue} not in this volume). Holding for manual review.`, 'warn');
                 await prisma.request.update({
                     where: { id: req.id },
-                    data: { status: 'STALLED', statusNote: `The downloaded file "${req.activeDownloadName}" doesn't match ${series.name}, so it wasn't imported. Grab the right release with Interactive Search.` }
+                    // beta.070: out of tries (the count was started over above): the retry job downloaded the same
+                    // file again every few minutes, with an alert each time. A later search skips this release -
+                    // not when a person picked the file: the request's own link and name aren't the file's.
+                    data: {
+                        status: 'STALLED', retryCount: 3,
+                        ...(opts?.sourcePathOverride ? {} : { failedLinks: blockedReleases(req.failedLinks, req.downloadLink, req.activeDownloadName) }),
+                        statusNote: `The downloaded file "${req.activeDownloadName}" doesn't match ${series.name}, so it wasn't imported. Grab the right release with Interactive Search.`,
+                    }
                 });
                 await SystemNotifier.sendAlert('download_failed', {
                     title: series.name,
@@ -1036,7 +1045,16 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
     let destFolder = "";
     // A stored folder that isn't strictly inside a library (a library root itself, or a folder
     // elsewhere on disk) is never this series' to move - the download goes to the pattern's folder.
-    const storedFolderIsOurs = isInsideLibraryRoot(series?.folderPath, libraries.map(l => l.path));
+    // beta.069: nor is one with other series' folders in it (a publisher's, for a comic loose in it).
+    const libraryRoots = libraries.map(l => l.path);
+    let storedFolderIsOurs = isInsideLibraryRoot(series?.folderPath, libraryRoots);
+    if (series?.folderPath && storedFolderIsOurs && series.folderPath !== idealDestFolder && fs.existsSync(series.folderPath)) {
+        const shared = await sharedFolder(series.folderPath, libraryRoots, [series.id]);
+        if (shared) {
+            Logger.log(`[Importer] "${series.folderPath}" stays where it is: ${sharedFolderReason(shared)}. ${series.name} is filed in ${idealDestFolder}.`, 'warn');
+            storedFolderIsOurs = false;
+        }
+    }
     if (series?.folderPath && series.folderPath.trim() !== "" && storedFolderIsOurs) {
         if (series.folderPath !== idealDestFolder && fs.existsSync(series.folderPath)) {
             try {
@@ -1593,9 +1611,17 @@ async function runImport(requestId: string, opts: { sourcePathOverride?: string 
             // another number waits for a person: its issue is still missing.
             // 15D: and only in the lane it asked for (request-lane.ts) - a request for Annual #3 isn't
             // done by the run's #3, nor the run's by an annual. A request with no lane: its number.
-            const sharing = req.downloadLink && req.downloadLink !== "PENDING_MATCH"
+            const onLink = req.downloadLink && req.downloadLink !== "PENDING_MATCH"
                 ? await prisma.request.findMany({ where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' }, include: { user: true } })
-                : [req];
+                : [];
+            // beta.070: and the request the import is for, wherever it stood. "Link to request" and an upload
+            // import for one that is Not Found, Stalled or a manual download, and only Downloading ones closed:
+            // the comic was filed and its request stayed open. Not one closed while this ran.
+            let sharing = onLink;
+            if (!onLink.some(r => r.id === req.id)) {
+                const now = await prisma.request.findUnique({ where: { id: req.id }, select: { status: true } });
+                if (now && !CLOSED_REQUEST_STATUSES.includes(now.status)) sharing = [req, ...onLink];
+            }
             let volumeNames: Map<string, string | null> | null = null;
             // beta.023: the file is filed and linked, but beside another of the same name: a person says
             // which one belongs, and nothing automatic closes the request meanwhile (reviewHeld).

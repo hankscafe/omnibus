@@ -10,7 +10,7 @@ const webNames = [...read('src', 'app', 'api', 'admin', 'backup', 'route.ts').ma
 const engine = read('omnibus-engine', 'src', 'backup.rs');
 const engineBlock = engine.slice(engine.indexOf('fn backup_tables()'), engine.indexOf('pub async fn process_backup'));
 const engineNames = [...engineBlock.matchAll(/\("(\w+)", "\w+"\)/g)].map(m => m[1]);
-const restored = new Set([...read('src', 'app', 'api', 'admin', 'restore', 'route.ts').matchAll(/backup\.data\.(\w+)/g)].map(m => m[1]));
+const restored = new Set([...read('src', 'app', 'api', 'admin', 'restore', 'route.ts').matchAll(/restore(?:Table|ByKey)\((?:backup\.)?data\.(\w+)/g)].map(m => m[1]));
 
 describe('the backup tables', () => {
     it('are the same for the web app and the engine', () => {

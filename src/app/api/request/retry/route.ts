@@ -10,6 +10,9 @@ import { omnibusQueue } from '@/lib/queue';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { settleDuplicateOnLink } from '@/lib/request-dedupe';
 import { isListImportSource } from '@/lib/request-manga';
+import { afterRateLimit, searchLater, type SearchJobData } from '@/lib/search-later';
+import { aboutUntil } from '@/lib/service-pause';
+import { JOB_PRIORITY } from '@/lib/job-priority';
 import { getErrorMessage } from '@/lib/utils/error';
 
 export const dynamic = 'force-dynamic';
@@ -38,6 +41,9 @@ export async function POST(request: NextRequest) {
 
         // --- NEW: PURGE GHOST JOBS ---
         // Find any delayed/waiting automated jobs in BullMQ related to this specific request and obliterate them
+        // beta.070: a search still to come is kept in mind - it goes back when this Retry finds nothing. It was
+        // deleted for good, so a request waiting out GetComics' rate limit stayed Pending with nothing to search it.
+        let waitingSearch: { data: SearchJobData; at: number; priority: number } | null = null;
         try {
             const existingJobs = await omnibusQueue.getJobs(['waiting', 'delayed', 'active', 'paused', 'prioritized']);
             let purged = 0;
@@ -45,6 +51,9 @@ export async function POST(request: NextRequest) {
                 if (job.id === `SEARCH_${id}` || job.data?.requestId === id) {
                     await job.remove();
                     purged++;
+                    if (job.name === 'SEARCH_AND_DOWNLOAD') {
+                        waitingSearch = { data: job.data, at: (job.timestamp ?? 0) + (job.opts?.delay ?? 0), priority: job.opts?.priority ?? JOB_PRIORITY.BACKGROUND };
+                    }
                 }
             }
             if (purged > 0) Logger.log(`[Retry API] Purged ${purged} conflicting ghost jobs from BullMQ for "${req.activeDownloadName || id}"`, 'info');
@@ -72,6 +81,7 @@ export async function POST(request: NextRequest) {
         let year = "";
         // beta.040: a list import's series-less request is manga (request-manga.ts).
         let isManga = isListImportSource(req.metadataSource);
+        let publisher = 'Unknown';
         if (req.volumeId && req.volumeId !== "0") {
             const series = await prisma.series.findFirst({ 
                 where: { metadataId: req.volumeId, metadataSource: req.metadataSource || 'COMICVINE' } 
@@ -79,6 +89,7 @@ export async function POST(request: NextRequest) {
             if (series) {
                 year = series.year.toString();
                 isManga = series.isManga;
+                publisher = series.publisher || publisher;
             }
         }
 
@@ -170,6 +181,7 @@ export async function POST(request: NextRequest) {
         // the query ladder itself (acronyms included), searches the configured DDL sources, and
         // returns already-scraped, hoster-ranked links. skip_indexers keeps recovery DDL-only,
         // matching the old GetComics-only behavior.
+        let rateLimitedUntil = 0;
         if (ddlEnabled && hasEnabledHosters) {
             Logger.log(`[Retry] No direct link found for "${req.activeDownloadName || req.id}", attempting recovery fuzzy search via engine...`, 'info');
 
@@ -197,6 +209,7 @@ export async function POST(request: NextRequest) {
             } catch (e) {
                 Logger.log(`[Retry] Engine recovery search unavailable: ${getErrorMessage(e)}`, 'warn');
             }
+            if (!resultData?.success) rateLimitedUntil = Number(resultData?.retry_at) || 0;
 
             if (resultData?.success && resultData.best_match?.protocol === 'ddl') {
                 const best = resultData.best_match;
@@ -266,6 +279,25 @@ export async function POST(request: NextRequest) {
             }
         } else {
             Logger.log(`[Retry] Direct Downloads disabled in settings. Skipping recovery fuzzy search.`, 'info');
+        }
+
+        // beta.070: GetComics wasn't searched (it is rate limiting us), or a search was still to come: the request is
+        // searched then, by every source. A person asked, so the count of waits in a row starts over.
+        if (rateLimitedUntil > Date.now()) {
+            const { delay, again } = afterRateLimit(rateLimitedUntil);
+            const statusNote = `GetComics is rate limiting searches, so it is searched again ${again}.`;
+            const data = waitingSearch?.data
+                ?? { type: 'SEARCH_AND_DOWNLOAD', requestId: id, name: req.activeDownloadName || safeTitle, year, publisher, isManga, skipIndexers: false };
+            if (await searchLater(omnibusQueue, id, { ...data, searchDeferrals: 0 }, { delay, statusNote, priority: waitingSearch?.priority ?? JOB_PRIORITY.BULK })) {
+                Logger.log(`[Retry] GetComics is rate limiting searches; "${req.activeDownloadName || id}" is searched again ${again}.`, 'info');
+                return NextResponse.json({ success: true, message: `GetComics is rate limiting searches. It is searched again ${again}.` });
+            }
+        } else if (waitingSearch) {
+            const delay = Math.max(0, waitingSearch.at - Date.now());
+            if (await searchLater(omnibusQueue, id, waitingSearch.data, { delay, priority: waitingSearch.priority })) {
+                Logger.log(`[Retry] Nothing found for "${req.activeDownloadName || id}" yet; the search it was waiting for is queued again.`, 'info');
+                return NextResponse.json({ success: true, message: `Nothing could be downloaded now. It is searched again ${delay > 0 ? aboutUntil(waitingSearch.at) : 'when its turn comes'}.` });
+            }
         }
 
         return NextResponse.json({ error: "Direct download link lost or hosters disabled. Please delete and re-request this comic." }, { status: 400 });

@@ -330,6 +330,11 @@ pub(crate) struct OrphanOwner {
     folder_path: String,
     #[serde(skip)]
     lane: Option<String>,
+    /// How this owner's files are read: an attached volume by its own name, and as manga when the series is.
+    #[serde(skip)]
+    reads_as: String,
+    #[serde(skip)]
+    manga: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -342,7 +347,7 @@ pub(crate) struct OrphanDetails {
 
 async fn volume_owner(db: &Db, source: &str, volume: &str) -> Result<Vec<OrphanOwner>> {
     let rows = sqlx::query(
-        r#"SELECT id, name, "folderPath" FROM "Series"
+        r#"SELECT id, name, "folderPath", CAST(CASE WHEN "isManga" THEN 1 ELSE 0 END AS BIGINT) AS manga FROM "Series"
            WHERE ("metadataSource" = $1 AND "metadataId" = $2)
               OR ($1 = 'COMICVINE' AND CAST("cvId" AS TEXT) = $2)
               OR ($1 = 'METRON' AND CAST("metronId" AS TEXT) = $2)"#,
@@ -351,12 +356,13 @@ async fn volume_owner(db: &Db, source: &str, volume: &str) -> Result<Vec<OrphanO
     if !rows.is_empty() {
         return Ok(rows.into_iter().map(|row| OrphanOwner {
             id: row.get("id"), name: row.get("name"), folder_path: row.get("folderPath"), lane: None,
+            reads_as: row.get("name"), manga: row.get::<i64, _>("manga") != 0,
         }).collect());
     }
 
     // A volume that is also a standalone series keeps its own folder (#239).
     let rows = sqlx::query(
-        r#"SELECT s.id, s.name, s."folderPath", a.id AS lane
+        r#"SELECT s.id, s.name, s."folderPath", a.id AS lane, COALESCE(a.name, s.name) AS "readsAs", CAST(CASE WHEN s."isManga" THEN 1 ELSE 0 END AS BIGINT) AS manga
            FROM "AttachedVolume" a JOIN "Series" s ON s.id = a."seriesId"
            WHERE a."metadataSource" = $1 AND a."volumeId" = $2"#,
     )
@@ -364,6 +370,7 @@ async fn volume_owner(db: &Db, source: &str, volume: &str) -> Result<Vec<OrphanO
     Ok(rows.into_iter().map(|row| OrphanOwner {
         id: row.get("id"), name: row.get("name"), folder_path: row.get("folderPath"),
         lane: Some(row.get("lane")),
+        reads_as: row.get("readsAs"), manga: row.get::<i64, _>("manga") != 0,
     }).collect())
 }
 
@@ -392,7 +399,7 @@ pub(crate) async fn inspect_orphans(db: &Db, paths: Vec<String>) -> Result<Vec<O
 async fn inspect_orphans_with(
     db: &Db,
     paths: Vec<String>,
-    read_evidence: impl Fn(&Path) -> (Vec<(&'static str, String)>, String, bool) + Copy + Send + 'static,
+    read_evidence: impl Fn(&Path) -> crate::scanner::OrphanEvidence + Copy + Send + 'static,
 ) -> Result<Vec<OrphanDetails>> {
     use futures_util::{stream, StreamExt};
     use std::collections::{HashMap, HashSet};
@@ -439,7 +446,7 @@ async fn inspect_orphans_with(
     let mut owners: HashMap<(_, _), Vec<OrphanOwner>> = HashMap::new();
     let mut details = Vec::new();
     while let Some(result) = candidates.next().await {
-        let (path, real, (volumes, number, annual)) = match result {
+        let (path, real, evidence) = match result {
             Ok(Some(candidate)) => candidate,
             Ok(None) => continue,
             Err(error) => {
@@ -451,8 +458,7 @@ async fn inspect_orphans_with(
             continue;
         }
         let mut matches = Vec::new();
-        for (source, volume) in volumes {
-            let key = (source, volume);
+        for key in evidence.volumes.iter().cloned() {
             if let Some(cached) = owners.get(&key) {
                 matches.extend_from_slice(cached);
             } else {
@@ -462,13 +468,15 @@ async fn inspect_orphans_with(
             }
         }
         let owner = matches.first().filter(|first| matches.iter().all(|m| m == *first)).cloned();
-        let has_other_copy = owner.as_ref().and_then(|owner| by_series.get(&owner.id)
-            .map(|issues| (owner.lane.clone(), issues))).is_some_and(|(lane, issues)| {
-            issues.iter().any(|(n, issue_lane, issue_annual, file)| {
-                *issue_lane == lane && (lane.is_some() || *issue_annual == annual)
+        // beta.071: only when the file says which issue it is. One with no number used to count as #1, and Orphaned
+        // Files said another copy of it was in the library: deleting it, then, asks for nothing more.
+        let has_other_copy = owner.as_ref().is_some_and(|owner| {
+            let (Some(number), annual) = evidence.number(&owner.reads_as, owner.manga) else { return false };
+            by_series.get(&owner.id).is_some_and(|issues| issues.iter().any(|(n, issue_lane, issue_annual, file)| {
+                *issue_lane == owner.lane && (owner.lane.is_some() || *issue_annual == annual)
                     && crate::metadata::is_same_issue(n, &number)
                     && file.canonicalize().is_ok_and(|copy| copy != real && copy.is_file())
-            })
+            }))
         });
         details.push(OrphanDetails { path, owner, has_other_copy });
     }
@@ -602,16 +610,16 @@ mod tests {
         for ddl in [
             r#"CREATE TABLE "Library" (path TEXT)"#,
             r#"CREATE TABLE "Series" (id TEXT, name TEXT, "folderPath" TEXT, "metadataSource" TEXT,
-                "metadataId" TEXT, "cvId" INTEGER, "metronId" INTEGER)"#,
+                "metadataId" TEXT, "cvId" INTEGER, "metronId" INTEGER, "isManga" BOOLEAN NOT NULL DEFAULT false)"#,
             r#"CREATE TABLE "Issue" ("seriesId" TEXT, number TEXT, "filePath" TEXT,
                 "attachedVolumeId" TEXT, "isAnnual" BOOLEAN)"#,
-            r#"CREATE TABLE "AttachedVolume" (id TEXT, "seriesId" TEXT, "metadataSource" TEXT, "volumeId" TEXT)"#,
+            r#"CREATE TABLE "AttachedVolume" (id TEXT, "seriesId" TEXT, "metadataSource" TEXT, "volumeId" TEXT, name TEXT)"#,
         ] {
             sqlx::query(ddl).execute(&db.pool).await.unwrap();
         }
         sqlx::query(r#"INSERT INTO "Library" VALUES ($1)"#).bind(lib.to_str())
             .execute(&db.pool).await.unwrap();
-        sqlx::query(r#"INSERT INTO "Series" VALUES ('nova', 'Nova', $1, 'COMICVINE', '8421', NULL, NULL)"#)
+        sqlx::query(r#"INSERT INTO "Series" VALUES ('nova', 'Nova', $1, 'COMICVINE', '8421', NULL, NULL, false)"#)
             .bind(series.to_str()).execute(&db.pool).await.unwrap();
         let copy = series.join("Nova 1.cbz");
         fs::write(&copy, b"fixture").unwrap();
@@ -660,6 +668,77 @@ mod tests {
         db.pool.close().await;
         // Best effort: on Windows the just-closed SQLite file can still be held for a moment, and a
         // failed cleanup of a temp folder isn't a failed inspection.
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // beta.071: "another copy is in the library" is said only of an issue the file itself names, read as its owner's
+    // files are. A file with no number counted as #1, and a title's own digits as the issue: the only copy of an
+    // issue was then offered for deletion as a spare one.
+    #[tokio::test]
+    async fn an_orphan_is_a_copy_only_of_the_issue_it_names() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("omnibus_orphan_numbers_{}", uuid::Uuid::new_v4()));
+        let lib = root.join("library");
+        fs::create_dir_all(&lib).unwrap();
+        let db_file = root.join("o.db");
+        fs::File::create(&db_file).unwrap();
+        let db = Db::connect(&format!("file:{}", db_file.display()), 2).await.unwrap();
+        for ddl in [
+            r#"CREATE TABLE "Library" (path TEXT)"#,
+            r#"CREATE TABLE "Series" (id TEXT, name TEXT, "folderPath" TEXT, "metadataSource" TEXT,
+                "metadataId" TEXT, "cvId" INTEGER, "metronId" INTEGER, "isManga" BOOLEAN NOT NULL DEFAULT false)"#,
+            r#"CREATE TABLE "Issue" ("seriesId" TEXT, number TEXT, "filePath" TEXT,
+                "attachedVolumeId" TEXT, "isAnnual" BOOLEAN)"#,
+            r#"CREATE TABLE "AttachedVolume" (id TEXT, "seriesId" TEXT, "metadataSource" TEXT, "volumeId" TEXT, name TEXT)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"INSERT INTO "Library" VALUES ($1)"#).bind(lib.to_str()).execute(&db.pool).await.unwrap();
+        // Each series, whether it is manga, and the issues it has files for.
+        for (id, name, manga, numbers) in [
+            ("1", "Nova", "false", vec!["1", "3"]),
+            ("2", "Kaiju No. 8", "true", vec!["1", "3", "8"]),
+            ("3", "Batman '66", "false", vec!["2", "66"]),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(r#"INSERT INTO "Series" VALUES ($1, $2, $3, 'COMICVINE', $1, NULL, NULL, {manga})"#)))
+                .bind(id).bind(name).bind(lib.to_str()).execute(&db.pool).await.unwrap();
+            for n in numbers {
+                let file = lib.join(format!("{id} filed {n}.cbz"));
+                fs::write(&file, b"fixture").unwrap();
+                sqlx::query(r#"INSERT INTO "Issue" VALUES ($1, $2, $3, NULL, false)"#).bind(id).bind(n).bind(file.to_str()).execute(&db.pool).await.unwrap();
+            }
+        }
+        // An attached volume is read by its own name: its digits are the title's too.
+        sqlx::query(r#"INSERT INTO "AttachedVolume" VALUES ('lane', '1', 'COMICVINE', '9', 'Nova Corps 52')"#).execute(&db.pool).await.unwrap();
+        for n in ["2", "52"] {
+            let file = lib.join(format!("lane filed {n}.cbz"));
+            fs::write(&file, b"fixture").unwrap();
+            sqlx::query(r#"INSERT INTO "Issue" VALUES ('1', $1, $2, 'lane', false)"#).bind(n).bind(file.to_str()).execute(&db.pool).await.unwrap();
+        }
+        for (volume, name, copy) in [
+            ("1", "Nova.cbz", false),                 // no number: not #1
+            ("1", "Nova 001.cbz", true),
+            ("1", "Nova v2 003.cbz", true),           // a comic: #3, not volume 2
+            ("1", "Nova 002.cbz", false),             // an issue with no file
+            ("2", "Kaiju No. 8 (2020).cbz", false),   // the title's 8
+            ("2", "Kaiju No. 8 v03 c017-025.cbz", true), // a manga volume, not its chapters
+            ("3", "Batman '66 (2013).cbz", false),    // the title's 66
+            ("3", "Batman '66 002.cbz", true),
+            ("9", "Nova Corps 52 002.cbz", true),
+            ("9", "Nova Corps 52.cbz", false),
+        ] {
+            use std::io::Write;
+            let path = lib.join(name);
+            let mut comic = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            comic.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            comic.write_all(format!("<ComicInfo><ComicVineVolumeId>{volume}</ComicVineVolumeId></ComicInfo>").as_bytes()).unwrap();
+            comic.finish().unwrap();
+            let details = inspect_orphans(&db, vec![path.to_str().unwrap().to_string()]).await.unwrap();
+            assert_eq!(details.len(), 1, "{name}");
+            assert!(details[0].owner.is_some(), "{name}");
+            assert_eq!(details[0].has_other_copy, copy, "{name}");
+        }
+        db.pool.close().await;
         let _ = fs::remove_dir_all(root);
     }
 

@@ -51,7 +51,10 @@ export function MangaCheckCard() {
             const data = await res.json().catch(() => ({}))
             if (!res.ok) throw new Error(data.error || 'Not saved.')
             setRows(r => (r ?? []).filter(x => x.id !== row.id))
-            toast({ title: action === 'apply' ? `${row.name} is now ${row.suggestManga ? 'manga' : 'a comic'}` : `${row.name} stays ${row.isManga ? 'manga' : 'a comic'}` })
+            toast({
+                title: action === 'apply' ? `${row.name} is now ${row.suggestManga ? 'manga' : 'a comic'}` : `${row.name} stays ${row.isManga ? 'manga' : 'a comic'}`,
+                ...(data.folderKept ? { description: data.folderKept } : {}),
+            })
         } catch (e) {
             toast({ title: 'Not saved', description: e instanceof Error ? e.message : String(e), variant: 'destructive' })
         } finally {

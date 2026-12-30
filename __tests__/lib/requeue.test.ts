@@ -46,7 +46,8 @@ describe('requeueWithNextRelease', () => {
                 status: 'PENDING',
                 downloadLink: null,
                 retryCount: 1,
-                failedLinks: JSON.stringify(['older', 'https://dl.example/x.cbz', 'X-Men #38 (2026).cbz']),
+                // Also without the extension: a direct download is named after its release, plus ".cbz" (beta.070).
+                failedLinks: JSON.stringify(['older', 'https://dl.example/x.cbz', 'X-Men #38 (2026).cbz', 'X-Men #38 (2026)']),
             },
         });
         // The re-search is for a request someone is still waiting on, so it goes ahead of the Series
@@ -61,7 +62,7 @@ describe('requeueWithNextRelease', () => {
             { title: 'Pack.cbz' },
         );
         const data = mocks.updateRequest.mock.calls[0][0].data;
-        expect(JSON.parse(data.failedLinks)).toEqual(['https://dl.example/x.cbz', 'Pack.cbz']);
+        expect(JSON.parse(data.failedLinks)).toEqual(['https://dl.example/x.cbz', 'Pack.cbz', 'Pack']);
         expect(data.retryCount).toBe(2);
     });
 
@@ -179,7 +180,7 @@ describe('requeueWithNextRelease', () => {
             expect(outcome).toBe('requeued');
             expect(mocks.updateRequest).toHaveBeenCalledWith({
                 where: { id: 'r5' },
-                data: { status: 'PENDING', downloadLink: null, retryCount: 0, failedLinks: JSON.stringify(['https://dl.example/z.cbz', 'Z.cbz']) },
+                data: { status: 'PENDING', downloadLink: null, retryCount: 0, failedLinks: JSON.stringify(['https://dl.example/z.cbz', 'Z.cbz', 'Z']) },
             });
             expect(mocks.searchAndDownload).toHaveBeenCalledTimes(1);
         });

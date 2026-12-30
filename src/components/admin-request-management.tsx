@@ -471,7 +471,7 @@ export function AdminRequestManagement() {
                 <tr><td colSpan={8} className="text-center py-10 text-muted-foreground italic">No requests found matching criteria.</td></tr>
               ) : (
                 paginatedRequests.map((req) => {
-                  const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3);
+                  const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3) && !req.heldFor;
 
                   return (
                   <tr key={req.id} className={`hover:bg-muted/50 transition-colors ${selectedIds.has(req.id) ? 'bg-primary/10' : ''}`}>
@@ -584,7 +584,7 @@ export function AdminRequestManagement() {
             <div className="text-center py-10 text-muted-foreground italic">No requests found.</div>
           ) : (
             paginatedRequests.map(req => {
-              const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3);
+              const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3) && !req.heldFor;
               const isSelected = selectedIds.has(req.id);
               
               return (

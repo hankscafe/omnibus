@@ -1,6 +1,6 @@
 {
   "name": "omnibus",
-  "version": "1.4.12-beta.064",
+  "version": "1.4.12-beta.072",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -17,16 +17,16 @@
     "@prisma/client": "^5.10.2",
     "@radix-ui/react-toast": "^1.2.15",
     "adm-zip": "^0.6.1",
-    "axios": "^1.20.0",
+    "axios": "^1.23.0",
     "bcryptjs": "^3.0.3",
     "bullmq": "^5.76.8",
-    "cheerio": "^1.2.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dotenv": "^17.2.4",
     "fast-xml-parser": "^5.12.1",
     "form-data": "^4.0.6",
     "fs-extra": "^11.3.3",
+    "htmlparser2": "^12.0.0",
     "ioredis": "^5.10.1",
     "localforage": "^1.10.0",
     "lucide-react": "^0.475.0",
@@ -44,7 +44,7 @@
     "react-is": "^19.2.5",
     "react-virtuoso": "^4.18.10",
     "recharts": "^3.7.0",
-    "sanitize-html": "^2.18.1",
+    "sanitize-html": "^2.19.0",
     "sharp": "^0.35.5",
     "tailwind-merge": "^3.4.0",
     "undici": "^7.30.1"
@@ -63,7 +63,7 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
-    "@types/sanitize-html": "^2.16.1",
+    "@types/sanitize-html": "^2.16.2",
     "@types/testing-library__react": "^10.0.1",
     "@vitejs/plugin-react": "^6.0.1",
     "@vitest/coverage-v8": "^4.1.5",
@@ -91,11 +91,8 @@
     "bullmq": {
       "semver": "7.8.6"
     },
-    "cheerio": {
-      "css-what": "8.1.0"
-    },
     "@tailwindcss/typography": {
-      "postcss-selector-parser": "6.1.5"
+      "postcss-selector-parser": "6.1.6"
     }
   }
 }

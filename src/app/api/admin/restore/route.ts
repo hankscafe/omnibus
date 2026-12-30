@@ -80,6 +80,8 @@ export async function POST(request: Request) {
             data.settings = data.settings.map((s: unknown) => (isRow(s) && s.key === 'download_path' ? { ...s, value: trimmed(s.value) } : s));
         }
 
+        // Issues whose attached volume the backup doesn't hold (below).
+        let detachedIssues = 0;
         await prisma.$transaction(async (tx) => {
             const restoreTable = async (dataArray: any[], model: any, pk: string = 'id') => {
                 if (!dataArray || !Array.isArray(dataArray)) return;
@@ -116,7 +118,22 @@ export async function POST(request: Request) {
             await restoreTable(backup.data.attachedVolumes, tx.attachedVolume);
             await restoreTable(backup.data.collections, tx.collection);
             await restoreTable(backup.data.readingLists, tx.readingList);
-            await restoreTable(backup.data.issues, tx.issue);
+            // beta.071: a backup made by v1.4.11 or earlier has the issues of annual volumes and collected editions,
+            // but not the volumes. In a database that doesn't have them either, the first such issue failed the
+            // whole restore: it comes in without its volume instead.
+            const lanes = [...new Set((Array.isArray(data.issues) ? data.issues : []).flatMap((i: unknown) => (isRow(i) && typeof i.attachedVolumeId === 'string' ? [i.attachedVolumeId] : [])))] as string[];
+            if (lanes.length > 0) {
+                const known = new Set<string>();
+                for (let i = 0; i < lanes.length; i += 500) {
+                    for (const v of await tx.attachedVolume.findMany({ where: { id: { in: lanes.slice(i, i + 500) } }, select: { id: true } })) known.add(v.id);
+                }
+                data.issues = data.issues.map((i: unknown) => {
+                    if (!isRow(i) || typeof i.attachedVolumeId !== 'string' || known.has(i.attachedVolumeId)) return i;
+                    detachedIssues++;
+                    return { ...i, attachedVolumeId: null };
+                });
+            }
+            await restoreTable(data.issues, tx.issue);
             await restoreTable(backup.data.requests, tx.request);
             await restoreTable(backup.data.userTrophies, tx.userTrophy);
             await restoreTable(backup.data.readProgresses, tx.readProgress);
@@ -202,6 +219,11 @@ export async function POST(request: Request) {
         }
         if (warnings.length > 0) {
             Logger.log(`[Database Restore] Restored, but these folders need fixing in Settings → Library & Files: ${warnings.join(' ')}`, 'warn');
+        }
+        if (detachedIssues > 0) {
+            const one = detachedIssues === 1;
+            warnings.push(`${detachedIssues} ${one ? 'issue belongs' : 'issues belong'} to an attached annual volume or collected edition that isn't in this backup (backups made before v1.4.12 left those out). ${one ? 'It is' : 'They are'} restored in the series itself: attach the volume again on the series page.`);
+            Logger.log(`[Database Restore] ${warnings[warnings.length - 1]}`, 'warn');
         }
 
         return NextResponse.json({ success: true, warnings });

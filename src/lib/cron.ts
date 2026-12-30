@@ -51,6 +51,24 @@ async function acquireLock(lockId: string, timeoutMs: number): Promise<boolean> 
     }
 }
 
+// Links of held requests released by the download check, until their download is imported or fails.
+const releasedLinks = new Set<string>();
+
+/**
+ * Whether a held request leaves its link to another request on it (beta.070): one that is downloading it now - this
+ * one stays held and asks again next minute - or one that finished with it, which settles this one here. A request
+ * merely parked at Downloading on the link (request-dedupe.ts) isn't downloading it: it waits for this one.
+ */
+async function waitsForItsLink(requestId: string, link: string): Promise<boolean> {
+  if (releasedLinks.has(link)) return true;
+  const running = await prisma.request.count({ where: { downloadLink: link, id: { not: requestId }, status: 'DOWNLOADING', directDownloadAt: { not: null } } });
+  if (running > 0) return true;
+  const { settleDuplicateOnLink } = await import('@/lib/request-dedupe');
+  const verdict = await settleDuplicateOnLink(link, requestId);
+  if (verdict.action === 'join') await prisma.request.update({ where: { id: requestId }, data: { status: 'IMPORTING', progress: 100 } });
+  return verdict.action === 'join' || verdict.action === 'settle';
+}
+
 export function initCronJobs() {
   if (globalForCron._cronInitialized) return;
   globalForCron._cronInitialized = true;
@@ -85,8 +103,10 @@ export function initCronJobs() {
         Logger.log(`[Cron] Stuck-download check failed: ${getErrorMessage(e)}`, 'warn');
       }
 
+      // beta.070: a held request (below) spends no retry when it is tried again, so it is read whatever its count.
+      // One held on its third and last try used to be left out, waiting for good.
       const stalledRequests = await prisma.request.findMany({
-        where: { status: 'STALLED', retryCount: { lt: 3 } }
+        where: { status: 'STALLED', OR: [{ retryCount: { lt: 3 } }, { heldFor: { not: null } }] }
       });
 
       // Release parked batch siblings stranded by a permanently-failed lead. A getcomics batch can
@@ -96,7 +116,7 @@ export function initCronJobs() {
       // they sit DOWNLOADING forever. Mark them STALLED too — and terminal, since re-downloading a pack
       // that already failed three times is pointless — so the whole pack reflects the failure consistently.
       const deadLeads = await prisma.request.findMany({
-        where: { status: 'STALLED', retryCount: { gte: 3 }, downloadLink: { startsWith: 'http' } },
+        where: { status: 'STALLED', heldFor: null, retryCount: { gte: 3 }, downloadLink: { startsWith: 'http' } },
         select: { downloadLink: true }
       });
       const deadLinks = [...new Set(deadLeads.map(r => r.downloadLink).filter((l): l is string => !!l))];
@@ -132,6 +152,9 @@ export function initCronJobs() {
           }
           const released = releasedThisTick.get(services[0]) ?? 0;
           if (released >= PAUSE_RELEASE_PER_TICK) continue;
+          // beta.070: one link, one download. Several requests can be held on the same link (a pack, one issue two
+          // people asked for); each downloaded it, at the same time and to the same file.
+          if (await waitsForItsLink(req.id, req.downloadLink)) continue;
           releasedThisTick.set(services[0], released + 1);
           Logger.log(`[Cron] Trying ${req.activeDownloadName || req.id} again: ${services.join('/')} is no longer paused (no retry spent).`, 'info');
           await prisma.jobLog.create({
@@ -146,14 +169,17 @@ export function initCronJobs() {
           await prisma.request.update({ where: { id: req.id }, data: { status: 'DOWNLOADING', progress: 0 } });
           const heldSettings = await prisma.systemSetting.findMany();
           const heldConfig = Object.fromEntries(heldSettings.map(s => [s.key, s.value]));
-          DownloadService.downloadDirectFile(req.downloadLink, req.activeDownloadName || "comic", heldConfig.download_path, req.id, req.heldFor)
+          const link = req.downloadLink;
+          releasedLinks.add(link);
+          DownloadService.downloadDirectFile(link, req.activeDownloadName || "comic", heldConfig.download_path, req.id, req.heldFor)
             .then(async (success) => {
                 if (success) {
                     await new Promise(r => setTimeout(r, 2000));
                     await Importer.importRequest(req.id);
                 }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => { releasedLinks.delete(link); });
         }
 
         for (const req of stalledRequests) {

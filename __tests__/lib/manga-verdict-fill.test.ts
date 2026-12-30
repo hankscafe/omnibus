@@ -58,6 +58,30 @@ describe('deciding an undecided title', () => {
     });
 });
 
+// beta.071: Settings → Discovery "Manga details from MangaUpdates" off stopped the links, not these searches.
+describe('with MangaUpdates turned off', () => {
+    it("goes by AniList's answer alone, and never asks MangaUpdates", async () => {
+        const d = deps({ search: { ok: true, value: [muHit()] } });
+        expect(await decideUnknown({ name: 'Tower of God', year: 2012, publisher: 'Ize Press' }, d, false)).toEqual({ verdict: 'COMIC', source: 'ANILIST', evidence: 'not on AniList (MangaUpdates is turned off)' });
+        expect(d.search).not.toHaveBeenCalled();
+        expect((await decideUnknown({ name: 'Tower of God', year: 2012, publisher: null }, deps({ aniList: { ok: true, match: { id: 1, country: 'KR' } } }), false))?.verdict).toBe('MANGA');
+        expect(await decideUnknown({ name: 'Tower of God', year: 2012, publisher: null }, deps({ aniList: { ok: false, status: 500 } }), false)).toBeNull();
+    });
+
+    it.each([{ setting: 'false', searches: 0 }, { setting: 'true', searches: 1 }, { setting: null, searches: 1 }])('is what the job reads from Settings ($setting)', async ({ setting, searches }) => {
+        mocks.settingFindUnique.mockReset().mockImplementation(async ({ where }: { where: { key: string } }) => where.key === 'manga_metadata_enabled' && setting ? { value: setting } : null);
+        mocks.settingFindMany.mockReset().mockResolvedValue([]);
+        mocks.settingUpsert.mockReset().mockResolvedValue({});
+        mocks.record.mockReset().mockResolvedValue(undefined);
+        mocks.verdictFindMany.mockReset().mockResolvedValue([{ metadataSource: 'COMICVINE', volumeId: '5', source: 'ANILIST' }]);
+        mocks.seriesFindMany.mockReset().mockResolvedValue([{ metadataId: '5', name: 'Saga', year: 2012, publisher: 'Image' }]);
+        const d = deps();
+        await runMangaVerdictFillChunk(d);
+        expect(d.search).toHaveBeenCalledTimes(searches);
+        expect(mocks.record).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe('the verdict fill job', () => {
     const row = (volumeId: string, source = 'DISCOVER', metadataSource = 'COMICVINE') => ({ metadataSource, volumeId, source });
     const settings = (mode: string, day?: { day: string; count: number }) => mocks.settingFindUnique.mockImplementation(async ({ where }: { where: { key: string } }) =>

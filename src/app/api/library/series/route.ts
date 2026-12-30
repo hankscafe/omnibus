@@ -19,6 +19,7 @@ import { safeParse } from '@/lib/utils/safe-parse';
 import { getAccessibleLibraryPaths, canAccessPath } from '@/lib/library-access';
 import { arrivalStamp, rescanStamp } from '@/lib/file-added';
 import { isInsideLibraryRoot } from '@/lib/utils/paths';
+import { otherSeriesFolders, sharedFolderAmong, sharedFolderReason } from '@/lib/series-folder';
 import { retainedChildren } from '@/lib/retained-attachments';
 import { mangaInfoView } from '@/lib/manga-info';
 import type { SeriesIssueRow, OwnedSeriesIssueRow, CoveredIssueRow, DuplicateGroup, SeriesPayload } from '@/types/api/series';
@@ -648,12 +649,20 @@ export async function DELETE(request: Request) {
         const refusedPaths: string[] = [];
         if (deleteFiles) {
             // Only a folder strictly inside a library is removed - never a library root, never a
-            // folder elsewhere on disk, whatever the series row holds.
+            // folder elsewhere on disk, whatever the series row holds. beta.069: nor one that holds
+            // the folder of a series that isn't being deleted (a publisher's, for a comic loose in it).
             const libraryRoots = (await prisma.library.findMany()).map(l => l.path);
+            const others = await otherSeriesFolders(seriesIds);
             for (const series of seriesToDelete) {
                 if (!series.folderPath || !fs.existsSync(series.folderPath)) continue;
                 if (!isInsideLibraryRoot(series.folderPath, libraryRoots)) {
                     Logger.log(`[Series API] Not deleting "${series.folderPath}" for series ${series.id}: it isn't a folder inside a library.`, 'warn');
+                    refusedPaths.push(series.folderPath);
+                    continue;
+                }
+                const shared = sharedFolderAmong(series.folderPath, libraryRoots, others);
+                if (shared) {
+                    Logger.log(`[Series API] Not deleting "${series.folderPath}" for series ${series.id}: ${sharedFolderReason(shared)}.`, 'warn');
                     refusedPaths.push(series.folderPath);
                     continue;
                 }
@@ -670,7 +679,7 @@ export async function DELETE(request: Request) {
             refusedPaths
         }, session.user.id);
 
-        return NextResponse.json({ success: true });
+        return NextResponse.json({ success: true, keptFolders: refusedPaths });
     } catch (error: unknown) {
         Logger.log(`[Library Series API] Delete Error: ${getErrorMessage(error)}`, 'error');
         return NextResponse.json({ error: "Deletion failed" }, { status: 500 });

@@ -33,10 +33,16 @@ describe('bulk Manga / Comic (beta.043)', () => {
     it("saves each series through the dialog's save, claiming the flag", async () => {
         const res = await bulk('MANGA');
 
-        expect(await res.json()).toEqual({ success: true, saved: 2, failed: [] });
+        expect(await res.json()).toEqual({ success: true, saved: 2, failed: [], notMoved: [] });
         expect(mocks.applySeriesEdit).toHaveBeenCalledWith({ currentPath: '/comics/Dark Horse/Berserk (2003)', isManga: true }, 'admin1', { claimMangaFlag: true });
         expect(mocks.applySeriesEdit).toHaveBeenCalledWith({ currentPath: '/comics/Viz/Vagabond (2002)', isManga: true }, 'admin1', { claimMangaFlag: true });
         expect(mocks.seriesUpdate).not.toHaveBeenCalled();
+    });
+
+    it("names the series that were saved but whose folder stayed, not being theirs alone (beta.069)", async () => {
+        mocks.applySeriesEdit.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, changed: true, folderKept: "The folder stayed where it is: it's a library's main folder." }), { status: 200 }));
+        const res = await bulk('MANGA');
+        expect(await res.json()).toEqual({ success: true, saved: 2, failed: [], notMoved: ['Berserk'] });
     });
 
     it('marks comics the same way', async () => {
@@ -61,7 +67,7 @@ describe('bulk Manga / Comic (beta.043)', () => {
 
         mocks.applySeriesEdit.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'x' }), { status: 400 }));
         const partial = await bulk('MANGA');
-        expect(await partial.json()).toEqual({ success: true, saved: 1, failed: ['Berserk'] });
+        expect(await partial.json()).toEqual({ success: true, saved: 1, failed: ['Berserk'], notMoved: [] });
     });
 
     it('is for admins only', async () => {

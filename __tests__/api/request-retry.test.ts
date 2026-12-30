@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
     requestFindUnique: vi.fn(),
     requestFindFirst: vi.fn(),
     requestUpdate: vi.fn(),
+    requestUpdateMany: vi.fn(),
+    queueAdd: vi.fn(),
     seriesFindFirst: vi.fn(),
     settingFindMany: vi.fn(),
     settingFindUnique: vi.fn(),
@@ -17,13 +19,13 @@ const mocks = vi.hoisted(() => ({
     log: vi.fn(),
     // The queue's ghost-job purge (#240 finding 3): honours the states it is asked for, so a job can
     // never be found by a state list that does not include its own.
-    queueGetJobs: vi.fn(async (_states: string[]) => [] as { id: string; state: string; data?: { requestId?: string }; remove: () => Promise<void> }[]),
+    queueGetJobs: vi.fn(async (_states: string[]) => [] as { id: string; state: string; name?: string; data?: { requestId?: string }; timestamp?: number; opts?: { delay?: number; priority?: number }; remove: () => Promise<void> }[]),
 }));
 
 vi.mock('@/lib/db', () => ({
     prisma: {
         user: { findUnique: mocks.userFindUnique },
-        request: { findUnique: mocks.requestFindUnique, findFirst: mocks.requestFindFirst, findMany: vi.fn().mockResolvedValue([]), update: mocks.requestUpdate },
+        request: { findUnique: mocks.requestFindUnique, findFirst: mocks.requestFindFirst, findMany: vi.fn().mockResolvedValue([]), update: mocks.requestUpdate, updateMany: mocks.requestUpdateMany },
         series: { findFirst: mocks.seriesFindFirst },
         systemSetting: { findMany: mocks.settingFindMany, findUnique: mocks.settingFindUnique },
     }
@@ -32,7 +34,7 @@ vi.mock('@/lib/db', () => ({
 vi.mock('next-auth/jwt', () => ({ getToken: vi.fn().mockResolvedValue({ id: 'user_1', role: 'ADMIN' }) }));
 vi.mock('@/lib/download-clients', () => ({ DownloadService: { downloadDirectFile: mocks.downloadDirectFile } }));
 vi.mock('@/lib/importer', () => ({ Importer: { importRequest: mocks.importRequest } }));
-vi.mock('@/lib/queue', () => ({ omnibusQueue: { getJobs: mocks.queueGetJobs, add: vi.fn() } }));
+vi.mock('@/lib/queue', () => ({ omnibusQueue: { getJobs: mocks.queueGetJobs, add: mocks.queueAdd } }));
 vi.mock('@/lib/getcomics', () => ({
     enabledHostersFromSetting: vi.fn().mockReturnValue(['getcomics_direct', 'getcomics_main', 'mediafire']),
     scrapeDeepLinkViaEngine: mocks.scrapeDeepLinkViaEngine,
@@ -211,6 +213,105 @@ describe('API Route: Request Retry (engine recovery search)', () => {
         await retryRequest();
 
         expect(JSON.parse(mocks.fetch.mock.calls[0][1].body).is_manga).toBe(manga);
+    });
+
+    // beta.070: Retry clears the request's queued search, one put off until GetComics' rate limit ends too, and its
+    // own search meets the same limit: the request stayed Pending with nothing left to search it.
+    describe('while GetComics is rate limiting searches', () => {
+        const MIN = 60_000;
+        const waiting = (over: Record<string, unknown> = {}) => {
+            const job = {
+                id: 'SEARCH_req_1_after_1', state: 'delayed', name: 'SEARCH_AND_DOWNLOAD', timestamp: Date.now() - 10 * MIN, opts: { delay: 30 * MIN, priority: 7 },
+                data: { type: 'SEARCH_AND_DOWNLOAD', requestId: 'req_1', name: 'Batman #1', year: '2016', publisher: 'DC Comics', isManga: false, skipIndexers: false, searchDeferrals: 5 },
+                remove: vi.fn().mockResolvedValue(undefined), ...over,
+            };
+            mocks.queueGetJobs.mockResolvedValue([job]);
+            return job;
+        };
+        const answers = (answer: Record<string, unknown>) => mocks.fetch.mockResolvedValue({ ok: true, json: async () => answer });
+        const added = () => mocks.queueAdd.mock.calls.filter((c: any[]) => c[0] === 'SEARCH_AND_DOWNLOAD');
+        beforeEach(() => {
+            mocks.queueAdd.mockReset().mockResolvedValue({});
+            mocks.queueGetJobs.mockReset().mockResolvedValue([]);
+            mocks.requestUpdateMany.mockReset().mockResolvedValue({ count: 1 });
+        });
+
+        it('searches it again when the limit ends, as the search it cleared would have', async () => {
+            const job = waiting();
+            const retryAt = Date.now() + 40 * MIN;
+            answers({ success: false, retry_at: retryAt });
+
+            const res = await retryRequest();
+
+            expect(res.status).toBe(200);
+            expect((await res.json()).message).toMatch(/^GetComics is rate limiting searches\. It is searched again in about 4\d minutes\.$/);
+            expect(job.remove).toHaveBeenCalled();
+            expect(added()).toHaveLength(1);
+            const [, data, opts] = added()[0] as any[];
+            // A person asked, so the waits in a row start over.
+            expect(data).toEqual({ ...job.data, searchDeferrals: 0 });
+            expect(opts.jobId).toMatch(/^SEARCH_req_1_after_\d+$/);
+            expect(opts.priority).toBe(7);
+            expect(opts.delay).toBeGreaterThan(39 * MIN);
+            expect(opts.delay).toBeLessThanOrEqual(41 * MIN);
+            expect(mocks.requestUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+                where: expect.objectContaining({ id: 'req_1' }),
+                data: { status: 'PENDING', statusNote: expect.stringMatching(/^GetComics is rate limiting searches, so it is searched again in about 4\d minutes\.$/) },
+            }));
+        });
+
+        it('queues a search of its own when none was waiting', async () => {
+            mocks.requestFindUnique.mockResolvedValue({ id: 'req_1', userId: 'user_1', activeDownloadName: 'Batman 001', volumeId: '101', metadataSource: 'COMICVINE', failedLinks: '[]', downloadLink: null });
+            mocks.seriesFindFirst.mockResolvedValue({ year: 2016, isManga: false, publisher: 'DC Comics' });
+            answers({ success: false, retry_at: Date.now() + 40 * MIN });
+
+            expect((await retryRequest()).status).toBe(200);
+            expect(added()[0][1]).toEqual({ type: 'SEARCH_AND_DOWNLOAD', requestId: 'req_1', name: 'Batman 001', year: '2016', publisher: 'DC Comics', isManga: false, skipIndexers: false, searchDeferrals: 0 });
+        });
+
+        it('puts the search it cleared back, at its own time, when this one finds nothing', async () => {
+            const job = waiting();
+            answers({ success: false });
+
+            const res = await retryRequest();
+
+            expect(res.status).toBe(200);
+            expect((await res.json()).message).toMatch(/^Nothing could be downloaded now\. It is searched again in about (19|20) minutes\.$/);
+            const [, data, opts] = added()[0] as any[];
+            expect(data).toEqual(job.data);
+            expect(opts.delay).toBeGreaterThan(19 * MIN);
+            expect(opts.delay).toBeLessThanOrEqual(20 * MIN);
+            // It keeps the note it waits with.
+            expect(mocks.requestUpdateMany.mock.calls.map((c: any[]) => c[0].data)).toEqual([{ progress: 0 }]);
+        });
+
+        it('puts one back that was next in line, to run at once', async () => {
+            waiting({ id: 'SEARCH_req_1', state: 'prioritized', opts: { priority: 1 } });
+            const res = await retryRequest();
+            expect((await res.json()).message).toBe('Nothing could be downloaded now. It is searched again when its turn comes.');
+            expect(added()[0][2]).toMatchObject({ delay: 0, priority: 1 });
+        });
+
+        it("doesn't put it back when Retry started a download", async () => {
+            waiting();
+            answers({ success: true, best_match: { title: 'Batman 001 (2016)', protocol: 'ddl', downloadUrl: 'https://x/b', indexer: 'mediafire' }, ddl_candidates: [{ url: 'https://x/file.cbz', hoster: 'mediafire' }] });
+            expect((await (await retryRequest()).json()).success).toBe(true);
+            expect(added()).toEqual([]);
+        });
+
+        it('queues nothing for a request that was closed meanwhile, and another kind of job is no search', async () => {
+            waiting();
+            mocks.requestUpdateMany.mockResolvedValue({ count: 0 });
+            answers({ success: false, retry_at: Date.now() + 40 * MIN });
+            expect((await retryRequest()).status).toBe(400);
+            expect(added()).toEqual([]);
+
+            mocks.requestUpdateMany.mockResolvedValue({ count: 1 });
+            waiting({ name: 'SOMETHING_ELSE' });
+            answers({ success: false });
+            expect((await retryRequest()).status).toBe(400);
+            expect(added()).toEqual([]);
+        });
     });
 
     it('returns the lost-link error when the engine is unreachable', async () => {

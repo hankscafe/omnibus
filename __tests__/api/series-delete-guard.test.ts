@@ -63,6 +63,31 @@ describe.each(ROUTES)('$name with deleteFiles', ({ del, url }) => {
         expect(audit.refusedPaths).toEqual(['/data/comics', '/data/comics/Image/../..', '/config', '/data/comics-secret/Saga']);
     });
 
+    // beta.069: a comic loose in a publisher's folder has that folder as its own. Deleting it with its files
+    // removed every other series of that publisher.
+    const PUBLISHER = [
+        { id: 's-loose', name: 'Loose', folderPath: '/data/comics/Image' },
+        { id: 's-saga', name: 'Saga', folderPath: '/data/comics/Image/Saga (2012)' },
+    ];
+    const remove = async (ids: string[]) => {
+        (prisma.series.findMany as any).mockImplementation(async (args: any) => args.where ? PUBLISHER.filter(s => ids.includes(s.id)) : PUBLISHER);
+        const res = await del(new Request(url, { method: 'DELETE', body: JSON.stringify({ seriesIds: ids, deleteFiles: true }) }));
+        return { reply: await res.json(), removed: (fs.remove as any).mock.calls.map((c: any[]) => c[0]) };
+    };
+
+    it("keeps a folder that holds another series, and says so", async () => {
+        const { reply, removed } = await remove(['s-loose']);
+        expect(removed).toEqual([]);
+        expect(reply).toEqual({ success: true, keptFolders: ['/data/comics/Image'] });
+        expect(prisma.series.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ['s-loose'] } } });
+    });
+
+    it('removes it when every series in it is being deleted too', async () => {
+        const { reply, removed } = await remove(['s-loose', 's-saga']);
+        expect(removed).toEqual(['/data/comics/Image', '/data/comics/Image/Saga (2012)']);
+        expect(reply).toEqual({ success: true, keptFolders: [] });
+    });
+
     it('removes nothing from disk without deleteFiles', async () => {
         await del(new Request(url, { method: 'DELETE', body: JSON.stringify({ seriesIds: ['s-good'], deleteFiles: false }) }));
         expect(fs.remove).not.toHaveBeenCalled();
